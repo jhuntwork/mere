@@ -5,9 +5,10 @@ const path = @import("path.zig");
 const download = @import("download.zig");
 const kdl = @import("kdl.zig");
 const kdl_schema = @import("kdl_schema.zig");
+const linux = std.os.linux;
 
-const default_sync_interval_seconds: u64 = 15 * 60;
-const default_sync_timeout_seconds: u32 = 30;
+pub const default_sync_interval_seconds: u64 = 15 * 60;
+pub const default_sync_timeout_seconds: u32 = 30;
 
 pub const InitProvider = enum {
     s6rc,
@@ -676,14 +677,75 @@ pub fn loadConfig(ctx: *Context) !Config {
     return config;
 }
 
+pub fn openConfigNonblocking(ctx: *Context, file_path: []const u8) !?std.Io.File {
+    const io = path.currentIo();
+    const parent_path = std.fs.path.dirname(file_path) orelse return error.InvalidConfig;
+    const name_z = try ctx.allocator.dupeZ(u8, std.fs.path.basename(file_path));
+    defer ctx.allocator.free(name_z);
+    var parent = path.openExistingDir(parent_path) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return ctx.fail(err, file_path, "failed to open config directory"),
+    };
+    defer parent.close(io);
+
+    const raw_fd = linux.openat(parent.handle, name_z.ptr, .{
+        .ACCMODE = .RDONLY,
+        .NONBLOCK = true,
+        .NOFOLLOW = true,
+        .CLOEXEC = true,
+    }, 0);
+    switch (linux.errno(raw_fd)) {
+        .SUCCESS => {},
+        .NOENT => return null,
+        .LOOP => return ctx.fail(error.InvalidConfig, file_path, "config path is a symlink"),
+        .ACCES, .PERM => return ctx.fail(error.ReadError, file_path, "permission denied opening config"),
+        else => return ctx.fail(error.ReadError, file_path, "failed to open config"),
+    }
+
+    const file = std.Io.File{ .handle = @intCast(raw_fd), .flags = .{ .nonblocking = true } };
+    const stat = file.stat(io) catch |err| {
+        file.close(io);
+        return ctx.fail(err, file_path, "failed to inspect config file");
+    };
+    if (stat.kind != .file) {
+        file.close(io);
+        return ctx.fail(error.InvalidConfig, file_path, "config path must be a regular file");
+    }
+    return file;
+}
+
+/// Read an existing config through a nonblocking, no-follow open and check
+/// the opened descriptor is a regular file. A missing file yields an empty
+/// config. Caller owns the result.
+pub fn readConfigFileNonblocking(ctx: *Context, file_path: []const u8, allocator: std.mem.Allocator) !Config {
+    const opened = try openConfigNonblocking(ctx, file_path);
+    if (opened == null) return Config.init(ctx, allocator);
+    const file = opened.?;
+    defer file.close(path.currentIo());
+
+    const size = (try file.stat(path.currentIo())).size;
+    if (size > 1024 * 1024) return ctx.fail(error.ReadError, file_path, "config file too large (max 1MB)");
+
+    const content = try allocator.alloc(u8, size);
+    defer allocator.free(content);
+    const bytes_read = file.readPositionalAll(path.currentIo(), content, 0) catch |err| {
+        return ctx.fail(err, file_path, "failed to read config file");
+    };
+    if (@as(u64, @intCast(bytes_read)) != size) return ctx.fail(error.ReadError, file_path, "failed to read complete config file");
+    return Config.fromKdl(ctx, content, allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ParseError => return ctx.fail(error.ParseError, file_path, "failed to parse config file"),
+        error.InvalidConfig => return error.InvalidConfig,
+    };
+}
+
 pub fn loadSystemColorSetting(ctx: *Context) !?bool {
     const system_path = try getSystemConfigPath(ctx);
     defer ctx.allocator.free(system_path);
 
     var arena = std.heap.ArenaAllocator.init(ctx.allocator);
     defer arena.deinit();
-
-    const cfg = try readConfigFileWithAllocator(ctx, system_path, arena.allocator());
+    const cfg = try readConfigFileNonblocking(ctx, system_path, arena.allocator());
     return cfg.color;
 }
 
@@ -694,6 +756,28 @@ pub fn saveSystemConfig(ctx: *Context, cfg: *const Config) !void {
     defer ctx.allocator.free(system_path);
 
     try writeConfigFile(ctx, system_path, cfg);
+}
+
+test "loadSystemColorSetting rejects a FIFO without blocking" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(path.currentIo(), &root_buf);
+    var ctx = Context.init(testing.allocator, root_buf[0..root_len]);
+    defer ctx.deinit();
+
+    const config_path = try getSystemConfigPath(&ctx);
+    defer ctx.allocator.free(config_path);
+    try path.ensureParent(config_path);
+    const config_z = try ctx.allocator.dupeZ(u8, config_path);
+    defer ctx.allocator.free(config_z);
+    switch (linux.errno(linux.mknodat(std.posix.AT.FDCWD, config_z.ptr, @as(u32, linux.S.IFIFO) | 0o600, 0))) {
+        .SUCCESS => {},
+        else => return error.TestUnexpectedResult,
+    }
+
+    try testing.expectError(error.InvalidConfig, loadSystemColorSetting(&ctx));
 }
 
 test "Config initialization and deinitialization" {

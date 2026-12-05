@@ -55,19 +55,29 @@ sudo install -m 755 mere /usr/local/bin/
 
 ### 2. Initialize
 
-Preview what `mere store init` will create, then apply it:
+Preview the filesystem changes, then initialize the store:
 
 ```sh
 sudo mere store init --dry-run
 sudo mere store init
 ```
 
-Add a basic config for the official repository and its public key:
+Releases up to v0.23.2 only create the directories; build from source or use a later release for the default repository setup below. For a fresh root, initialization also downloads the official repository
+configuration and public key. It accepts the key only when its fingerprint
+matches the identity approved in the release binary, requires HTTPS for the
+request and any redirects, and publishes the key before the configuration.
+Existing configuration and keys are preserved. If `mere.pub` already contains another key, the current official key is added alongside it under a fingerprint-specific `.pub` filename rather than replacing it. Bootstrap stages its downloads in a private directory under `/tmp`, which must be writable. Use `--no-defaults` for
+offline setup or a root where you will provide custom repositories and keys
+manually:
 
 ```sh
-sudo curl -so /mere/config.kdl https://pkgs.merelinux.org/config.kdl
-sudo curl -so /mere/keys/mere.pub https://pkgs.merelinux.org/mere.pub
+sudo mere store init --no-defaults
 ```
+
+`--root PATH` and `MERE_ROOT` apply to initialization as well as later
+commands. A user-owned alternate root can be initialized without root
+privileges when the user can write to that prefix.
+
 
 ### 3. Create a profile and install packages
 
