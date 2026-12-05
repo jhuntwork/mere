@@ -2409,44 +2409,53 @@ When the resolver needs to select a package:
 
 ### 22. mere store init - System Layout Initialization
 
-`mere store init` initializes and validates the system-wide Mere filesystem layout and permissions. It is the only supported mechanism for creating and repairing critical `/mere` directories.
+`mere store init` initializes and validates the selected Mere filesystem layout and permissions. It is the supported mechanism for creating and repairing critical `/mere` directories. On a fresh root, it also installs the authenticated official repository configuration and public key unless `--no-defaults` is supplied.
 
 **Requirements**:
-- MUST be run as root
+- MUST be run with write permission to the selected root; root privileges are needed only for a root-owned system prefix
 - MUST be idempotent (safe to run multiple times)
 - MUST report all changes made
-- MUST NOT modify user data, packages, or profiles
+- MUST preserve existing configuration and key files
+- MUST NOT modify packages or profiles
 
 #### 22.1 Purpose
 
 `mere store init` exists to:
-- Ensure correct ownership and permissions
-- Prevent silent misconfiguration
+- Ensure required directory modes and layout
+- Install missing official repository defaults through the existing first-use command
+- Authenticate the official public key against a fingerprint approved in the release binary
+- Preserve custom configuration and keys rather than merging or replacing them implicitly
 - Provide a reproducible installation baseline
-- Avoid reliance on manual setup
 
 #### 22.2 Scope
 
 `mere store init` is responsible for:
 - Creating required directories
-- Setting required ownership and permissions
-- Applying sticky-bit where specified
+- Setting required modes and sticky bits
 - Validating existing installations
-- Reporting misconfigurations
+- On a fresh root, downloading and validating the official configuration and public key over HTTPS
+- Publishing the public key before the configuration, without replacing existing files
+- Reporting misconfigurations and incomplete bootstrap
 
 `mere store init` MUST NOT:
 - Install packages
 - Activate profiles
 - Modify store contents
 - Perform GC
-- Modify user data
+- Replace or merge existing repository configuration
+- Replace existing public keys
+
+An existing custom config is preserved. `--no-defaults` skips network access and repository bootstrap for offline or custom setups.
 
 #### 22.3 Required Directory Layout
 
-After successful `mere store init`, the following directories MUST exist:
+After successful `mere store init`, the directory layout includes:
 
 ```
 /mere/
+├── config.kdl        # installed for a fresh root unless --no-defaults is set
+├── keys/
+│   └── mere.pub      # installed when the config trusts the release-pinned key
 ├── dev/
 │   ├── build/
 │   ├── repo/
@@ -2458,20 +2467,17 @@ After successful `mere store init`, the following directories MUST exist:
 │   ├── packages/
 │   └── repos/
 ├── gc-roots/
-│   ├── profiles/
-│   │   └── system/
-│   └── pins/
+│   └── profiles/
 ├── profiles/
 │   └── system/
 └── store/
 ```
 
-If any required directory is missing, `mere store init` MUST create it.
+`config.kdl` and `mere.pub` are omitted when `--no-defaults` is used or an existing custom setup makes them unnecessary. If any required directory is missing, `mere store init` MUST create it.
 
 #### 22.4 Ownership and Permissions
 
-`mere store init` MUST enforce the canonical directory ownership and mode requirements defined in **9.0.2 Directory Permissions**.
-This section is intentionally non-duplicative to avoid configuration drift in documentation.
+`mere store init` enforces directory modes and sticky-bit requirements. Ownership follows the invoking user for a user-owned prefix; init does not change directory ownership.
 
 **Sticky-bit semantics** (mode 1777):
 - World-writable: any user can create new entries
@@ -2481,13 +2487,20 @@ This section is intentionally non-duplicative to avoid configuration drift in do
 #### 22.5 Hardening Rules
 
 During `mere store init`, the implementation MUST:
-- Ensure all directories exist
-- Apply correct ownership
-- Apply correct permissions
-- Apply sticky-bit where specified
-- Remove unsafe permissions (e.g., group/world write on protected dirs)
-- Refuse to proceed if critical paths are symlinks
-- Refuse to operate if `/mere` is mounted with `nosuid`, `nodev`, `noexec` in incompatible ways
+- Ensure all required directories exist
+- Apply correct modes and sticky bits
+- Refuse paths that exist as non-directories
+- Preserve existing configuration and key files
+- Stage and validate bootstrap downloads in a 0700 private directory under writable `/tmp` before acquiring the store mutation lock; require `/tmp` to be owned by root or the invoking user, and require the sticky bit when it is group/world-writable
+- Restrict bootstrap requests and redirects to HTTPS with a 60-second total timeout and a 15-second connect/stall timeout
+- Cap the config transfer at 16 KiB and the public-key transfer at its fixed 48-byte Mere key-file size
+- Accept only one `mere` repository at the release-approved URL, with default repository/global settings and at most eight approved fingerprints; the structured config is under 1 KiB, leaving room for comments and formatting
+- Require the downloaded config to trust the current release key and the public key to match its BLAKE3 fingerprint
+- Publish the authenticated key before its config using durable no-replace publication
+- Treat post-rename durability failures as visible-but-not-durable and allow a retry to sync existing entries safely
+
+The currently approved fingerprint is `eb3877e48560eaa832db2901e6b6ed36798d49831c76ffb66a2eb20010611265`. The release binary carries this trust anchor independently of the downloaded config and key. For rotation, release a binary containing the new approved fingerprint before changing the endpoint key. During overlap, preserve any existing key file and publish the current key under a fingerprint-specific `.pub` filename. Older binaries fail closed when they encounter a key they do not approve.
+
 
 During system profile activation, the implementation MUST harden each referenced store object:
 - Recompute content hash and verify against manifest (mandatory)
@@ -2507,78 +2520,78 @@ mere store init --dry-run  # short: -n
 ```
 
 **Behavior**:
-- Perform all verification
-- Make no changes
-- Report all deviations
-- Exit non-zero if invalid
+- Inspect directories and existing bootstrap files
+- Make no filesystem changes and make no network requests
+- Report directory repairs and any official config/key downloads that a normal run would attempt
+- Preserve all existing files
 
-**Output format**:
+**Output example**:
 ```
-Checking /mere/store... OK
-Checking /mere/dev/build... FAIL: incorrect permissions (expected 1777, found 0755)
-Checking /mere/gc-roots... OK
-Checking /mere/profiles/system... FAIL: missing directory
+Would create /tmp/mere-root/mere/keys (mode 0755)
+Would download and install official repository configuration: /tmp/mere-root/mere/config.kdl
+Would download and install official repository key: /tmp/mere-root/mere/keys/mere.pub
 
-Summary: 2 issues found
+Summary: 3 changes would be applied
 ```
 
 #### 22.7 Repair Mode
 
 `mere store init` (default behavior) applies repairs when deviations are found. The command is idempotent: running it multiple times when the layout already conforms is a no-op and reports no changes.
 
-**Actions**:
 - Create missing directories
-- Correct ownership
-- Correct permissions
+- Correct directory modes
 - Apply sticky-bit
+- Install only missing official config/key files that pass the release trust checks
 - Report all changes made
 
-**Output format**:
+**Output example**:
 ```
-Creating /mere/profiles/system... done
-Fixing permissions on /mere/dev/build (0755 -> 1777)... done
-Fixing ownership on /mere/store (user:user -> root:root)... done
+Created /mere/keys (mode 0755)
+Installed official repository key: /mere/keys/mere.pub
+Installed official repository configuration: /mere/config.kdl
 
 Summary: 3 changes applied
 ```
 
 #### 22.8 Optional Flags
 
-| Flag               | Behavior                                    |
-| ------------------ | ------------------------------------------- |
-| `--dry-run` / `-n` | Show intended actions only, make no changes |
-| `--verbose`        | Explain each operation in detail            |
+| Flag               | Behavior                                                                      |
+| ------------------ | ----------------------------------------------------------------------------- |
+| `--dry-run` / `-n` | Show intended actions only; make no changes and make no network requests     |
+| `--no-defaults`    | Initialize directories only; skip official config and key downloads          |
+| `--verbose`        | Explain each operation in detail                                              |
 
 **Example dry-run output**:
 ```bash
 $ mere store init --dry-run
 Would create /mere/profiles/system
 Would fix permissions on /mere/dev/build (0755 -> 1777)
-Would fix ownership on /mere/store (user:user -> root:root)
 
-Summary: 3 changes would be applied (dry-run, no changes made)
+Summary: 2 changes would be applied (dry-run, no changes made)
 ```
 
 #### 22.9 Failure Semantics
 
 `mere store init` MUST fail if:
-- Not executed as root
-- Critical directories cannot be created
-- Ownership cannot be applied
-- Filesystem does not support required modes
-- Symlink attacks are detected
-- Existing layout conflicts with spec
+- Required directories cannot be created or repaired
+- Bootstrap downloads fail or exceed documented limits
+- The bootstrap config has an unexpected repository identity or an unapproved fingerprint
+- The public key is malformed or its fingerprint differs from the release-approved identity
+- An existing file conflicts with the bootstrap destination
+- A durable publication is visible but its directory update could not be persisted
 
 **Failure handling**:
-- Failure MUST leave the system unchanged when possible
-- Partial application is acceptable only if each change is atomic
-- All failures MUST be reported with actionable error messages
+- Download and validation failures MUST happen before default config/key publication
+- Existing configuration and keys MUST remain untouched
+- The authenticated key is published before its config; interruption between those steps is safe to retry
+- No-replace publication prevents a concurrent initializer from overwriting a user's file
+- All failures MUST include actionable error messages
 
 **Example failure**:
 ```
-Error: /mere/store is a symlink (expected directory)
-Refusing to proceed - potential symlink attack
-Remove the symlink and run 'mere store init' again
+Error: /mere/store is not a directory
+Refusing to proceed because the path conflicts with the required store layout
+Resolve the conflicting path and run 'mere store init' again
 ```
 
 #### 22.10 Relationship to Other Commands
@@ -2590,25 +2603,24 @@ Remove the symlink and run 'mere store init' again
 - No command except `mere store init` may create top-level `/mere` directories
 
 **Bootstrap order**:
-1. `mere store init` (as root) - create and validate layout
-2. `mere import` or `mere install` - populate store and profiles
-3. `mere activate` - switch to new generation
+1. `mere store init --dry-run` to preview directory repairs and default downloads without network access
+2. `mere store init` to create the layout and, for a fresh root, download and validate the official config and key; `--no-defaults` opts out
+3. `mere profile create` and `mere install` to populate a profile
+4. `mere activate` when switching a native system profile
 
 #### 22.11 Rationale
 
 This design ensures:
 - **Predictable system layout**: No hidden setup steps
-- **No ambient authority**: Explicit initialization required
-- **No dependency on group hacks**: Clear ownership model
-- **No background daemons**: One-time setup command
-- **No permission ambiguity**: Explicit mode specification
-- **Initialization is explicit, auditable, and repeatable**
+- **No ambient trust**: the official key is accepted only when its fingerprint matches the release-approved identity
+- **Explicit initialization**: official defaults are installed only by `store init` and can be skipped with `--no-defaults`
+- **Custom setup is preserved**: existing config and keys are never silently merged or replaced
 
 **Alignment with Mere principles**:
 - **Filesystem as truth**: Layout is inspectable and verifiable
 - **Atomicity over cleverness**: Each directory operation is atomic
-- **Facts separate from policy**: `mere store init` creates structure, doesn't impose policy
-- **Legibility over abstraction**: Plain directories with explicit permissions
+- **Facts separate from policy**: directory modes remain explicit, while the official repository trust anchor is pinned by the release binary
+- **Legibility over abstraction**: plain directories and inspectable KDL configuration
 
 ---
 

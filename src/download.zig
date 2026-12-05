@@ -33,6 +33,7 @@ const Std = errors.StandardErrors;
 pub const DownloadError = Std.OutOfMemory || Std.FileSystem || Std.PermissionDenied || Std.InvalidInput || Std.Network || error{
     ConnectionTimeout,
     SignatureVerificationFailed,
+    DownloadTooLarge,
 };
 
 pub const TransferClient = struct {
@@ -176,6 +177,12 @@ pub const CurlTransferClient = struct {
                     break :blk (temp_file.stat(path.currentIo()) catch break :blk 0).size;
                 };
 
+                if (options.max_bytes) |max_bytes| {
+                    if (final_bytes_total > max_bytes) {
+                        return ctx.failFmt(error.DownloadTooLarge, url, "partial download exceeds the {d}-byte limit", .{max_bytes});
+                    }
+                }
+
                 ctx.debug("partial download already matches expected hash; skipping network transfer", .{});
                 try finalizeTempIntoDestination(ctx, temp_path, dest_abs, dest_exists, options.force);
                 return final_bytes_total;
@@ -197,6 +204,11 @@ pub const CurlTransferClient = struct {
             initial_size = temp_stat.size;
             temp_file.close(path.currentIo());
             can_resume = initial_size > 0;
+            if (options.max_bytes) |max_bytes| {
+                if (initial_size > max_bytes) {
+                    return ctx.failFmt(error.DownloadTooLarge, url, "partial download exceeds the {d}-byte limit", .{max_bytes});
+                }
+            }
 
             if (can_resume) {
                 emit.logFmtSeverity(ctx, null, .info, "resuming download from byte position {d}", .{initial_size});
@@ -228,7 +240,7 @@ pub const CurlTransferClient = struct {
             ctx,
             file,
             url,
-            options.timeout,
+            options,
             initial_size,
             download_id,
             subject,
@@ -237,6 +249,12 @@ pub const CurlTransferClient = struct {
             return ctx.fail(error.FileSystem, temp_path, "failed to determine downloaded size");
         };
         const final_bytes_total = final_stat.size;
+
+        if (options.max_bytes) |max_bytes| {
+            if (final_bytes_total > max_bytes) {
+                return ctx.failFmt(error.DownloadTooLarge, url, "download exceeds the {d}-byte limit", .{max_bytes});
+            }
+        }
 
         if (options.expected_hash != null) {
             const actual_hex_alloc = hash_mod.calculateFileHash(ctx, temp_path) catch |err| {
@@ -281,8 +299,13 @@ pub const CurlTransferClient = struct {
 /// Options for configuring a download operation
 pub const DownloadOptions = struct {
     /// Stall timeout in seconds (used for connect timeout and low-speed timeout).
-    /// This is NOT a wall-clock limit for the full transfer.
     timeout: u32 = default_timeout,
+    /// Optional wall-clock cap for the whole transfer.
+    total_timeout_seconds: ?u32 = null,
+    /// Reject data before writing beyond this size.
+    max_bytes: ?u64 = null,
+    /// Restrict both the initial request and redirects to HTTPS.
+    https_only: bool = false,
     expected_hash: ?[]const u8 = null,
     force: bool = false,
     allow_resume: bool = true,
@@ -300,6 +323,9 @@ const CurlDownloadSession = struct {
     download_id: u64,
     subject: ui.Subject,
     initial_size: u64,
+    max_bytes: ?u64,
+    bytes_written: u64,
+    exceeded_max_bytes: bool = false,
     last_emit_ms: i64 = 0,
     last_emit_current: u64 = 0,
     saw_progress: bool = false,
@@ -308,7 +334,15 @@ const CurlDownloadSession = struct {
 fn curlWriteToFileCallback(ptr: [*]u8, size: usize, nmemb: usize, userdata: *anyopaque) callconv(.c) usize {
     const real_size = size * nmemb;
     const session: *CurlDownloadSession = @ptrCast(@alignCast(userdata));
+    const chunk_size: u64 = @intCast(real_size);
+    if (session.max_bytes) |limit| {
+        if (session.bytes_written > limit or chunk_size > limit - session.bytes_written) {
+            session.exceeded_max_bytes = true;
+            return 0;
+        }
+    }
     session.file.writeStreamingAll(path.currentIo(), ptr[0..real_size]) catch return 0;
+    session.bytes_written += chunk_size;
     return real_size;
 }
 
@@ -342,7 +376,7 @@ fn downloadFileWithCurl(
     ctx: *Context,
     file: std.Io.File,
     url: [:0]const u8,
-    timeout: u32,
+    options: DownloadOptions,
     initial_size: u64,
     download_id: u64,
     subject: ui.Subject,
@@ -357,6 +391,8 @@ fn downloadFileWithCurl(
         .download_id = download_id,
         .subject = subject,
         .initial_size = initial_size,
+        .max_bytes = options.max_bytes,
+        .bytes_written = initial_size,
     };
 
     _ = c.curl_easy_setopt(client.curl, c.CURLOPT_URL, url.ptr);
@@ -368,9 +404,23 @@ fn downloadFileWithCurl(
     _ = c.curl_easy_setopt(client.curl, c.CURLOPT_ERRORBUFFER, &client.error_buffer);
     _ = c.curl_easy_setopt(client.curl, c.CURLOPT_FOLLOWLOCATION, @as(c_long, 1));
     _ = c.curl_easy_setopt(client.curl, c.CURLOPT_MAXREDIRS, @as(c_long, 10));
-    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_CONNECTTIMEOUT, @as(c_long, @intCast(timeout)));
+    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_CONNECTTIMEOUT, @as(c_long, @intCast(options.timeout)));
     _ = c.curl_easy_setopt(client.curl, c.CURLOPT_LOW_SPEED_LIMIT, @as(c_long, 1));
-    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_LOW_SPEED_TIME, @as(c_long, @intCast(timeout)));
+    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_LOW_SPEED_TIME, @as(c_long, @intCast(options.timeout)));
+    // Reinitialize these per transfer because the easy handle is reused.
+    const timeout = c.curl_easy_setopt(client.curl, c.CURLOPT_TIMEOUT, @as(c_long, @intCast(options.total_timeout_seconds orelse 0)));
+    if (timeout != c.CURLE_OK) return ctx.fail(error.Network, url, "failed to set the total download timeout");
+    const initial_protocols: [:0]const u8 = if (options.https_only) "https" else "all";
+    // Keep ordinary redirects on curl's historical network-only defaults;
+    // never let an HTTP(S) response redirect a package download to file://.
+    const redirect_protocols: c_long = if (options.https_only)
+        @as(c_long, c.CURLPROTO_HTTPS)
+    else
+        @as(c_long, c.CURLPROTO_HTTP | c.CURLPROTO_HTTPS | c.CURLPROTO_FTP | c.CURLPROTO_FTPS);
+    const protocol_result = c.curl_easy_setopt(client.curl, c.CURLOPT_PROTOCOLS_STR, initial_protocols.ptr);
+    if (protocol_result != c.CURLE_OK) return ctx.fail(error.Network, url, "failed to set allowed download protocols");
+    const redirect_result = c.curl_easy_setopt(client.curl, c.CURLOPT_REDIR_PROTOCOLS, redirect_protocols);
+    if (redirect_result != c.CURLE_OK) return ctx.fail(error.Network, url, "failed to set allowed redirect protocols");
     _ = c.curl_easy_setopt(client.curl, c.CURLOPT_NOPROGRESS, @as(c_long, 0));
     _ = c.curl_easy_setopt(client.curl, c.CURLOPT_XFERINFOFUNCTION, curlXferInfoCallback);
     _ = c.curl_easy_setopt(client.curl, c.CURLOPT_XFERINFODATA, &session);
@@ -382,6 +432,12 @@ fn downloadFileWithCurl(
     }
 
     const res = c.curl_easy_perform(client.curl);
+    var status_code: c_long = 0;
+    _ = c.curl_easy_getinfo(client.curl, c.CURLINFO_RESPONSE_CODE, &status_code);
+    if (session.exceeded_max_bytes) {
+        if (status_code >= 400) return ctx.failFmt(error.Network, url, "HTTP {d}", .{status_code});
+        return ctx.failFmt(error.DownloadTooLarge, url, "download exceeds the {d}-byte limit", .{options.max_bytes.?});
+    }
     if (res != c.CURLE_OK) {
         if (res == c.CURLE_OPERATION_TIMEDOUT) {
             return ctx.fail(error.ConnectionTimeout, url, "connection timeout or stalled transfer");
@@ -395,8 +451,6 @@ fn downloadFileWithCurl(
         return ctx.fail(error.Network, url, error_msg);
     }
 
-    var status_code: c_long = 0;
-    _ = c.curl_easy_getinfo(client.curl, c.CURLINFO_RESPONSE_CODE, &status_code);
     if (!(status_code == 200 or (std.mem.startsWith(u8, url, "file://") and status_code == 0) or status_code == 206 or (status_code == 416 and initial_size > 0))) {
         return ctx.failFmt(error.Network, url, "HTTP {d}", .{status_code});
     }
@@ -485,7 +539,14 @@ pub fn downloadBatch(
     requests: []const BatchDownloadRequest,
 ) !void {
     if (requests.len == 0) return;
-    if (requests.len == 1 or client.vtable.download_file != CurlTransferClient.downloadFileFn) {
+    var has_constrained_transfer = false;
+    for (requests) |req| {
+        if (req.options.https_only or req.options.max_bytes != null or req.options.total_timeout_seconds != null) {
+            has_constrained_transfer = true;
+            break;
+        }
+    }
+    if (requests.len == 1 or has_constrained_transfer or client.vtable.download_file != CurlTransferClient.downloadFileFn) {
         for (requests) |req| {
             try downloadFile(client, ctx, req.url, req.dest_path, req.options);
         }
@@ -915,6 +976,10 @@ pub fn downloadFile(
         return ctx.fail(error.InvalidInput, url, "invalid url");
     }
 
+    if (options.https_only and !std.mem.startsWith(u8, std.mem.sliceTo(url, 0), "https://")) {
+        return ctx.fail(error.InvalidInput, url, "HTTPS is required for this download");
+    }
+
     ctx.setDiagnosticContext(url, null);
     const url_slice = std.mem.sliceTo(url, 0);
     const download_id = ctx.nextEventId();
@@ -1259,4 +1324,43 @@ test "isValidUrl is stable for file:// URLs" {
     const url = "file:///tmp/testfile";
     try std.testing.expect(isValidUrl(url));
     try std.testing.expect(isValidUrl(url));
+}
+
+test "downloadFile rejects non-HTTPS URLs when required" {
+    var ctx = Context.init(std.testing.allocator, null);
+    defer ctx.deinit();
+    const dummy_client = TransferClient{ .ptr = undefined, .vtable = undefined };
+    try std.testing.expectError(
+        error.InvalidInput,
+        downloadFile(dummy_client, &ctx, "http://example.com/config.kdl", "/tmp/mere-https-test", .{ .https_only = true }),
+    );
+}
+
+test "downloadFile enforces max_bytes while streaming" {
+    const helpers = @import("test_helpers.zig");
+    var test_env = try helpers.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const src_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "bounded-source" });
+    defer ctx.allocator.free(src_path);
+    const dst_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "bounded-destination" });
+    defer ctx.allocator.free(dst_path);
+    const source_bytes = "1234567890";
+    const source_file = try std.Io.Dir.createFileAbsolute(path.currentIo(), src_path, .{});
+    try source_file.writeStreamingAll(path.currentIo(), source_bytes);
+    source_file.close(path.currentIo());
+
+    const url_buf = try std.fmt.allocPrintSentinel(ctx.allocator, "file://{s}", .{src_path}, 0);
+    defer ctx.allocator.free(url_buf);
+    const curl_client = try CurlTransferClient.init(ctx, "mere");
+    defer CurlTransferClient.cleanupFn(ctx, curl_client);
+
+    try std.testing.expectError(
+        error.DownloadTooLarge,
+        downloadFile(curl_client.client(), ctx, url_buf[0.. :0], dst_path, .{ .max_bytes = source_bytes.len - 1 }),
+    );
+    try std.testing.expect(!path.fileExists(dst_path));
 }

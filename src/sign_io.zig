@@ -19,6 +19,7 @@ const KeyKind = enum(u8) {
 };
 
 const key_header_size = 16;
+pub const public_key_file_size: u64 = key_header_size + sign_crypto.c.crypto_sign_PUBLICKEYBYTES;
 
 fn mapOpenOrCreateError(err: anyerror) SignIOError {
     return switch (err) {

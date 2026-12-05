@@ -38,9 +38,37 @@ pub fn setRuntimeIo(io: std.Io) void {
     runtime_io = io;
 }
 
-pub fn createTempDir(
-    prefix: []const u8,
-) !TempDir {
+pub fn createTempDir(prefix: []const u8) !TempDir {
+    return createTempDirWithPermissions(prefix, .default_dir);
+}
+
+fn privateTempParentIsSafe(owner: u32, mode: u32, euid: u32) bool {
+    const owner_allowed = owner == 0 or owner == euid;
+    const shared_writable = (mode & 0o022) != 0;
+    const sticky = (mode & 0o1000) != 0;
+    return owner_allowed and (!shared_writable or sticky);
+}
+
+/// Create a private staging directory under /tmp. When /tmp is writable by
+/// other users, require the sticky bit so they cannot rename this directory.
+pub fn createPrivateTempDir(prefix: []const u8) !TempDir {
+    const linux = std.os.linux;
+    const tmp_path = try std.heap.c_allocator.dupeZ(u8, "/tmp");
+    defer std.heap.c_allocator.free(tmp_path);
+    var statx = std.mem.zeroes(linux.Statx);
+    switch (linux.errno(linux.statx(std.posix.AT.FDCWD, tmp_path.ptr, 0, .{ .MODE = true, .UID = true }, &statx))) {
+        .SUCCESS => {},
+        .ACCES, .PERM => return error.PermissionDenied,
+        .NOENT => return error.FileNotFound,
+        else => return error.FileSystem,
+    }
+    if (statx.mode & linux.S.IFMT != linux.S.IFDIR) return error.NotDir;
+    const mode: u32 = @as(u32, statx.mode) & 0o7777;
+    if (!privateTempParentIsSafe(statx.uid, mode, linux.geteuid())) return error.PermissionDenied;
+    return createTempDirWithPermissions(prefix, .fromMode(0o700));
+}
+
+fn createTempDirWithPermissions(prefix: []const u8, permissions: std.Io.File.Permissions) !TempDir {
     const io = currentIo();
     var random_bytes: [TempDir.random_bytes_count]u8 = undefined;
     io.random(&random_bytes);
@@ -55,13 +83,11 @@ pub fn createTempDir(
     var parent_dir = try std.Io.Dir.openDirAbsolute(io, "/tmp", .{});
     errdefer parent_dir.close(io);
 
-    var dir = try parent_dir.createDirPathOpen(io, dir_name, .{
-        .open_options = .{ .iterate = true },
-    });
-    errdefer {
-        parent_dir.deleteTree(io, dir_name) catch {};
-        dir.close(io);
-    }
+    try parent_dir.createDir(io, dir_name, permissions);
+    errdefer parent_dir.deleteTree(io, dir_name) catch {};
+
+    var dir = try parent_dir.openDir(io, dir_name, .{ .iterate = true });
+    errdefer dir.close(io);
 
     const sub_path_copy = try std.heap.page_allocator.dupe(u8, dir_name);
 
@@ -316,6 +342,23 @@ test "createTempDir generates separator-safe sub_path" {
 
     try std.testing.expect(std.mem.startsWith(u8, td.sub_path, "mere-test_"));
     try std.testing.expect(std.mem.indexOfScalar(u8, td.sub_path, '/') == null);
+}
+
+test "private staging parent requires a trusted owner or sticky shared-writable mode" {
+    try std.testing.expect(privateTempParentIsSafe(0, 0o1777, 1000));
+    try std.testing.expect(privateTempParentIsSafe(1000, 0o700, 1000));
+    try std.testing.expect(!privateTempParentIsSafe(2000, 0o1777, 1000));
+    try std.testing.expect(!privateTempParentIsSafe(0, 0o0777, 1000));
+    try std.testing.expect(privateTempParentIsSafe(0, 0o1775, 1000));
+}
+
+test "createPrivateTempDir creates an owner-only staging directory" {
+    var td = try createPrivateTempDir("mere-private-test");
+    defer td.cleanup();
+
+    const stat = try td.dir.statFile(currentIo(), ".", .{ .follow_symlinks = false });
+    const mode = stat.permissions.toMode() & 0o777;
+    try std.testing.expectEqual(@as(u32, 0), mode & 0o077);
 }
 
 test "Make an absolute path with leading dirs" {
