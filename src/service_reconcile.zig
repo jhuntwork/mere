@@ -325,7 +325,7 @@ fn writeDinitService(ctx: *mere.Context, service_root: []const u8, service: *con
 
     switch (service.service_type) {
         .daemon => {
-            try appendCommand(&content, allocator, "command = ", service.command.items);
+            try appendCommand(ctx, &content, service.name, "command = ", service.command.items);
             if (service.ready_notification) |fd| {
                 const line = std.fmt.allocPrint(allocator, "ready-notification = pipefd:{d}\n", .{fd}) catch return error.OutOfMemory;
                 defer allocator.free(line);
@@ -338,8 +338,8 @@ fn writeDinitService(ctx: *mere.Context, service_root: []const u8, service: *con
             }
         },
         .oneshot => {
-            try appendCommand(&content, allocator, "command = ", service.up.items);
-            try appendCommand(&content, allocator, "stop-command = ", service.down.items);
+            try appendCommand(ctx, &content, service.name, "command = ", service.up.items);
+            try appendCommand(ctx, &content, service.name, "stop-command = ", service.down.items);
         },
     }
 
@@ -365,19 +365,63 @@ fn writeDinitService(ctx: *mere.Context, service_root: []const u8, service: *con
     };
 }
 
+/// Write a dinit command setting with each argument kept as one word.
+///
+/// dinit splits a command line on whitespace, and gives `"`, `\`, `#` and `$`
+/// special meaning (dinit-service(5)). An argument is written as it is when it
+/// holds none of those, so ordinary service files do not change. Any other
+/// argument is double-quoted, with `"` and `\` escaped and `$` doubled so that
+/// it is not treated as a variable. A newline would start a new setting, so it
+/// is refused.
 fn appendCommand(
+    ctx: *mere.Context,
     content: *std.ArrayList(u8),
-    allocator: std.mem.Allocator,
+    service_name: []const u8,
     prefix: []const u8,
     args: []const []const u8,
 ) ReconcileError!void {
     if (args.len == 0) return;
+    const allocator = ctx.allocator;
     content.appendSlice(allocator, prefix) catch return error.OutOfMemory;
     for (args, 0..) |arg, index| {
         if (index > 0) content.append(allocator, ' ') catch return error.OutOfMemory;
-        content.appendSlice(allocator, arg) catch return error.OutOfMemory;
+        for (arg) |byte| {
+            if (byte == '\n' or byte == '\r' or byte == 0) {
+                return ctx.failFmt(
+                    error.InvalidInput,
+                    service_name,
+                    "argument {d} of '{s}' contains a newline or NUL byte, which a dinit service file cannot hold",
+                    .{ index + 1, std.mem.trim(u8, prefix, " =") },
+                );
+            }
+        }
+        if (isPlainWord(arg)) {
+            content.appendSlice(allocator, arg) catch return error.OutOfMemory;
+            continue;
+        }
+        content.append(allocator, '"') catch return error.OutOfMemory;
+        for (arg) |byte| {
+            switch (byte) {
+                '"', '\\' => content.appendSlice(allocator, &.{ '\\', byte }) catch return error.OutOfMemory,
+                '$' => content.appendSlice(allocator, "$$") catch return error.OutOfMemory,
+                else => content.append(allocator, byte) catch return error.OutOfMemory,
+            }
+        }
+        content.append(allocator, '"') catch return error.OutOfMemory;
     }
     content.append(allocator, '\n') catch return error.OutOfMemory;
+}
+
+/// Whether dinit reads `arg` back as the same single word without quoting.
+fn isPlainWord(arg: []const u8) bool {
+    if (arg.len == 0) return false;
+    for (arg) |byte| {
+        switch (byte) {
+            'a'...'z', 'A'...'Z', '0'...'9', '/', '.', '_', '-', '+', '=', ':', ',', '@', '%', '~', '^' => {},
+            else => return false,
+        }
+    }
+    return true;
 }
 
 fn validServiceName(name: []const u8) bool {
@@ -550,6 +594,87 @@ test "reconcileDinit rejects package services named like the essential bundle" {
         const entry = try writeEssentialFixture(&env.ctx, a, env.path, reserved, false);
         try std.testing.expectError(error.DuplicateService, reconcileDinit(&env.ctx, &.{entry}, &.{}));
     }
+}
+
+test "dinit commands keep each argument as one word" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const allocator = env.ctx.allocator;
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(allocator);
+
+    // Plain words are written exactly as before.
+    try appendCommand(&env.ctx, &content, "svc", "command = ", &.{ "/usr/bin/dropbear", "-p", "0.0.0.0:22", "--address=unix:path=/run/x" });
+    try std.testing.expectEqualStrings("command = /usr/bin/dropbear -p 0.0.0.0:22 --address=unix:path=/run/x\n", content.items);
+
+    // Whitespace, quoting characters, comments, variables and empty words are protected.
+    content.clearRetainingCapacity();
+    try appendCommand(&env.ctx, &content, "svc", "command = ", &.{
+        "/bin/sh", "-c", "install -d /run/x && exec x", "say \"hi\"", "back\\slash", "a #b", "$HOME", "",
+    });
+    try std.testing.expectEqualStrings(
+        "command = /bin/sh -c \"install -d /run/x && exec x\" \"say \\\"hi\\\"\" \"back\\\\slash\" \"a #b\" \"$$HOME\" \"\"\n",
+        content.items,
+    );
+
+    // No arguments writes nothing, so an absent stop-command stays absent.
+    content.clearRetainingCapacity();
+    try appendCommand(&env.ctx, &content, "svc", "stop-command = ", &.{});
+    try std.testing.expectEqual(@as(usize, 0), content.items.len);
+}
+
+test "dinit commands refuse an argument that would start a new setting" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(env.ctx.allocator);
+    for ([_][]const u8{ "a\nb", "a\rb", "a\x00b" }) |bad| {
+        try std.testing.expectError(
+            error.InvalidInput,
+            appendCommand(&env.ctx, &content, "svc", "command = ", &.{ "/bin/true", bad }),
+        );
+        const diagnostic = env.ctx.getDiagnosticContext();
+        try std.testing.expectEqualStrings("svc", diagnostic.subject.?);
+        try std.testing.expect(std.mem.indexOf(u8, diagnostic.details orelse "", "argument 2") != null);
+    }
+}
+
+test "reconcileDinit writes service arguments that contain spaces as one word" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const entry = try writeEssentialFixture(&env.ctx, a, env.path, "quoted", false);
+    // The fixture's command is replaced on disk with one that needs quoting.
+    var data = meta.Data.init(env.ctx.allocator);
+    defer data.deinit();
+    var service = meta.Service.init(env.ctx.allocator);
+    service.name = try env.ctx.allocator.dupe(u8, "quoted");
+    service.service_type = .daemon;
+    try service.command.append(env.ctx.allocator, try env.ctx.allocator.dupe(u8, "/bin/sh"));
+    try service.command.append(env.ctx.allocator, try env.ctx.allocator.dupe(u8, "-c"));
+    try service.command.append(env.ctx.allocator, try env.ctx.allocator.dupe(u8, "echo one && echo two"));
+    try data.services.append(env.ctx.allocator, service);
+    try meta.writeFile(env.ctx.allocator, entry.store_path, &data);
+
+    try reconcileDinit(&env.ctx, &.{entry}, &.{});
+
+    const service_path = try std.fs.path.join(a, &.{ env.path, "usr", "share", "dinit.d", "quoted" });
+    const written = try std.Io.Dir.cwd().readFileAlloc(path.currentIo(), service_path, a, .limited(4096));
+    try std.testing.expect(std.mem.indexOf(u8, written, "command = /bin/sh -c \"echo one && echo two\"\n") != null);
 }
 
 fn sweepStage(allocator: std.mem.Allocator, a_dir: []const u8, b_dir: []const u8, root: []const u8) !void {
