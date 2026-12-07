@@ -390,7 +390,7 @@ fn appendCommand(
                 return ctx.failFmt(
                     error.InvalidInput,
                     service_name,
-                    "argument {d} of '{s}' contains a newline or NUL byte, which a dinit service file cannot hold",
+                    "argument {d} of '{s}' contains a newline, carriage return or NUL byte, which a dinit service file cannot hold",
                     .{ index + 1, std.mem.trim(u8, prefix, " =") },
                 );
             }
@@ -412,13 +412,16 @@ fn appendCommand(
     content.append(allocator, '\n') catch return error.OutOfMemory;
 }
 
-/// Whether dinit reads `arg` back as the same single word without quoting.
+/// Whether dinit reads `arg` back as the same single word without quoting:
+/// no whitespace or control byte, and none of the characters `"`, `\`, `#`
+/// and `$` that dinit treats specially.
 fn isPlainWord(arg: []const u8) bool {
     if (arg.len == 0) return false;
     for (arg) |byte| {
+        if (byte <= ' ' or byte == 0x7f) return false;
         switch (byte) {
-            'a'...'z', 'A'...'Z', '0'...'9', '/', '.', '_', '-', '+', '=', ':', ',', '@', '%', '~', '^' => {},
-            else => return false,
+            '"', '\\', '#', '$' => return false,
+            else => {},
         }
     }
     return true;
@@ -608,8 +611,8 @@ test "dinit commands keep each argument as one word" {
     defer content.deinit(allocator);
 
     // Plain words are written exactly as before.
-    try appendCommand(&env.ctx, &content, "svc", "command = ", &.{ "/usr/bin/dropbear", "-p", "0.0.0.0:22", "--address=unix:path=/run/x" });
-    try std.testing.expectEqualStrings("command = /usr/bin/dropbear -p 0.0.0.0:22 --address=unix:path=/run/x\n", content.items);
+    try appendCommand(&env.ctx, &content, "svc", "command = ", &.{ "/usr/bin/dropbear", "-p", "0.0.0.0:22", "[::]:22", "--address=unix:path=/run/x" });
+    try std.testing.expectEqualStrings("command = /usr/bin/dropbear -p 0.0.0.0:22 [::]:22 --address=unix:path=/run/x\n", content.items);
 
     // Whitespace, quoting characters, comments, variables and empty words are protected.
     content.clearRetainingCapacity();
@@ -675,6 +678,80 @@ test "reconcileDinit writes service arguments that contain spaces as one word" {
     const service_path = try std.fs.path.join(a, &.{ env.path, "usr", "share", "dinit.d", "quoted" });
     const written = try std.Io.Dir.cwd().readFileAlloc(path.currentIo(), service_path, a, .limited(4096));
     try std.testing.expect(std.mem.indexOf(u8, written, "command = /bin/sh -c \"echo one && echo two\"\n") != null);
+}
+
+/// Split a dinit setting value into words using the rules in dinit-service(5):
+/// whitespace separates words, double quotes group, a backslash escapes the next
+/// byte (even inside quotes), `$$` is a literal dollar sign, and `#` after
+/// whitespace starts a comment. Used to check that the generated text means what
+/// the recipe said.
+fn dinitWords(allocator: std.mem.Allocator, value: []const u8) ![][]u8 {
+    var words: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (words.items) |word| allocator.free(word);
+        words.deinit(allocator);
+    }
+    var current: std.ArrayList(u8) = .empty;
+    defer current.deinit(allocator);
+    var in_word = false;
+    var quoted = false;
+    var i: usize = 0;
+    while (i < value.len) : (i += 1) {
+        const byte = value[i];
+        if (byte == '\\' and i + 1 < value.len) {
+            i += 1;
+            try current.append(allocator, value[i]);
+            in_word = true;
+        } else if (byte == '"') {
+            quoted = !quoted;
+            in_word = true;
+        } else if (byte == '$' and i + 1 < value.len and value[i + 1] == '$') {
+            i += 1;
+            try current.append(allocator, '$');
+            in_word = true;
+        } else if (!quoted and byte == '#' and !in_word) {
+            break;
+        } else if (!quoted and (byte == ' ' or byte == '\t')) {
+            if (in_word) try words.append(allocator, try current.toOwnedSlice(allocator));
+            in_word = false;
+        } else {
+            try current.append(allocator, byte);
+            in_word = true;
+        }
+    }
+    if (in_word) try words.append(allocator, try current.toOwnedSlice(allocator));
+    return words.toOwnedSlice(allocator);
+}
+
+test "dinit reads quoted service commands back as the original arguments" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const allocator = env.ctx.allocator;
+    const original = [_][]const u8{
+        "/bin/sh",   "-c",        "install -d /run/x && exec x", "say \"hi\"", "back\\slash",
+        "a #b",      "#leading",  "$HOME",                       "${X}",       "",
+        "[::]:22",   "'literal'", "*.conf",                      "a;b|c&d",    "caf\xc3\xa9",
+        "tab\there",
+    };
+    for ([_][]const u8{ "command = ", "stop-command = " }) |prefix| {
+        var content: std.ArrayList(u8) = .empty;
+        defer content.deinit(allocator);
+        try appendCommand(&env.ctx, &content, "svc", prefix, &original);
+        try std.testing.expect(std.mem.startsWith(u8, content.items, prefix));
+        try std.testing.expectEqual(@as(u8, '\n'), content.items[content.items.len - 1]);
+        const line = content.items[prefix.len .. content.items.len - 1];
+        const words = try dinitWords(allocator, line);
+        defer {
+            for (words) |word| allocator.free(word);
+            allocator.free(words);
+        }
+        try std.testing.expectEqual(original.len, words.len);
+        for (original, words) |want, got| try std.testing.expectEqualStrings(want, got);
+    }
 }
 
 fn sweepStage(allocator: std.mem.Allocator, a_dir: []const u8, b_dir: []const u8, root: []const u8) !void {
