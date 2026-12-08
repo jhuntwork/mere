@@ -350,6 +350,12 @@ pub const CLI = struct {
                 };
                 mere.ui.emit.logSegmentsSeverity(ctx, commandPhase(args.command_path), .err, &error_segments);
             }
+        } else if (!result.success) {
+            // Every failure gets exactly one error line, even from a handler
+            // that reported nothing, so a non-zero exit is never silent.
+            var name_buf: [128]u8 = undefined;
+            const name = joinCommandPath(&name_buf, args.command_path);
+            mere.ui.emit.logFmtSeverity(ctx, commandPhase(args.command_path), .err, "error: {s} failed", .{name});
         }
 
         return result.exit_code;
@@ -767,6 +773,15 @@ pub const CLI = struct {
             }
         }
         return null;
+    }
+
+    fn joinCommandPath(buf: []u8, command_path: []const []const u8) []const u8 {
+        var writer = std.Io.Writer.fixed(buf);
+        writer.writeAll("mere") catch return "command";
+        for (command_path) |part| {
+            writer.print(" {s}", .{part}) catch return "command";
+        }
+        return writer.buffered();
     }
 
     fn commandPhase(command_path: []const []const u8) ?mere.ui.Phase {

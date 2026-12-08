@@ -673,8 +673,8 @@ pub fn upgradePackagesFromConfig(
     const expected_profile_state = if (initial_profile_state) |*state_manifest| state_manifest else null;
 
     const phase_name: []const u8 = if (pkg_names.len == 0) profile_name else if (pkg_names.len == 1) pkg_names[0] else "multiple";
-    emit.phaseStart(ctx, .install, .{ .name = phase_name });
-    errdefer emit.phaseEnd(ctx, .install, false);
+    emit.phaseStart(ctx, .upgrade, .{ .name = phase_name });
+    errdefer emit.phaseEnd(ctx, .upgrade, false);
 
     var repocaches = try repo_sources.createCaches(ctx, &config);
     defer {
@@ -728,14 +728,14 @@ pub fn upgradePackagesFromConfig(
     resolution.setRequestedIntent(requested_state.packages.items);
 
     if (dry_run) {
-        emitResolutionDiff(ctx, profile_name, resolution.plan.sorted, .install);
-        emit.logLineSeverity(ctx, .install, .info, "dry run: no changes made");
-        emit.phaseEnd(ctx, .install, true);
+        emitResolutionDiff(ctx, profile_name, resolution.plan.sorted, .upgrade);
+        emit.logLineSeverity(ctx, .upgrade, .info, "dry run: no changes made");
+        emit.phaseEnd(ctx, .upgrade, true);
         return .completed;
     }
 
-    const behavior = try realizeProfile(ctx, &resolution, client, false, verify_store, profile_name, null, .install, expected_profile_state);
-    emit.phaseEnd(ctx, .install, true);
+    const behavior = try realizeProfile(ctx, &resolution, client, false, verify_store, profile_name, null, .upgrade, expected_profile_state);
+    emit.phaseEnd(ctx, .upgrade, true);
     return switch (behavior) {
         .store_only_system_deferred => .store_only_system_activation_deferred,
         .store_only_requested, .activate_profile => .completed,
