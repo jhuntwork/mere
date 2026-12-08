@@ -85,7 +85,7 @@ pub const WorkspaceManager = struct {
         }
 
         // Create workspace root path: {build_root}/{recipe_name}-{version}-{release}-{uuid}
-        const recipe_root = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}-{d}-{s}", .{ build_root, pkg_name, pkg_version, pkg_release, uuid_hex });
+        const recipe_root = try allocator.print("{s}/{s}-{s}-{d}-{s}", .{ build_root, pkg_name, pkg_version, pkg_release, uuid_hex });
         errdefer allocator.free(recipe_root);
         errdefer if (std.fs.path.dirname(recipe_root)) |parent_path| {
             if (path.openExistingDir(parent_path) catch null) |parent_dir| {

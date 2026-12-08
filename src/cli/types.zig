@@ -151,7 +151,7 @@ pub const CommandResult = struct {
         return CommandResult{
             .success = false,
             .exit_code = exit_code,
-            .message = try std.fmt.allocPrint(allocator, fmt, args),
+            .message = try allocator.print(fmt, args),
         };
     }
 

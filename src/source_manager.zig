@@ -183,14 +183,14 @@ pub fn download(ctx: *mere.Context, config: DownloadConfig) !DownloadResult {
 
         var url_with_sentinel: []const u8 = undefined;
         if (std.mem.indexOf(u8, expanded_url, "://") != null) {
-            url_with_sentinel = std.fmt.allocPrintSentinel(arena_alloc, "{s}", .{expanded_url}, 0) catch {
+            url_with_sentinel = arena_alloc.printSentinel("{s}", .{expanded_url}, 0) catch {
                 ctx.setDiagnosticContext(expanded_url, "failed to allocate source url");
                 ctx.allocator.free(cache_dir);
                 return Error.OutOfMemory;
             };
         } else {
             const src_file_path = try std.fs.path.join(arena_alloc, &.{ config.recipe_dir, expanded_url });
-            url_with_sentinel = std.fmt.allocPrintSentinel(arena_alloc, "file://{s}", .{src_file_path}, 0) catch {
+            url_with_sentinel = arena_alloc.printSentinel("file://{s}", .{src_file_path}, 0) catch {
                 ctx.setDiagnosticContext(src_file_path, "failed to allocate source file url");
                 ctx.allocator.free(cache_dir);
                 return Error.OutOfMemory;
@@ -544,7 +544,7 @@ test "download validates hashes independently" {
     const client = download_mod.TransferClient{ .ptr = @ptrCast(&dummy), .vtable = &vtable };
 
     // Create recipe with hash validation
-    const kdl_text = try std.fmt.allocPrint(test_env.ctx.allocator,
+    const kdl_text = try test_env.ctx.allocator.print(
         \\recipe {{
         \\    name "testpkg"
         \\    version "1.0"
@@ -628,7 +628,7 @@ test "download writes cache file with expected content (atomic rename smoke)" {
     try path_mod.ensureDirExists(cache_dir);
 
     // Create minimal recipe with one source
-    const kdl_text = try std.fmt.allocPrint(test_env.ctx.allocator,
+    const kdl_text = try test_env.ctx.allocator.print(
         \\recipe {{
         \\    name "atomic"
         \\    version "0.1"
@@ -714,7 +714,7 @@ test "download reports read errors in cache-to-workspace copy fallback" {
     defer test_env.ctx.allocator.free(sources_dir);
     try path_mod.ensureDirExists(sources_dir);
 
-    const kdl_text = try std.fmt.allocPrint(test_env.ctx.allocator,
+    const kdl_text = try test_env.ctx.allocator.print(
         \\recipe {{
         \\    name "fallback-read-error"
         \\    version "1.0"
@@ -792,7 +792,7 @@ test "download reports permission errors in cache-to-workspace fallback" {
     defer sources_dir_handle.close(path_mod.currentIo());
     try sources_dir_handle.setPermissions(path_mod.currentIo(), .fromMode(0o555));
 
-    const kdl_text = try std.fmt.allocPrint(test_env.ctx.allocator,
+    const kdl_text = try test_env.ctx.allocator.print(
         \\recipe {{
         \\    name "fallback-perm-error"
         \\    version "1.0"
@@ -878,7 +878,7 @@ test "download accepts pre-existing matching workspace source" {
         try workspace_file.writeStreamingAll(path_mod.currentIo(), src_content);
     }
 
-    const kdl_text = try std.fmt.allocPrint(test_env.ctx.allocator,
+    const kdl_text = try test_env.ctx.allocator.print(
         \\recipe {{
         \\    name "existing-match"
         \\    version "1.0"
@@ -962,7 +962,7 @@ test "download rejects conflicting pre-existing workspace source" {
         try workspace_file.writeStreamingAll(path_mod.currentIo(), "different-content");
     }
 
-    const kdl_text = try std.fmt.allocPrint(test_env.ctx.allocator,
+    const kdl_text = try test_env.ctx.allocator.print(
         \\recipe {{
         \\    name "existing-conflict"
         \\    version "1.0"
@@ -1039,7 +1039,7 @@ test "download replaces a cached source whose hash no longer matches the recipe"
     defer test_env.ctx.allocator.free(sources_dir);
     try path_mod.ensureDirExists(sources_dir);
 
-    const kdl_text = try std.fmt.allocPrint(test_env.ctx.allocator,
+    const kdl_text = try test_env.ctx.allocator.print(
         \\recipe {{
         \\    name "stale-cache"
         \\    version "1.0"

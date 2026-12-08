@@ -31,7 +31,7 @@ pub const StagedDinit = struct {
 
     pub fn commit(self: *StagedDinit) ReconcileError!void {
         const io = path.currentIo();
-        const backup_root = std.fmt.allocPrint(self.allocator, "{s}.mere-old", .{self.service_root}) catch
+        const backup_root = self.allocator.print("{s}.mere-old", .{self.service_root}) catch
             return error.OutOfMemory;
 
         // An unresolved backup belongs to an earlier failed publication. Do
@@ -157,7 +157,7 @@ pub fn finalizeDinitBackup(allocator: std.mem.Allocator, generation_root: []cons
         return error.OutOfMemory;
     };
     defer allocator.free(service_root);
-    const backup_root = std.fmt.allocPrint(allocator, "{s}.mere-old", .{service_root}) catch {
+    const backup_root = allocator.print("{s}.mere-old", .{service_root}) catch {
         return error.OutOfMemory;
     };
     defer allocator.free(backup_root);
@@ -191,7 +191,7 @@ pub fn stageDinit(
     const service_root = std.fs.path.join(allocator, &.{ generation_root, "usr", "share", "dinit.d" }) catch
         return error.OutOfMemory;
     errdefer allocator.free(service_root);
-    const stage_root = std.fmt.allocPrint(allocator, "{s}.mere-new", .{service_root}) catch return error.OutOfMemory;
+    const stage_root = allocator.print("{s}.mere-new", .{service_root}) catch return error.OutOfMemory;
     errdefer allocator.free(stage_root);
 
     path.deleteTreeAbsolute(stage_root) catch |err| switch (err) {
@@ -312,7 +312,7 @@ fn writeDinitService(ctx: *mere.Context, service_root: []const u8, service: *con
     const io = path.currentIo();
     const file_path = std.fs.path.join(allocator, &.{ service_root, service.name }) catch return error.OutOfMemory;
     defer allocator.free(file_path);
-    const temp_path = std.fmt.allocPrint(allocator, "{s}.mere-new", .{file_path}) catch return error.OutOfMemory;
+    const temp_path = allocator.print("{s}.mere-new", .{file_path}) catch return error.OutOfMemory;
     defer allocator.free(temp_path);
 
     var content: std.ArrayList(u8) = .empty;
@@ -328,12 +328,12 @@ fn writeDinitService(ctx: *mere.Context, service_root: []const u8, service: *con
         .daemon => {
             try appendCommand(ctx, &content, service.name, "command = ", service.command.items);
             if (service.ready_notification) |fd| {
-                const line = std.fmt.allocPrint(allocator, "ready-notification = pipefd:{d}\n", .{fd}) catch return error.OutOfMemory;
+                const line = allocator.print("ready-notification = pipefd:{d}\n", .{fd}) catch return error.OutOfMemory;
                 defer allocator.free(line);
                 content.appendSlice(allocator, line) catch return error.OutOfMemory;
             }
             if (service.log) {
-                const line = std.fmt.allocPrint(allocator, "logfile = /var/log/{s}.log\n", .{service.name}) catch return error.OutOfMemory;
+                const line = allocator.print("logfile = /var/log/{s}.log\n", .{service.name}) catch return error.OutOfMemory;
                 defer allocator.free(line);
                 content.appendSlice(allocator, line) catch return error.OutOfMemory;
             }
@@ -345,7 +345,7 @@ fn writeDinitService(ctx: *mere.Context, service_root: []const u8, service: *con
     }
 
     for (service.depends_on.items) |dependency| {
-        const line = std.fmt.allocPrint(allocator, "depends-on = {s}\n", .{dependency}) catch return error.OutOfMemory;
+        const line = allocator.print("depends-on = {s}\n", .{dependency}) catch return error.OutOfMemory;
         defer allocator.free(line);
         content.appendSlice(allocator, line) catch return error.OutOfMemory;
     }

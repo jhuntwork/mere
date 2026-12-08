@@ -57,8 +57,7 @@ pub const PathConflict = struct {
     target_b: []const u8,
 
     pub fn format(self: PathConflict, allocator: std.mem.Allocator) ![]const u8 {
-        return std.fmt.allocPrint(
-            allocator,
+        return allocator.print(
             "path conflict: '{s}' claimed by both '{s}' (-> {s}) and '{s}' (-> {s})",
             .{ self.path, self.package_a, self.target_a, self.package_b, self.target_b },
         );
@@ -1108,7 +1107,7 @@ fn publishProfileRootLocked(
     var random_bytes: [6]u8 = undefined;
     path.currentIo().random(&random_bytes);
     const suffix = std.fmt.bytesToHex(random_bytes, .lower);
-    const stage_dir = std.fmt.allocPrint(ctx.allocator, "{s}/.root-new-{s}", .{ profile_dir, suffix }) catch {
+    const stage_dir = ctx.allocator.print("{s}/.root-new-{s}", .{ profile_dir, suffix }) catch {
         return ctx.fail(ProfileError.OutOfMemory, profile_dir, "failed to allocate staged root path");
     };
     defer ctx.allocator.free(stage_dir);
@@ -1271,7 +1270,7 @@ fn createGenerationWithRealizerRunner(
     // Build outside the visible gen-N namespace. The final rename is the
     // publication point; an interrupted realization can leave only a staging
     // directory, never a generation that activation may select.
-    const stage_path = std.fmt.allocPrint(ctx.allocator, "{s}.staging", .{gen_path}) catch {
+    const stage_path = ctx.allocator.print("{s}.staging", .{gen_path}) catch {
         return ProfileError.OutOfMemory;
     };
     defer ctx.allocator.free(stage_path);
@@ -2050,7 +2049,7 @@ test "createGeneration detects conflicts against retained parent paths" {
     defer allocator.free(abandoned_generation);
     try std.testing.expect(!path.fileExists(abandoned_generation));
 
-    const abandoned_staging = try std.fmt.allocPrint(allocator, "{s}.staging", .{abandoned_generation});
+    const abandoned_staging = try allocator.print("{s}.staging", .{abandoned_generation});
     defer allocator.free(abandoned_staging);
     try std.testing.expect(!path.fileExists(abandoned_staging));
 }

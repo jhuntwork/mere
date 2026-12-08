@@ -38,7 +38,7 @@ fn handleBuild(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!type
         return types.CommandResult{
             .success = false,
             .exit_code = 2,
-            .message = try std.fmt.allocPrint(ctx.allocator, "Invalid recipe path: '{s}'", .{recipe_path}),
+            .message = try ctx.allocator.print("Invalid recipe path: '{s}'", .{recipe_path}),
         };
     }
 

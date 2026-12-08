@@ -420,7 +420,7 @@ fn createExtractionStageDir(ctx: *Context, target_abs: []const u8) ![]const u8 {
     p.currentIo().random(&rand_bytes);
     const suffix = std.fmt.bytesToHex(rand_bytes, .lower);
 
-    return std.fmt.allocPrint(ctx.allocator, "{s}/.{s}.extract-stage-{s}", .{ parent, base, suffix[0..] }) catch {
+    return ctx.allocator.print("{s}/.{s}.extract-stage-{s}", .{ parent, base, suffix[0..] }) catch {
         return ctx.fail(ExtractError.OutOfMemory, target_abs, "failed to allocate extraction stage directory");
     };
 }

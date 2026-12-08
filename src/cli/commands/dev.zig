@@ -154,7 +154,7 @@ fn handleHash(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types
         return types.CommandResult{
             .success = false,
             .exit_code = 2,
-            .message = try std.fmt.allocPrint(ctx.allocator, "Invalid file path: '{s}'", .{file_path}),
+            .message = try ctx.allocator.print("Invalid file path: '{s}'", .{file_path}),
         };
     }
 
@@ -169,7 +169,7 @@ fn handleHash(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types
     };
 
     // Return the computed hash in "hash  filename" format (compatible with sha256sum)
-    const formatted = try std.fmt.allocPrint(ctx.allocator, "{s}  {s}", .{ hash_str, file_path });
+    const formatted = try ctx.allocator.print("{s}  {s}", .{ hash_str, file_path });
     // Free the temporary hash string returned by calculateFileHash
     ctx.allocator.free(hash_str);
     return types.CommandResult{
@@ -188,7 +188,7 @@ fn handleValidate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
         return types.CommandResult{
             .success = false,
             .exit_code = 2,
-            .message = try std.fmt.allocPrint(ctx.allocator, "Invalid recipe path: '{s}'", .{recipe_path}),
+            .message = try ctx.allocator.print("Invalid recipe path: '{s}'", .{recipe_path}),
         };
     }
 
@@ -205,7 +205,7 @@ fn handleValidate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
 
     return types.CommandResult{
         .success = true,
-        .message = try std.fmt.allocPrint(ctx.allocator, "Recipe valid: {s}", .{recipe_path}),
+        .message = try ctx.allocator.print("Recipe valid: {s}", .{recipe_path}),
     };
 }
 
@@ -242,7 +242,7 @@ fn emitCleanSummaryResult(ctx: *mere.Context, parts: []const CleanSummaryPart) !
         if (idx > 0) {
             try appendOwnedSegment(ctx.allocator, &segments, ", ", .normal);
         }
-        const count_text = try std.fmt.allocPrint(ctx.allocator, "{d}", .{part.count});
+        const count_text = try ctx.allocator.print("{d}", .{part.count});
         defer ctx.allocator.free(count_text);
 
         try appendOwnedSegment(ctx.allocator, &segments, "removed", .success);
@@ -391,7 +391,7 @@ fn handleRepoRemove(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
         return types.CommandResult{
             .success = false,
             .exit_code = 2,
-            .message = try std.fmt.allocPrint(ctx.allocator, "Invalid release number: '{s}'", .{release_str}),
+            .message = try ctx.allocator.print("Invalid release number: '{s}'", .{release_str}),
         };
     };
 
@@ -402,7 +402,7 @@ fn handleRepoRemove(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
             return types.CommandResult{
                 .success = false,
                 .exit_code = 2,
-                .message = try std.fmt.allocPrint(ctx.allocator, "Invalid key file path: '{s}'", .{kp}),
+                .message = try ctx.allocator.print("Invalid key file path: '{s}'", .{kp}),
             };
         }
     }
@@ -413,7 +413,7 @@ fn handleRepoRemove(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
     };
 
     var release_buf: [32]u8 = undefined;
-    const release_text = std.fmt.bufPrint(&release_buf, "{d}", .{release}) catch return MereError.OutOfMemory;
+    const release_text = std.mem.print(&release_buf, "{d}", .{release}) catch return MereError.OutOfMemory;
     const remove_segments = [_]mere.ui.Segment{
         .{ .text = "package ", .kind = .normal },
         .{ .text = "removed", .kind = .success },

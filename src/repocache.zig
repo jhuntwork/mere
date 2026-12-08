@@ -81,7 +81,7 @@ fn computeCacheIdentity(
     const hex16 = std.fmt.bytesToHex(digest[0..8].*, .lower);
 
     // Format as "{name}-{hex16}"
-    return std.fmt.allocPrint(allocator, "{s}-{s}", .{ name, hex16[0..16] });
+    return allocator.print("{s}-{s}", .{ name, hex16[0..16] });
 }
 
 pub const RepoCache = struct {
@@ -447,7 +447,7 @@ pub const RepoCache = struct {
         const archive_base_url = try self.archiveBaseUrl();
         defer self.ctx.allocator.free(archive_base_url);
 
-        const result = std.fmt.allocPrint(self.ctx.allocator, "{s}/{s}\x00", .{ archive_base_url, archive_name }) catch {
+        const result = self.ctx.allocator.print("{s}/{s}\x00", .{ archive_base_url, archive_name }) catch {
             return RepoCacheError.OutOfMemory;
         };
         return @ptrCast(result[0 .. result.len - 1 :0]);
@@ -482,7 +482,7 @@ pub const RepoCache = struct {
     /// "<file://...>/packages" resolves to the packages/ subdir.
     fn archiveBaseUrl(self: *RepoCache) ![]const u8 {
         const url_base = trimTrailingSlash(self.url);
-        return std.fmt.allocPrint(self.ctx.allocator, "{s}/packages", .{url_base}) catch {
+        return self.ctx.allocator.print("{s}/packages", .{url_base}) catch {
             return RepoCacheError.OutOfMemory;
         };
     }
@@ -497,12 +497,12 @@ fn trimTrailingSlash(url: []const u8) []const u8 {
 
 fn remoteRepoDbUrl(allocator: std.mem.Allocator, repo_url: []const u8) ![:0]u8 {
     const url_base = trimTrailingSlash(repo_url);
-    return std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ url_base, repo_history.REPO_DB_FILENAME }, 0);
+    return allocator.printSentinel("{s}/{s}", .{ url_base, repo_history.REPO_DB_FILENAME }, 0);
 }
 
 fn remoteRepoSigUrl(allocator: std.mem.Allocator, repo_url: []const u8) ![:0]u8 {
     const url_base = trimTrailingSlash(repo_url);
-    return std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ url_base, repo_history.REPO_SIG_FILENAME }, 0);
+    return allocator.printSentinel("{s}/{s}", .{ url_base, repo_history.REPO_SIG_FILENAME }, 0);
 }
 
 const last_sync_filename = "last_sync.kdl";
@@ -584,7 +584,7 @@ fn writeLastSync(self: *RepoCache, timestamp: u64) RepoCacheError!void {
     const path_buf = try lastSyncPath(self);
     defer self.ctx.allocator.free(path_buf);
 
-    const tmp_path = std.fmt.allocPrint(self.ctx.allocator, "{s}.tmp", .{path_buf}) catch {
+    const tmp_path = self.ctx.allocator.print("{s}.tmp", .{path_buf}) catch {
         return RepoCacheError.OutOfMemory;
     };
     defer self.ctx.allocator.free(tmp_path);
@@ -593,7 +593,7 @@ fn writeLastSync(self: *RepoCache, timestamp: u64) RepoCacheError!void {
     const file = std.Io.Dir.createFileAbsolute(io, tmp_path, .{}) catch |err| return mapFsAccessError(err);
     defer file.close(io);
 
-    const line = std.fmt.allocPrint(self.ctx.allocator, "sync at={d}\n", .{timestamp}) catch {
+    const line = self.ctx.allocator.print("sync at={d}\n", .{timestamp}) catch {
         return RepoCacheError.OutOfMemory;
     };
     defer self.ctx.allocator.free(line);
@@ -986,7 +986,7 @@ test "RepoCache.sync downloads and verifies DB and signature" {
     _ = try sign.writeSignatureFileWithResolver(ctx, db_file, sig_file, null, null);
 
     // Use file:// URL for the remote
-    const url = try std.fmt.allocPrintSentinel(ctx.allocator, "file://{s}", .{remote_dir}, 0);
+    const url = try ctx.allocator.printSentinel("file://{s}", .{remote_dir}, 0);
     defer ctx.allocator.free(url);
 
     // Construct RepoCache with trusted fingerprint
@@ -1075,7 +1075,7 @@ test "RepoCache.sync rejects a local repo signed with an untrusted key" {
     const trusted_fingerprint = try trusted_keypair.public_key.fingerprint(ctx.allocator);
     defer ctx.allocator.free(trusted_fingerprint);
 
-    const url = try std.fmt.allocPrintSentinel(ctx.allocator, "file://{s}", .{remote_dir}, 0);
+    const url = try ctx.allocator.printSentinel("file://{s}", .{remote_dir}, 0);
     defer ctx.allocator.free(url);
 
     const trusted_fps = [_][]const u8{trusted_fingerprint};
@@ -1204,7 +1204,7 @@ test "writeLastSync reports permission denied for read-only cache dir" {
     try cache_dir_handle.setPermissions(path.currentIo(), .fromMode(0o555));
     defer cache_dir_handle.setPermissions(path.currentIo(), .fromMode(0o755)) catch {};
 
-    const repo_url = try std.fmt.allocPrint(allocator, "file://{s}", .{cache_dir});
+    const repo_url = try allocator.print("file://{s}", .{cache_dir});
     defer allocator.free(repo_url);
     const no_fps = [_][]const u8{};
     var cache = try RepoCache.init(ctx, "readonly-repo", repo_url, &no_fps, 100);
@@ -1215,7 +1215,7 @@ test "writeLastSync reports permission denied for read-only cache dir" {
 
 fn syncFixture(test_env: anytype, name: []const u8) !RepoCache {
     const ctx = &test_env.ctx;
-    const url = try std.fmt.allocPrint(ctx.allocator, "https://example.invalid/{s}", .{name});
+    const url = try ctx.allocator.print("https://example.invalid/{s}", .{name});
     defer ctx.allocator.free(url);
     const no_fps = [_][]const u8{};
     return RepoCache.init(ctx, name, url, &no_fps, 100);
@@ -1346,8 +1346,7 @@ test "ensurePackageArchiveCached uses dummy HTTP client" {
 
     var dummy = th.DummyClient.init(ctx.allocator);
     defer dummy.deinit();
-    const archive_url = try std.fmt.allocPrint(
-        ctx.allocator,
+    const archive_url = try ctx.allocator.print(
         "https://repo.example.com/packages/mypkg-1.2.3-1-x86_64-{s}.pkg.tar.zst",
         .{archive_hash},
     );
@@ -1406,8 +1405,7 @@ test "ensurePackageArchiveCached rejects a downloaded archive that doesn't match
 
     var dummy = th.DummyClient.init(ctx.allocator);
     defer dummy.deinit();
-    const archive_url = try std.fmt.allocPrint(
-        ctx.allocator,
+    const archive_url = try ctx.allocator.print(
         "https://repo.example.com/packages/mypkg-1.2.3-1-x86_64-{s}.pkg.tar.zst",
         .{correct_hash},
     );

@@ -62,7 +62,7 @@ fn envMapToCArray(
     var i: usize = 0;
     var it = env_map.iterator();
     while (it.next()) |entry| {
-        const kv_str = try std.fmt.allocPrint(allocator, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* });
+        const kv_str = try allocator.print("{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* });
         defer allocator.free(kv_str);
         const kv_z = try allocator.dupeSentinel(u8, kv_str, 0);
         result[i] = kv_z.ptr;
@@ -145,7 +145,7 @@ fn emitBuildPhaseCacheDigest(
     digest_hex: []const u8,
 ) void {
     var detail_buf: [160]u8 = undefined;
-    const detail = std.fmt.bufPrint(&detail_buf, "{s} ({s})", .{ phase_name, digest_hex }) catch return;
+    const detail = std.mem.print(&detail_buf, "{s} ({s})", .{ phase_name, digest_hex }) catch return;
     emitBuildStatusDetail(
         ctx,
         .info,
@@ -284,22 +284,22 @@ fn emitSplitStagingReport(
     const conflict_count = report.conflictCount();
     const unassigned_count = report.unassignedCount();
 
-    const assigned_text = std.fmt.allocPrint(allocator, "{d}", .{report.total_assigned_paths}) catch {
+    const assigned_text = allocator.print("{d}", .{report.total_assigned_paths}) catch {
         emit.logLineSeverity(ctx, .build, .warn, "report: out of memory while formatting split summary");
         return;
     };
     defer allocator.free(assigned_text);
-    const unique_text = std.fmt.allocPrint(allocator, "{d}", .{report.unique_paths}) catch {
+    const unique_text = allocator.print("{d}", .{report.unique_paths}) catch {
         emit.logLineSeverity(ctx, .build, .warn, "report: out of memory while formatting split summary");
         return;
     };
     defer allocator.free(unique_text);
-    const conflicts_text = std.fmt.allocPrint(allocator, "{d}", .{conflict_count}) catch {
+    const conflicts_text = allocator.print("{d}", .{conflict_count}) catch {
         emit.logLineSeverity(ctx, .build, .warn, "report: out of memory while formatting split summary");
         return;
     };
     defer allocator.free(conflicts_text);
-    const unassigned_text = std.fmt.allocPrint(allocator, "{d}", .{unassigned_count}) catch {
+    const unassigned_text = allocator.print("{d}", .{unassigned_count}) catch {
         emit.logLineSeverity(ctx, .build, .warn, "report: out of memory while formatting split summary");
         return;
     };
@@ -339,7 +339,7 @@ fn emitSplitStagingReport(
             emit.logSegmentsSeverity(ctx, .build, .warn, &conflict_segments);
         }
         if (conflict_count > conflict_limit) {
-            const more_conflicts = std.fmt.allocPrint(allocator, "{d}", .{conflict_count - conflict_limit}) catch {
+            const more_conflicts = allocator.print("{d}", .{conflict_count - conflict_limit}) catch {
                 emit.logLineSeverity(ctx, .build, .warn, "report: out of memory while formatting conflict summary");
                 return;
             };
@@ -367,7 +367,7 @@ fn emitSplitStagingReport(
             emit.logSegmentsSeverity(ctx, .build, .warn, &unassigned_segments);
         }
         if (unassigned_count > unassigned_limit) {
-            const more_unassigned = std.fmt.allocPrint(allocator, "{d}", .{unassigned_count - unassigned_limit}) catch {
+            const more_unassigned = allocator.print("{d}", .{unassigned_count - unassigned_limit}) catch {
                 emit.logLineSeverity(ctx, .build, .warn, "report: out of memory while formatting unassigned summary");
                 return;
             };
@@ -1709,7 +1709,7 @@ fn executePreparedPhases(
         defer state.allocator.free(unpacked_tree_hash);
 
         // The phase key takes one source identity covering both inputs.
-        const source_tree_hash = std.fmt.allocPrint(state.allocator, "unpacked={s}\nsources={s}", .{ unpacked_tree_hash, sources_dir_hash }) catch {
+        const source_tree_hash = state.allocator.print("unpacked={s}\nsources={s}", .{ unpacked_tree_hash, sources_dir_hash }) catch {
             return state.ctx.fail(BuildError.OutOfMemory, phase.name, "failed to build source identity");
         };
         defer state.allocator.free(source_tree_hash);
@@ -1855,8 +1855,7 @@ fn runOneNamespacePhase(
     var phase_step_open = true;
     errdefer if (phase_step_open) emit.stepEnd(exec_ctx.ctx, .build, phase_name, false);
 
-    const phase_script_full = std.fmt.allocPrint(
-        exec_ctx.allocator,
+    const phase_script_full = exec_ctx.allocator.print(
         \\cd {s}
         \\trap 'retval=$?; trap - 0; if [ "$retval" -ne 0 ]; then echo "Build failed. Spawning debug shell..."; echo "Exit the shell to continue."; /bin/sh -i || :; fi; exit "$retval"' 0
         \\set -e
@@ -2029,7 +2028,7 @@ fn emitPackageMetadataReport(
 ) void {
     var pkg_meta = meta.readFile(allocator, staging_dir) catch |err| {
         var files_buf: [32]u8 = undefined;
-        const files_text = std.fmt.bufPrint(&files_buf, "{d}", .{files_copied}) catch return;
+        const files_text = std.mem.print(&files_buf, "{d}", .{files_copied}) catch return;
         const unavailable_segments = [_]ui.Segment{
             .{ .text = "report ", .kind = .normal },
             .{ .text = pkg_name, .kind = .detail },
@@ -2049,9 +2048,9 @@ fn emitPackageMetadataReport(
     var files_buf: [32]u8 = undefined;
     var deps_buf: [32]u8 = undefined;
     var provs_buf: [32]u8 = undefined;
-    const files_text = std.fmt.bufPrint(&files_buf, "{d}", .{files_copied}) catch return;
-    const deps_text = std.fmt.bufPrint(&deps_buf, "{d}", .{pkg_meta.dependencies.items.len}) catch return;
-    const provs_text = std.fmt.bufPrint(&provs_buf, "{d}", .{pkg_meta.provisions.items.len}) catch return;
+    const files_text = std.mem.print(&files_buf, "{d}", .{files_copied}) catch return;
+    const deps_text = std.mem.print(&deps_buf, "{d}", .{pkg_meta.dependencies.items.len}) catch return;
+    const provs_text = std.mem.print(&provs_buf, "{d}", .{pkg_meta.provisions.items.len}) catch return;
     const report_segments = [_]ui.Segment{
         .{ .text = "report ", .kind = .normal },
         .{ .text = pkg_name, .kind = .detail },
@@ -2078,7 +2077,7 @@ fn emitPackageMetadataReport(
     }
     if (pkg_meta.dependencies.items.len > dep_limit) {
         var more_buf: [32]u8 = undefined;
-        const more_text = std.fmt.bufPrint(&more_buf, "{d}", .{pkg_meta.dependencies.items.len - dep_limit}) catch return;
+        const more_text = std.mem.print(&more_buf, "{d}", .{pkg_meta.dependencies.items.len - dep_limit}) catch return;
         const dep_more_segments = [_]ui.Segment{
             .{ .text = "  dep ... +", .kind = .normal },
             .{ .text = more_text, .kind = .detail },
@@ -2101,7 +2100,7 @@ fn emitPackageMetadataReport(
     }
     if (pkg_meta.provisions.items.len > prov_limit) {
         var more_buf: [32]u8 = undefined;
-        const more_text = std.fmt.bufPrint(&more_buf, "{d}", .{pkg_meta.provisions.items.len - prov_limit}) catch return;
+        const more_text = std.mem.print(&more_buf, "{d}", .{pkg_meta.provisions.items.len - prov_limit}) catch return;
         const prov_more_segments = [_]ui.Segment{
             .{ .text = "  provide ... +", .kind = .normal },
             .{ .text = more_text, .kind = .detail },
@@ -2291,7 +2290,7 @@ fn finalizeResult(state: *BuildExecutionState, workspace: *const workspace_manag
 
     if (final_status == .success) {
         const r = parsed_recipe;
-        const build_subdir = std.fmt.allocPrint(state.allocator, "{s}-{s}-{d}-{s}", .{
+        const build_subdir = state.allocator.print("{s}-{s}-{d}-{s}", .{
             r.name, r.version, r.release, r.arch orelse "unknown",
         }) catch return error.OutOfMemory;
         defer state.allocator.free(build_subdir);
@@ -2307,7 +2306,7 @@ fn finalizeResult(state: *BuildExecutionState, workspace: *const workspace_manag
         }
     }
 
-    const detail = std.fmt.allocPrint(state.allocator, "{d} packages", .{state.packaged_archives.items.len}) catch {
+    const detail = state.allocator.print("{d} packages", .{state.packaged_archives.items.len}) catch {
         return error.OutOfMemory;
     };
     defer state.allocator.free(detail);
@@ -3160,7 +3159,7 @@ test "finalizeResult assembles success BuildResult" {
     const outputs_root = try buildOutputsRoot(&test_env.ctx);
     defer test_env.ctx.allocator.free(outputs_root);
     const host_arch = @tagName(@import("builtin").cpu.arch);
-    const expected_subdir = try std.fmt.allocPrint(test_env.ctx.allocator, "finalize-1.0-1-{s}", .{host_arch});
+    const expected_subdir = try test_env.ctx.allocator.print("finalize-1.0-1-{s}", .{host_arch});
     defer test_env.ctx.allocator.free(expected_subdir);
     const expected_path = try std.fs.path.join(test_env.ctx.allocator, &.{ outputs_root, expected_subdir, "finalize.pkg.tar.zst" });
     defer test_env.ctx.allocator.free(expected_path);

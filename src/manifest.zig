@@ -220,7 +220,7 @@ pub const PackageManifestV1 = struct {
     }
 
     pub fn contentHashHex(self: *const PackageManifestV1, allocator: std.mem.Allocator) ManifestError![]u8 {
-        return std.fmt.allocPrint(allocator, "{x}", .{self.content_hash}) catch {
+        return allocator.print("{x}", .{self.content_hash}) catch {
             return ManifestError.OutOfMemory;
         };
     }

@@ -47,7 +47,7 @@ pub fn calculateBytesHash(allocator: std.mem.Allocator, bytes: []const u8) HashE
     hasher.update(bytes);
     hasher.final(&hash_buffer);
 
-    return std.fmt.allocPrint(allocator, "{x}", .{hash_buffer}) catch {
+    return allocator.print("{x}", .{hash_buffer}) catch {
         return HashError.OutOfMemory;
     };
 }
@@ -97,7 +97,7 @@ pub fn calculateFileHash(ctx: *mere.Context, file_path: []const u8) HashError![]
 
     hasher.final(&hash_buffer);
 
-    return std.fmt.allocPrint(ctx.allocator, "{x}", .{hash_buffer}) catch {
+    return ctx.allocator.print("{x}", .{hash_buffer}) catch {
         return HashError.OutOfMemory;
     };
 }
@@ -399,7 +399,7 @@ fn calculateTreeHashInternal(
     var hash_buffer: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
     hasher.final(&hash_buffer);
 
-    return std.fmt.allocPrint(allocator, "{x}", .{hash_buffer}) catch {
+    return allocator.print("{x}", .{hash_buffer}) catch {
         return HashError.OutOfMemory;
     };
 }
@@ -709,7 +709,7 @@ test "calculateFileHash" {
     var expected_hash_buffer: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
     expected_hasher.update(test_content);
     expected_hasher.final(&expected_hash_buffer);
-    const expected_hash = try std.fmt.allocPrint(std.testing.allocator, "{x}", .{expected_hash_buffer});
+    const expected_hash = try std.testing.allocator.print("{x}", .{expected_hash_buffer});
     defer std.testing.allocator.free(expected_hash);
 
     // Verify the hash matches the expected hash
@@ -765,7 +765,7 @@ test "calculateFileHash with relative path" {
     var expected_hash_buffer: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
     expected_hasher.update(test_content);
     expected_hasher.final(&expected_hash_buffer);
-    const expected_hash = try std.fmt.allocPrint(std.testing.allocator, "{x}", .{expected_hash_buffer});
+    const expected_hash = try std.testing.allocator.print("{x}", .{expected_hash_buffer});
     defer std.testing.allocator.free(expected_hash);
 
     // Verify the hash matches the expected hash

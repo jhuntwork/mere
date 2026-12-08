@@ -50,8 +50,8 @@ fn emitVerifySummaryRow(
 ) void {
     var checked_buf: [32]u8 = undefined;
     var issues_buf: [32]u8 = undefined;
-    const checked_text = std.fmt.bufPrint(&checked_buf, "{d}", .{checked}) catch return;
-    const issues_text = std.fmt.bufPrint(&issues_buf, "{d}", .{issues}) catch return;
+    const checked_text = std.mem.print(&checked_buf, "{d}", .{checked}) catch return;
+    const issues_text = std.mem.print(&issues_buf, "{d}", .{issues}) catch return;
     const issue_kind: ui.SegmentKind = if (issues > 0) .warn else .detail;
     const severity: ui.Severity = if (issues > 0) .warn else .info;
     const segments = [_]ui.Segment{

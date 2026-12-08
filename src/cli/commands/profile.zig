@@ -267,7 +267,7 @@ pub fn handlePackages(ctx: *mere.Context, args: *const types.ParsedArgs) MereErr
         const generation = active_generation orelse {
             return types.CommandResult{
                 .success = true,
-                .message = try std.fmt.allocPrint(ctx.allocator, "Profile '{s}' has no active generation", .{profile_name}),
+                .message = try ctx.allocator.print("Profile '{s}' has no active generation", .{profile_name}),
             };
         };
         break :blk generation_mod.getGenerationPath(ctx.allocator, profile_dir, generation) catch return MereError.OutOfMemory;
@@ -278,7 +278,7 @@ pub fn handlePackages(ctx: *mere.Context, args: *const types.ParsedArgs) MereErr
                 ctx.allocator.free(root_path);
                 return types.CommandResult{
                     .success = true,
-                    .message = try std.fmt.allocPrint(ctx.allocator, "Profile '{s}' has no active realized state", .{profile_name}),
+                    .message = try ctx.allocator.print("Profile '{s}' has no active realized state", .{profile_name}),
                 };
             },
             else => {
@@ -393,7 +393,7 @@ pub fn handleCreate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
         return types.CommandResult{
             .success = false,
             .exit_code = 2,
-            .message = try std.fmt.allocPrint(ctx.allocator, "Profile '{s}' already exists", .{profile_name}),
+            .message = try ctx.allocator.print("Profile '{s}' already exists", .{profile_name}),
         };
     } else |_| {
         // Profile doesn't exist, continue
@@ -414,7 +414,7 @@ pub fn handleCreate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
                 error.FileNotFound => types.CommandResult{
                     .success = false,
                     .exit_code = 2,
-                    .message = try std.fmt.allocPrint(ctx.allocator, "Base profile '{s}' does not exist", .{base_name}),
+                    .message = try ctx.allocator.print("Base profile '{s}' does not exist", .{base_name}),
                 },
                 else => {
                     ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(base_path));
@@ -432,7 +432,7 @@ pub fn handleCreate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
                 return types.CommandResult{
                     .success = false,
                     .exit_code = 2,
-                    .message = try std.fmt.allocPrint(ctx.allocator, "Base profile '{s}' has no current generation", .{base_name}),
+                    .message = try ctx.allocator.print("Base profile '{s}' has no current generation", .{base_name}),
                 };
             };
 
@@ -445,7 +445,7 @@ pub fn handleCreate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
                     return types.CommandResult{
                         .success = false,
                         .exit_code = 2,
-                        .message = try std.fmt.allocPrint(ctx.allocator, "Base profile '{s}' has no realized state", .{base_name}),
+                        .message = try ctx.allocator.print("Base profile '{s}' has no realized state", .{base_name}),
                     };
                 }
                 ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(root_path));
@@ -548,7 +548,7 @@ pub fn handleDelete(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
             error.FileNotFound => types.CommandResult{
                 .success = false,
                 .exit_code = 2,
-                .message = try std.fmt.allocPrint(ctx.allocator, "Profile '{s}' does not exist", .{profile_name}),
+                .message = try ctx.allocator.print("Profile '{s}' does not exist", .{profile_name}),
             },
             else => {
                 ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(profile_path));

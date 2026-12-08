@@ -131,7 +131,7 @@ pub const PublicKey = struct {
         hasher.update(&self.key);
         var hash_bytes: [32]u8 = undefined;
         hasher.final(&hash_bytes);
-        const fp = std.fmt.allocPrint(allocator, "{x}", .{hash_bytes}) catch {
+        const fp = allocator.print("{x}", .{hash_bytes}) catch {
             return SignError.OutOfMemory;
         };
         _ = std.ascii.lowerString(fp, fp);
@@ -356,7 +356,7 @@ fn determineSignaturePath(
     sig_path_buf: *[std.fs.max_path_bytes]u8,
 ) SignError![]const u8 {
     if (signature_path) |path| return path;
-    return std.fmt.bufPrint(sig_path_buf, "{s}.sig", .{file_path}) catch {
+    return std.mem.print(sig_path_buf, "{s}.sig", .{file_path}) catch {
         return SignError.FileSystem;
     };
 }
@@ -896,7 +896,7 @@ test "generateKeyPair, signFile and verifySignature" {
 
     ctx.debug("test: signFile", .{});
     ctx.debug("attempting to sign file: {s}", .{test_file_path});
-    const sig_path = try std.fmt.allocPrint(testing.allocator, "{s}.sig", .{test_file_path});
+    const sig_path = try testing.allocator.print("{s}.sig", .{test_file_path});
     defer testing.allocator.free(sig_path);
     _ = try writeSignatureFileWithResolver(ctx, test_file_path, sig_path, null, null);
 
@@ -1024,7 +1024,7 @@ test "verifySignature fails when file is mutated concurrently" {
     try key_pair.secret_key.saveToFile(secret_key_path);
     ctx.signing_key_path = secret_key_path;
 
-    const sig_path = try std.fmt.allocPrint(testing.allocator, "{s}.sig", .{test_file_path});
+    const sig_path = try testing.allocator.print("{s}.sig", .{test_file_path});
     defer testing.allocator.free(sig_path);
     _ = try writeSignatureFileWithResolver(&ctx, test_file_path, sig_path, null, null);
 
@@ -1421,7 +1421,7 @@ test "signFile with relative paths" {
     const rel_file_path = std.fs.path.basename(test_file_path);
 
     // Sign using relative paths
-    const sig_path = try std.fmt.allocPrint(testing.allocator, "{s}.sig", .{rel_file_path});
+    const sig_path = try testing.allocator.print("{s}.sig", .{rel_file_path});
     defer testing.allocator.free(sig_path);
     _ = try writeSignatureFileWithResolver(&ctx, rel_file_path, sig_path, null, null);
 
@@ -1562,7 +1562,7 @@ test "writeSignatureFileWithResolver produces valid signature" {
     ctx.signing_key_path = secret_key_path;
 
     // Prepare a signature path and invoke the new single-call helper that writes the signature file
-    const sig_path = try std.fmt.allocPrint(testing.allocator, "{s}.sig", .{test_file_path});
+    const sig_path = try testing.allocator.print("{s}.sig", .{test_file_path});
     defer testing.allocator.free(sig_path);
 
     const signature_bytes = try writeSignatureFileWithResolver(&ctx, test_file_path, sig_path, null, null);
@@ -1574,7 +1574,7 @@ test "writeSignatureFileWithResolver produces valid signature" {
     try verifySignature(&ctx, test_file_path, public_key_path, sig_path);
 
     // Convert signature bytes to hex using std.fmt
-    const hex_signature = std.fmt.allocPrint(ctx.allocator, "{x}", .{signature_bytes}) catch return error.OutOfMemory;
+    const hex_signature = ctx.allocator.print("{x}", .{signature_bytes}) catch return error.OutOfMemory;
     defer ctx.allocator.free(hex_signature);
 
     // Verify the hex signature length (each byte becomes 2 hex chars)
@@ -2084,7 +2084,7 @@ test "verifyWithTrustedFingerprints succeeds with matching fingerprint" {
 
     // Sign the file
     ctx.signing_key_path = secret_path;
-    const sig_path = try std.fmt.allocPrint(testing.allocator, "{s}.sig", .{test_file});
+    const sig_path = try testing.allocator.print("{s}.sig", .{test_file});
     defer testing.allocator.free(sig_path);
     _ = try writeSignatureFileWithResolver(&ctx, test_file, sig_path, null, null);
 
@@ -2143,7 +2143,7 @@ test "verifyWithTrustedFingerprints fails with untrusted fingerprint" {
 
     // Sign the file
     ctx.signing_key_path = secret_path;
-    const sig_path = try std.fmt.allocPrint(testing.allocator, "{s}.sig", .{test_file});
+    const sig_path = try testing.allocator.print("{s}.sig", .{test_file});
     defer testing.allocator.free(sig_path);
     _ = try writeSignatureFileWithResolver(&ctx, test_file, sig_path, null, null);
 

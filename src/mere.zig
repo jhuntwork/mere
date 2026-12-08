@@ -110,7 +110,7 @@ pub const Context = struct {
             if (self.diagnostic_context != null) {
                 return MereError.InvalidConfig;
             }
-            const detail = std.fmt.allocPrint(self.allocator, "failed to load config: {s}", .{@errorName(load_err)}) catch {
+            const detail = self.allocator.print("failed to load config: {s}", .{@errorName(load_err)}) catch {
                 return self.fail(MereError.InvalidConfig, "config", "failed to load config");
             };
             defer self.allocator.free(detail);
@@ -351,7 +351,7 @@ pub const Context = struct {
         comptime fmt: []const u8,
         args: anytype,
     ) void {
-        const msg = std.fmt.allocPrint(self.allocator, fmt, args) catch return;
+        const msg = self.allocator.print(fmt, args) catch return;
         defer self.allocator.free(msg);
         const segments = [_]ui.Segment{
             .{ .text = label, .kind = label_kind },
@@ -385,7 +385,7 @@ pub const Context = struct {
         const arena_alloc = self.getDiagArena();
 
         const subject_owned = arena_alloc.dupe(u8, subject) catch return;
-        const details_owned = std.fmt.allocPrint(arena_alloc, fmt, args) catch {
+        const details_owned = arena_alloc.print(fmt, args) catch {
             self.diagnostic_context = DiagnosticContext.init().withSubject(subject_owned);
             return;
         };

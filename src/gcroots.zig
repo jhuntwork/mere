@@ -812,7 +812,7 @@ test "getKeptGenerations returns last K generations" {
 
     // Create generations 1-5
     for ([_]u32{ 1, 2, 3, 4, 5 }) |n| {
-        const gen_path = try std.fmt.allocPrint(allocator, "{s}/gen-{d}", .{ profile_dir, n });
+        const gen_path = try allocator.print("{s}/gen-{d}", .{ profile_dir, n });
         defer allocator.free(gen_path);
         var gen_dir = try path_mod.makePathAndOpenDir(gen_path);
         gen_dir.close(path_mod.currentIo());
@@ -848,7 +848,7 @@ test "getKeptGenerations includes explicitly kept" {
 
     // Create generations 1-5
     for ([_]u32{ 1, 2, 3, 4, 5 }) |n| {
-        const gen_path = try std.fmt.allocPrint(allocator, "{s}/gen-{d}", .{ profile_dir, n });
+        const gen_path = try allocator.print("{s}/gen-{d}", .{ profile_dir, n });
         defer allocator.free(gen_path);
         var gen_dir = try path_mod.makePathAndOpenDir(gen_path);
         gen_dir.close(path_mod.currentIo());
@@ -888,7 +888,7 @@ test "updateRoots creates correct symlinks" {
 
     // Create generations 1-3
     for ([_]u32{ 1, 2, 3 }) |n| {
-        const gen_path = try std.fmt.allocPrint(allocator, "{s}/gen-{d}", .{ profile_dir, n });
+        const gen_path = try allocator.print("{s}/gen-{d}", .{ profile_dir, n });
         defer allocator.free(gen_path);
         var gen_dir = try path_mod.makePathAndOpenDir(gen_path);
         gen_dir.close(path_mod.currentIo());
@@ -946,7 +946,7 @@ test "deleteGeneration removes directory and root" {
 
     // Create generations 1 and 2
     for ([_]u32{ 1, 2 }) |n| {
-        const gen_path = try std.fmt.allocPrint(allocator, "{s}/gen-{d}", .{ profile_dir, n });
+        const gen_path = try allocator.print("{s}/gen-{d}", .{ profile_dir, n });
         defer allocator.free(gen_path);
         var gen_dir = try path_mod.makePathAndOpenDir(gen_path);
         gen_dir.close(path_mod.currentIo());

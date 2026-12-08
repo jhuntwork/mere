@@ -55,7 +55,7 @@ pub const ElfClass = enum {
 
 pub const ElfHeaderInfo = struct {
     class: ElfClass,
-    endian: std.builtin.Endian,
+    endian: std.lang.Endian,
     elf_type: u16,
     machine: u16,
 };
@@ -70,7 +70,7 @@ pub const RuntimeMetadataScanDisposition = enum {
 
 const TargetElfInfo = struct {
     class: ElfClass,
-    endian: std.builtin.Endian,
+    endian: std.lang.Endian,
     machine: u16,
 };
 
@@ -89,7 +89,7 @@ pub fn readElfHeaderInfo(file_path: []const u8) !ElfHeaderInfo {
         std.elf.ELFCLASS64 => ElfClass.elf64,
         else => return error.InvalidInput,
     };
-    const endian: std.builtin.Endian = switch (header_bytes[std.elf.EI_DATA]) {
+    const endian: std.lang.Endian = switch (header_bytes[std.elf.EI_DATA]) {
         std.elf.ELFDATA2LSB => .little,
         std.elf.ELFDATA2MSB => .big,
         else => return error.InvalidInput,
@@ -151,7 +151,7 @@ pub fn readElfType(file_path: []const u8) ?std.elf.ET {
     if (!std.mem.eql(u8, ident[0..4], "\x7fELF")) return null;
 
     const ei_data = ident[std.elf.EI_DATA];
-    const endian: std.builtin.Endian = switch (ei_data) {
+    const endian: std.lang.Endian = switch (ei_data) {
         std.elf.ELFDATA2LSB => .little,
         std.elf.ELFDATA2MSB => .big,
         else => return null,
@@ -444,7 +444,7 @@ pub fn readElfMachineAt(file: *const std.Io.File, offset: u64) ?u16 {
     if (n < 20) return null;
     if (!std.mem.eql(u8, header_bytes[0..4], "\x7fELF")) return null;
 
-    const endian: std.builtin.Endian = switch (header_bytes[std.elf.EI_DATA]) {
+    const endian: std.lang.Endian = switch (header_bytes[std.elf.EI_DATA]) {
         std.elf.ELFDATA2LSB => .little,
         std.elf.ELFDATA2MSB => .big,
         else => return null,

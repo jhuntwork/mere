@@ -531,7 +531,7 @@ test "publish carries real imported packages through to a signed release output"
         pkg.release = 1;
         pkg.arch = try ctx.allocator.dupe(u8, "x86_64");
 
-        const archive_name = try std.fmt.allocPrint(ctx.allocator, "{s}-{d}.tar", .{ name, idx });
+        const archive_name = try ctx.allocator.print("{s}-{d}.tar", .{ name, idx });
         defer ctx.allocator.free(archive_name);
 
         const result = try th.setupTestImport(ctx, &pkg, test_env, archive_name);
@@ -588,9 +588,9 @@ test "publish applies its own keep-count retention independent of dev-repo impor
     // DEFAULT_KEEP_VERSIONS when publish runs. Also one unrelated package.
     var i: u32 = 1;
     while (i <= 5) : (i += 1) {
-        const version = try std.fmt.allocPrint(ctx.allocator, "1.0.{d}", .{i});
+        const version = try ctx.allocator.print("1.0.{d}", .{i});
         defer ctx.allocator.free(version);
-        const content = try std.fmt.allocPrint(ctx.allocator, "widget contents v{d}", .{i});
+        const content = try ctx.allocator.print("widget contents v{d}", .{i});
         defer ctx.allocator.free(content);
         try insertFakeDevPackage(ctx, dev_repo_dir, "widget", version, "x86_64", content);
     }

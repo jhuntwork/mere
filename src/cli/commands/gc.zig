@@ -33,7 +33,7 @@ fn emitGCPathLine(ctx: *mere.Context, path: []const u8) void {
 
 fn emitGCSummary(ctx: *mere.Context, action: []const u8, count: usize) void {
     var count_buf: [32]u8 = undefined;
-    const count_text = std.fmt.bufPrint(&count_buf, "{d}", .{count}) catch return;
+    const count_text = std.mem.print(&count_buf, "{d}", .{count}) catch return;
     const segments = [_]ui.Segment{
         .{ .text = "summary: ", .kind = .normal },
         .{ .text = action, .kind = .label },
@@ -74,7 +74,7 @@ pub fn handleGC(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
     // random name would mean nothing to the reader.
     if (result.reclaimed_staging > 0) {
         var buf: [96]u8 = undefined;
-        const text = std.fmt.bufPrint(
+        const text = std.mem.print(
             &buf,
             "reclaimed {d} abandoned staging director{s}",
             .{ result.reclaimed_staging, if (result.reclaimed_staging == 1) @as([]const u8, "y") else "ies" },

@@ -334,7 +334,7 @@ fn failPath(
     message: []const u8,
     error_value: anytype,
 ) !void {
-    const msg = std.fmt.allocPrint(ctx.allocator, "{s}: {s}", .{ path, message }) catch {
+    const msg = ctx.allocator.print("{s}: {s}", .{ path, message }) catch {
         return ctx.fail(error.OutOfMemory, subject, "out of memory building error message");
     };
     defer ctx.allocator.free(msg);
@@ -351,7 +351,7 @@ fn failArg(
     error_value: anytype,
 ) !void {
     const label = spec.label orelse "arg";
-    const msg = std.fmt.allocPrint(ctx.allocator, "{s}.{s}: {s} (got {d})", .{ path, label, message, count }) catch {
+    const msg = ctx.allocator.print("{s}.{s}: {s} (got {d})", .{ path, label, message, count }) catch {
         return ctx.fail(error.OutOfMemory, subject, "out of memory building error message");
     };
     defer ctx.allocator.free(msg);
@@ -368,7 +368,7 @@ fn failArgAt(
     error_value: anytype,
 ) !void {
     const label = spec.label orelse "arg";
-    const msg = std.fmt.allocPrint(ctx.allocator, "{s}.{s}[{d}]: {s}", .{ path, label, index, message }) catch {
+    const msg = ctx.allocator.print("{s}.{s}[{d}]: {s}", .{ path, label, index, message }) catch {
         return ctx.fail(error.OutOfMemory, subject, "out of memory building error message");
     };
     defer ctx.allocator.free(msg);
@@ -411,9 +411,9 @@ fn formatChildPath(
     idx: ?usize,
 ) ![]const u8 {
     if (idx) |i| {
-        return std.fmt.allocPrint(ctx.allocator, "{s}.{s}[{d}]", .{ base, name, i });
+        return ctx.allocator.print("{s}.{s}[{d}]", .{ base, name, i });
     }
-    return std.fmt.allocPrint(ctx.allocator, "{s}.{s}", .{ base, name });
+    return ctx.allocator.print("{s}.{s}", .{ base, name });
 }
 
 fn formatRootPath(
@@ -422,9 +422,9 @@ fn formatRootPath(
     idx: ?usize,
 ) ![]const u8 {
     if (idx) |i| {
-        return std.fmt.allocPrint(ctx.allocator, "{s}[{d}]", .{ name, i });
+        return ctx.allocator.print("{s}[{d}]", .{ name, i });
     }
-    return std.fmt.allocPrint(ctx.allocator, "{s}", .{name});
+    return ctx.allocator.print("{s}", .{name});
 }
 
 const config_settings_children = [_]NodeSpec{

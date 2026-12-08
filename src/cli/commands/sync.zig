@@ -64,7 +64,7 @@ fn handleSync(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types
         return .{
             .success = false,
             .exit_code = 1,
-            .message = try std.fmt.allocPrint(ctx.allocator, "repository synchronization failed for {d} requested source(s)", .{failures}),
+            .message = try ctx.allocator.print("repository synchronization failed for {d} requested source(s)", .{failures}),
         };
     }
     return .{ .success = true };

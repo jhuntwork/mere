@@ -202,7 +202,7 @@ fn getOwnership(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
         else => return InitError.FileSystem,
     }
 
-    return std.fmt.allocPrint(allocator, "uid:{d} gid:{d}", .{ statx.uid, statx.gid });
+    return allocator.print("uid:{d} gid:{d}", .{ statx.uid, statx.gid });
 }
 
 /// Check a single directory
@@ -429,7 +429,7 @@ fn chooseCurrentKeyAlternatePath(
     if (!try entryExists(default_key_path)) return null;
 
     const prefix_len = @min(@as(usize, 16), policy.current_key_fingerprint.len);
-    const alternate_name = try std.fmt.allocPrint(ctx.allocator, "mere-{s}.pub", .{policy.current_key_fingerprint[0..prefix_len]});
+    const alternate_name = try ctx.allocator.print("mere-{s}.pub", .{policy.current_key_fingerprint[0..prefix_len]});
     defer ctx.allocator.free(alternate_name);
     const alternate_path = try std.fs.path.join(ctx.allocator, &.{ key_dir_path, alternate_name });
     errdefer ctx.allocator.free(alternate_path);
@@ -744,8 +744,8 @@ fn openPinnedDirs(ctx: *Context, plan: *const BootstrapPlan) !PinnedDirs {
     const keys = try openPinnedChild(ctx, mere, "keys", plan.key_dir_path);
     errdefer keys.close(path_mod.currentIo());
     var pinned = PinnedDirs{ .mere = mere, .keys = keys };
-    pinned.mere_proc_len = (try std.fmt.bufPrint(&pinned.mere_proc, "/proc/self/fd/{d}", .{mere.handle})).len;
-    pinned.keys_proc_len = (try std.fmt.bufPrint(&pinned.keys_proc, "/proc/self/fd/{d}", .{keys.handle})).len;
+    pinned.mere_proc_len = (try std.mem.print(&pinned.mere_proc, "/proc/self/fd/{d}", .{mere.handle})).len;
+    pinned.keys_proc_len = (try std.mem.print(&pinned.keys_proc, "/proc/self/fd/{d}", .{keys.handle})).len;
     return pinned;
 }
 
@@ -1220,7 +1220,7 @@ fn testBootstrapPolicy(
 }
 
 fn testBootstrapConfig(allocator: std.mem.Allocator, repo_url: []const u8, fingerprint: []const u8) ![]u8 {
-    return try std.fmt.allocPrint(allocator,
+    return try allocator.print(
         \\repo "mere" {{
         \\    url "{s}"
         \\    trusted-fingerprints "{s}"
@@ -1581,7 +1581,7 @@ test "store init rechecks and preserves a custom mere.pub that appears during st
     var result = try initializeWithClient(&ctx, .{}, transfer.client(), policy);
     defer result.deinit();
 
-    const alternate_name = try std.fmt.allocPrint(testing.allocator, "mere-{s}.pub", .{official_fingerprint[0..16]});
+    const alternate_name = try testing.allocator.print("mere-{s}.pub", .{official_fingerprint[0..16]});
     defer testing.allocator.free(alternate_name);
     const alternate_path = try std.fs.path.join(testing.allocator, &.{ key_dir, alternate_name });
     defer testing.allocator.free(alternate_path);
@@ -1619,7 +1619,7 @@ test "store init refuses when both key destinations hold other keys and preserve
     try path_mod.ensureDirExists(key_dir);
     const default_path = try std.fs.path.join(testing.allocator, &.{ key_dir, "mere.pub" });
     defer testing.allocator.free(default_path);
-    const alternate_name = try std.fmt.allocPrint(testing.allocator, "mere-{s}.pub", .{official_fingerprint[0..16]});
+    const alternate_name = try testing.allocator.print("mere-{s}.pub", .{official_fingerprint[0..16]});
     defer testing.allocator.free(alternate_name);
     const alternate_path = try std.fs.path.join(testing.allocator, &.{ key_dir, alternate_name });
     defer testing.allocator.free(alternate_path);
@@ -1730,7 +1730,7 @@ test "store init installs the current rotated key beside an approved older key" 
     const approved = [_][]const u8{ old_fingerprint, current_fingerprint };
     const repo_url = "https://bootstrap.test/mere";
     const policy = testBootstrapPolicy(&approved, repo_url);
-    const config_bytes = try std.fmt.allocPrint(testing.allocator,
+    const config_bytes = try testing.allocator.print(
         \\repo "mere" {{
         \\    url "{s}"
         \\    trusted-fingerprints "{s}" "{s}"
@@ -1749,7 +1749,7 @@ test "store init installs the current rotated key beside an approved older key" 
     var result = try initializeWithClient(&ctx, .{}, transfer.client(), policy);
     defer result.deinit();
 
-    const alternate_name = try std.fmt.allocPrint(testing.allocator, "mere-{s}.pub", .{current_fingerprint[0..16]});
+    const alternate_name = try testing.allocator.print("mere-{s}.pub", .{current_fingerprint[0..16]});
     defer testing.allocator.free(alternate_name);
     const alternate_path = try std.fs.path.join(testing.allocator, &.{ key_dir, alternate_name });
     defer testing.allocator.free(alternate_path);

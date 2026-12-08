@@ -121,8 +121,7 @@ fn handleShell(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!type
             namespace.EnvError.DeviceSetupError => "failed to set up /dev inside the namespace",
             namespace.EnvError.EtcSetupError => "failed to generate the namespace /etc overlay",
             namespace.EnvError.WorkingDirectoryUnavailable => blk: {
-                owned_details = std.fmt.allocPrint(
-                    ctx.allocator,
+                owned_details = ctx.allocator.print(
                     "requested working directory is not available inside the namespace: {s}",
                     .{invocation_cwd},
                 ) catch null;
@@ -191,7 +190,7 @@ fn buildProfileFromFile(ctx: *mere.Context, file_path: []const u8) ![]const u8 {
     // Derive a deterministic profile name from file content hash
     const full_hash = mere.hash.calculateBytesHash(ctx.allocator, content) catch return error.OutOfMemory;
     defer ctx.allocator.free(full_hash);
-    const profile_name = try std.fmt.allocPrint(ctx.allocator, "shell-{s}", .{full_hash[0..12]});
+    const profile_name = try ctx.allocator.print("shell-{s}", .{full_hash[0..12]});
     errdefer ctx.allocator.free(profile_name);
 
     // Skip build if this profile is already realized

@@ -459,8 +459,7 @@ fn collectReferencedPackageArchivesFromDb(
             return ctx.fail(GCError.FileSystem, archive_hash, "package row has invalid archive_hash");
         }
 
-        const archive_name = std.fmt.allocPrint(
-            ctx.allocator,
+        const archive_name = ctx.allocator.print(
             "{s}-{s}-{d}-{s}-{s}.pkg.tar.zst",
             .{
                 std.mem.span(name_c),
@@ -622,7 +621,7 @@ fn isKeptGeneration(gen: u32, current: ?u32, kept: []const u32) bool {
 
 fn readCurrentGeneration(ctx: *mere.Context, profile_dir: []const u8) GCError!?u32 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const current_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ profile_dir, generation.CURRENT_SYMLINK }) catch {
+    const current_path = std.mem.print(&path_buf, "{s}/{s}", .{ profile_dir, generation.CURRENT_SYMLINK }) catch {
         return ctx.fail(GCError.FileSystem, profile_dir, "failed to build current symlink path");
     };
 

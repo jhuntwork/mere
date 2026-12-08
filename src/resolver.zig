@@ -586,7 +586,7 @@ fn removeEdge(graph: *DependencyGraph, from: []const u8, to: []const u8) void {
 
 /// Compare candidates for sorting (higher priority first)
 fn currentTargetArch() []const u8 {
-    return @tagName(builtin.cpu.arch);
+    return @tagName(builtin.target.cpu.arch);
 }
 
 fn packageMatchesTargetArch(pkg: *const package.Package, target_arch: []const u8) bool {
@@ -669,7 +669,7 @@ fn matchesPin(pin_info: *const pin.Info, candidate: Candidate) bool {
 }
 
 fn formatCandidateLabel(allocator: std.mem.Allocator, candidate: Candidate) ResolverError![]const u8 {
-    return std.fmt.allocPrint(allocator, "{s}-{s}-{d} ({s}, repo {s}, priority {d})", .{
+    return allocator.print("{s}-{s}-{d} ({s}, repo {s}, priority {d})", .{
         candidate.pkg.name.?,
         candidate.pkg.version.?,
         candidate.pkg.release.?,
@@ -755,7 +755,7 @@ fn formatDependencyFailureReason(
 ) ResolverError![]const u8 {
     return blk: {
         if (dep_diag.details) |details| {
-            break :blk std.fmt.allocPrint(allocator, "dependency '{s}' failed: {s} - {s}", .{
+            break :blk allocator.print("dependency '{s}' failed: {s} - {s}", .{
                 dep_name,
                 @errorName(err),
                 details,
@@ -763,14 +763,14 @@ fn formatDependencyFailureReason(
         }
         if (dep_diag.subject) |subject| {
             if (!std.mem.eql(u8, subject, dep_name)) {
-                break :blk std.fmt.allocPrint(allocator, "dependency '{s}' failed: {s} (while resolving {s})", .{
+                break :blk allocator.print("dependency '{s}' failed: {s} (while resolving {s})", .{
                     dep_name,
                     @errorName(err),
                     subject,
                 });
             }
         }
-        break :blk std.fmt.allocPrint(allocator, "dependency '{s}' failed: {s}", .{
+        break :blk allocator.print("dependency '{s}' failed: {s}", .{
             dep_name,
             @errorName(err),
         });
@@ -1065,7 +1065,7 @@ fn ensureCandidateMatchesPin(
     const pin_info = maybe_pin orelse return true;
     if (matchesPin(pin_info, candidate)) return true;
 
-    const reason = std.fmt.allocPrint(allocator, "pin requires {s}-{s} from {s}", .{
+    const reason = allocator.print("pin requires {s}-{s} from {s}", .{
         pin_info.package_name,
         pin_info.package_version,
         pin_info.store_path,
@@ -1094,7 +1094,7 @@ fn tryResolveCandidate(
         return null;
     }
 
-    const pkg_key = std.fmt.allocPrint(allocator, "{s}|{s}|{d}|{s}", .{
+    const pkg_key = allocator.print("{s}|{s}|{d}|{s}", .{
         candidate.pkg.name.?,
         candidate.pkg.version.?,
         candidate.pkg.release.?,
@@ -1255,7 +1255,7 @@ fn resolveRequirement(
     txn: ?*GraphTxn,
 ) ResolverError![]const u8 {
     const requirement_label = if (requirement.constraint_expr) |expr|
-        std.fmt.allocPrint(allocator, "{s}{s}", .{ requirement.name, expr }) catch return ResolverError.OutOfMemory
+        allocator.print("{s}{s}", .{ requirement.name, expr }) catch return ResolverError.OutOfMemory
     else
         allocator.dupe(u8, requirement.name) catch return ResolverError.OutOfMemory;
     defer allocator.free(requirement_label);
@@ -1330,7 +1330,7 @@ fn resolveRequirement(
                 if (all_candidates.items.len > 0 and
                     compareCandidates(currentTargetArch(), all_candidates.items[0], candidate.*))
                 {
-                    const reason = std.fmt.allocPrint(allocator, "newer version available: {s}-{s}-{d}", .{
+                    const reason = allocator.print("newer version available: {s}-{s}-{d}", .{
                         all_candidates.items[0].pkg.name.?,
                         all_candidates.items[0].pkg.version.?,
                         all_candidates.items[0].pkg.release.?,
@@ -1401,7 +1401,7 @@ fn resolveRequirement(
                 return ctx.fail(ResolverError.InvalidInput, requirement_label, "invalid version constraint");
             };
             if (!matches) {
-                const reason = std.fmt.allocPrint(allocator, "version constraint '{s}' not satisfied", .{expr}) catch {
+                const reason = allocator.print("version constraint '{s}' not satisfied", .{expr}) catch {
                     return ResolverError.OutOfMemory;
                 };
                 try appendDecision(allocator, &decisions, candidate_label, reason);
@@ -1626,7 +1626,7 @@ fn insertVersionedTestPackage(
     pkg.release = 1;
     pkg.arch = try ctx.allocator.dupe(u8, currentTargetArch());
     pkg.signature = try ctx.allocator.dupe(u8, "sig");
-    pkg.content_hash = try std.fmt.allocPrint(ctx.allocator, "hash-{s}-{s}", .{ name, version });
+    pkg.content_hash = try ctx.allocator.print("hash-{s}-{s}", .{ name, version });
     pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("b", 64));
 
     for (deps) |dep| {
@@ -1671,7 +1671,7 @@ test "resolve linear dependencies" {
     }
 
     const ctx = &test_env.ctx;
-    const repo_url = try std.fmt.allocPrint(ctx.allocator, "file://{s}/repo", .{test_env.path});
+    const repo_url = try ctx.allocator.print("file://{s}/repo", .{test_env.path});
     defer ctx.allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -1707,7 +1707,7 @@ test "resolve detects cycles" {
     }
 
     const ctx = &test_env.ctx;
-    const repo_url = try std.fmt.allocPrint(ctx.allocator, "file://{s}/repo", .{test_env.path});
+    const repo_url = try ctx.allocator.print("file://{s}/repo", .{test_env.path});
     defer ctx.allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -1739,7 +1739,7 @@ test "resolve handles duplicate SCC-to-dependency edges deterministically" {
     }
 
     const ctx = &test_env.ctx;
-    const repo_url = try std.fmt.allocPrint(ctx.allocator, "file://{s}/repo", .{test_env.path});
+    const repo_url = try ctx.allocator.print("file://{s}/repo", .{test_env.path});
     defer ctx.allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -1771,7 +1771,7 @@ test "resolve handles disconnected components" {
     }
 
     const ctx = &test_env.ctx;
-    const repo_url = try std.fmt.allocPrint(ctx.allocator, "file://{s}/repo", .{test_env.path});
+    const repo_url = try ctx.allocator.print("file://{s}/repo", .{test_env.path});
     defer ctx.allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -1807,13 +1807,13 @@ test "resolve reports ambiguity diagnostics" {
     ctx.resetDiagnostics();
     defer ctx.resetDiagnostics();
 
-    const repo_url_a = try std.fmt.allocPrint(ctx.allocator, "file://{s}/repo-a", .{test_env.path});
+    const repo_url_a = try ctx.allocator.print("file://{s}/repo-a", .{test_env.path});
     defer ctx.allocator.free(repo_url_a);
     var repo_a = try RepoCache.init(ctx, "repo-a", repo_url_a, &.{}, 100);
     defer repo_a.deinit();
     try initTestRepository(&repo_a);
 
-    const repo_url_b = try std.fmt.allocPrint(ctx.allocator, "file://{s}/repo-b", .{test_env.path});
+    const repo_url_b = try ctx.allocator.print("file://{s}/repo-b", .{test_env.path});
     defer ctx.allocator.free(repo_url_b);
     var repo_b = try RepoCache.init(ctx, "repo-b", repo_url_b, &.{}, 100);
     defer repo_b.deinit();
@@ -1848,7 +1848,7 @@ test "resolve reports dependency failure diagnostics" {
     ctx.resetDiagnostics();
     defer ctx.resetDiagnostics();
 
-    const repo_url = try std.fmt.allocPrint(ctx.allocator, "file://{s}/repo", .{test_env.path});
+    const repo_url = try ctx.allocator.print("file://{s}/repo", .{test_env.path});
     defer ctx.allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -1882,7 +1882,7 @@ test "resolve surfaces repository lookup corruption diagnostics" {
     ctx.resetDiagnostics();
     defer ctx.resetDiagnostics();
 
-    const repo_url = try std.fmt.allocPrint(ctx.allocator, "file://{s}/repo-corrupt", .{test_env.path});
+    const repo_url = try ctx.allocator.print("file://{s}/repo-corrupt", .{test_env.path});
     defer ctx.allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo-corrupt", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -1923,14 +1923,14 @@ test "resolve version wins over repo priority" {
     const ctx = &test_env.ctx;
 
     // Create high-priority repo (priority 10) with older version
-    const repo_url_high = try std.fmt.allocPrint(ctx.allocator, "file://{s}/repo-high", .{test_env.path});
+    const repo_url_high = try ctx.allocator.print("file://{s}/repo-high", .{test_env.path});
     defer ctx.allocator.free(repo_url_high);
     var repo_high_priority = try RepoCache.init(ctx, "repo-high-priority", repo_url_high, &.{}, 10);
     defer repo_high_priority.deinit();
     try initTestRepository(&repo_high_priority);
 
     // Create low-priority repo (priority 100) with newer version
-    const repo_url_low = try std.fmt.allocPrint(ctx.allocator, "file://{s}/repo-low", .{test_env.path});
+    const repo_url_low = try ctx.allocator.print("file://{s}/repo-low", .{test_env.path});
     defer ctx.allocator.free(repo_url_low);
     var repo_low_priority = try RepoCache.init(ctx, "repo-low-priority", repo_url_low, &.{}, 100);
     defer repo_low_priority.deinit();
@@ -1989,7 +1989,7 @@ test "resolve prefers current exact selection over newer version" {
 
     const ctx = &test_env.ctx;
     const allocator = ctx.allocator;
-    const repo_url = try std.fmt.allocPrint(allocator, "file://{s}/repo-preferred", .{test_env.path});
+    const repo_url = try allocator.print("file://{s}/repo-preferred", .{test_env.path});
     defer allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo-preferred", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -2030,7 +2030,7 @@ test "resolve prefers current selection when it is already the latest" {
 
     const ctx = &test_env.ctx;
     const allocator = ctx.allocator;
-    const repo_url = try std.fmt.allocPrint(allocator, "file://{s}/repo-preferred-latest", .{test_env.path});
+    const repo_url = try allocator.print("file://{s}/repo-preferred-latest", .{test_env.path});
     defer allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo-preferred-latest", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -2077,7 +2077,7 @@ test "resolve picks higher-priority provider when soname is provided by differen
     const allocator = ctx.allocator;
 
     // High-priority (priority 50) repo carries "dispatch" 1.7.0 which provides libEGL.so.1.
-    const repo_url_high = try std.fmt.allocPrint(allocator, "file://{s}/repo-dispatch", .{test_env.path});
+    const repo_url_high = try allocator.print("file://{s}/repo-dispatch", .{test_env.path});
     defer allocator.free(repo_url_high);
     var repo_high = try RepoCache.init(ctx, "repo-dispatch", repo_url_high, &.{}, 50);
     defer repo_high.deinit();
@@ -2100,7 +2100,7 @@ test "resolve picks higher-priority provider when soname is provided by differen
     // Low-priority (priority 100) repo carries "monolith" 26.0.3 which also
     // provides libEGL.so.1. The version number is much larger — the bug we're
     // testing for is picking this one purely because 26.0.3 > 1.7.0.
-    const repo_url_low = try std.fmt.allocPrint(allocator, "file://{s}/repo-monolith", .{test_env.path});
+    const repo_url_low = try allocator.print("file://{s}/repo-monolith", .{test_env.path});
     defer allocator.free(repo_url_low);
     var repo_low = try RepoCache.init(ctx, "repo-monolith", repo_url_low, &.{}, 100);
     defer repo_low.deinit();
@@ -2146,7 +2146,7 @@ test "resolve flags ambiguity when different packages provide the same soname at
     ctx.resetDiagnostics();
     defer ctx.resetDiagnostics();
 
-    const repo_url = try std.fmt.allocPrint(allocator, "file://{s}/repo-shared-provision", .{test_env.path});
+    const repo_url = try allocator.print("file://{s}/repo-shared-provision", .{test_env.path});
     defer allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo-shared-provision", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -2201,7 +2201,7 @@ test "resolve upgrades current selection when new dependency requires it" {
 
     const ctx = &test_env.ctx;
     const allocator = ctx.allocator;
-    const repo_url = try std.fmt.allocPrint(allocator, "file://{s}/repo-required-upgrade", .{test_env.path});
+    const repo_url = try allocator.print("file://{s}/repo-required-upgrade", .{test_env.path});
     defer allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo-required-upgrade", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -2254,7 +2254,7 @@ test "resolve falls back to older version when latest fails constraint" {
 
     const ctx = &test_env.ctx;
     const allocator = ctx.allocator;
-    const repo_url = try std.fmt.allocPrint(allocator, "file://{s}/repo-constrained", .{test_env.path});
+    const repo_url = try allocator.print("file://{s}/repo-constrained", .{test_env.path});
     defer allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo-constrained", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -2295,7 +2295,7 @@ test "resolve backtracks to lower-ranked dependency candidate after rollback" {
 
     const ctx = &test_env.ctx;
     const allocator = ctx.allocator;
-    const repo_url = try std.fmt.allocPrint(allocator, "file://{s}/repo-backtrack", .{test_env.path});
+    const repo_url = try allocator.print("file://{s}/repo-backtrack", .{test_env.path});
     defer allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo-backtrack", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -2343,7 +2343,7 @@ test "resolved packages with same path produce path conflict error" {
     const ctx = &test_env.ctx;
     const allocator = ctx.allocator;
 
-    const repo_url = try std.fmt.allocPrint(ctx.allocator, "file://{s}/repo", .{test_env.path});
+    const repo_url = try ctx.allocator.print("file://{s}/repo", .{test_env.path});
     defer ctx.allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -2414,7 +2414,7 @@ test "resolve filters out foreign-arch packages" {
     const ctx = &test_env.ctx;
     const allocator = ctx.allocator;
 
-    const repo_url = try std.fmt.allocPrint(allocator, "file://{s}/repo-arch-filter", .{test_env.path});
+    const repo_url = try allocator.print("file://{s}/repo-arch-filter", .{test_env.path});
     defer allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo-arch-filter", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -2466,7 +2466,7 @@ test "resolve prefers exact host arch over any when tied" {
     const ctx = &test_env.ctx;
     const allocator = ctx.allocator;
 
-    const repo_url = try std.fmt.allocPrint(allocator, "file://{s}/repo-any-tie", .{test_env.path});
+    const repo_url = try allocator.print("file://{s}/repo-any-tie", .{test_env.path});
     defer allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo-any-tie", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -2517,7 +2517,7 @@ test "resolve fails cleanly when dependency recursion depth exceeds limit" {
     const ctx = &test_env.ctx;
     const allocator = ctx.allocator;
 
-    const repo_url = try std.fmt.allocPrint(allocator, "file://{s}/repo-depth-limit", .{test_env.path});
+    const repo_url = try allocator.print("file://{s}/repo-depth-limit", .{test_env.path});
     defer allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo-depth-limit", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -2532,7 +2532,7 @@ test "resolve fails cleanly when dependency recursion depth exceeds limit" {
     const chain_len = max_requirement_depth + 2;
     var i: usize = 0;
     while (i < chain_len) : (i += 1) {
-        const name = try std.fmt.allocPrint(allocator, "deep-{d}", .{i});
+        const name = try allocator.print("deep-{d}", .{i});
         try names.append(allocator, name);
     }
 
@@ -2564,7 +2564,7 @@ test "resolve handles larger dependency chain deterministically" {
     const ctx = &test_env.ctx;
     const allocator = ctx.allocator;
 
-    const repo_url = try std.fmt.allocPrint(allocator, "file://{s}/repo-large-chain", .{test_env.path});
+    const repo_url = try allocator.print("file://{s}/repo-large-chain", .{test_env.path});
     defer allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo-large-chain", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -2579,7 +2579,7 @@ test "resolve handles larger dependency chain deterministically" {
     const chain_len: usize = 128;
     var i: usize = 0;
     while (i < chain_len) : (i += 1) {
-        const name = try std.fmt.allocPrint(allocator, "chain-{d}", .{i});
+        const name = try allocator.print("chain-{d}", .{i});
         try names.append(allocator, name);
     }
 
@@ -2617,7 +2617,7 @@ test "resolve fails when pin directory is unreadable" {
     const ctx = &test_env.ctx;
     const allocator = ctx.allocator;
 
-    const repo_url = try std.fmt.allocPrint(allocator, "file://{s}/repo-pin-perm", .{test_env.path});
+    const repo_url = try allocator.print("file://{s}/repo-pin-perm", .{test_env.path});
     defer allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo-pin-perm", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -2658,7 +2658,7 @@ test "resolve handles larger SCC cycle" {
     const ctx = &test_env.ctx;
     const allocator = ctx.allocator;
 
-    const repo_url = try std.fmt.allocPrint(allocator, "file://{s}/repo-large-scc", .{test_env.path});
+    const repo_url = try allocator.print("file://{s}/repo-large-scc", .{test_env.path});
     defer allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "repo-large-scc", repo_url, &.{}, 100);
     defer repocache.deinit();
@@ -2673,7 +2673,7 @@ test "resolve handles larger SCC cycle" {
     const cycle_len: usize = 24;
     var i: usize = 0;
     while (i < cycle_len) : (i += 1) {
-        const name = try std.fmt.allocPrint(allocator, "scc-{d}", .{i});
+        const name = try allocator.print("scc-{d}", .{i});
         try names.append(allocator, name);
     }
 

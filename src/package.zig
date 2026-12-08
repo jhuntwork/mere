@@ -313,8 +313,7 @@ pub const Package = struct {
             if (!is_hex) return PackageError.InvalidInput;
         }
 
-        return std.fmt.allocPrint(
-            self.ctx.allocator,
+        return self.ctx.allocator.print(
             "{s}-{s}-{d}-{s}-{s}.pkg.tar.zst",
             .{
                 self.name orelse "unknown",
@@ -360,7 +359,7 @@ fn setScanDiagnosticContext(
         std.fs.path.join(arena, &.{ dir_path, entry }) catch return
     else
         arena.dupe(u8, dir_path) catch return;
-    const details = std.fmt.allocPrint(arena, fmt, args) catch {
+    const details = arena.print(fmt, args) catch {
         ctx.withDiagnosticContext(errors.DiagnosticContext.init().withSubject(subject));
         return;
     };
@@ -972,7 +971,7 @@ test "scanDirectory handles musl absolute symlink in package tree" {
     // Expect a provision for the architecture-specific interpreter symlink.
     var found = false;
     var expected_symlink_buf: [64]u8 = undefined;
-    const expected_symlink = try std.fmt.bufPrint(&expected_symlink_buf, "/lib/{s}", .{symlink_name});
+    const expected_symlink = try std.mem.print(&expected_symlink_buf, "/lib/{s}", .{symlink_name});
     for (pkg.provisions.items) |prov| {
         if (std.mem.eql(u8, prov.resource, expected_symlink)) {
             found = true;

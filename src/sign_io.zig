@@ -168,7 +168,7 @@ pub fn writeSecretKeyFile(file_path: []const u8, data: []const u8) SignIOError!v
 
     const dirname = std.fs.path.dirname(file_path) orelse ".";
     const basename = std.fs.path.basename(file_path);
-    const tmp_name = std.fmt.allocPrint(std.heap.page_allocator, ".{s}.tmp", .{basename}) catch return SignIOError.OutOfMemory;
+    const tmp_name = std.heap.page_allocator.print(".{s}.tmp", .{basename}) catch return SignIOError.OutOfMemory;
     defer std.heap.page_allocator.free(tmp_name);
 
     const tmp_path = std.fs.path.join(std.heap.page_allocator, &.{ dirname, tmp_name }) catch return SignIOError.OutOfMemory;

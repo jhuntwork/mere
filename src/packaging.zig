@@ -124,7 +124,7 @@ pub const Packager = struct {
         // recipe `archs` declaration > host arch. "any" must be opted into via
         // `archs "any"` in the recipe; absence of the declaration is not a claim
         // of arch-independence.
-        const initial_arch = config.recipe.arch orelse @tagName(builtin.cpu.arch);
+        const initial_arch = config.recipe.arch orelse @tagName(builtin.target.cpu.arch);
         pkg.arch = self.ctx.allocator.dupe(u8, initial_arch) catch |err| {
             self.ctx.allocator.free(content_hash);
             return self.fail(initial_arch, "failed to copy architecture", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
@@ -177,7 +177,7 @@ pub const Packager = struct {
             pkg.release = config.recipe.release;
         }
 
-        const mere_dir = std.fmt.allocPrint(self.ctx.allocator, "{s}/{s}", .{ config.staging_dir, manifest.META_DIR }) catch |err| {
+        const mere_dir = self.ctx.allocator.print("{s}/{s}", .{ config.staging_dir, manifest.META_DIR }) catch |err| {
             self.ctx.allocator.free(content_hash);
             return self.fail(config.staging_dir, "failed to build .mere directory path", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
         };
@@ -209,7 +209,7 @@ pub const Packager = struct {
         };
         defer self.ctx.allocator.free(manifest_data);
 
-        const manifest_path = std.fmt.allocPrint(self.ctx.allocator, "{s}/{s}", .{ config.staging_dir, manifest.MANIFEST_FILENAME }) catch |err| {
+        const manifest_path = self.ctx.allocator.print("{s}/{s}", .{ config.staging_dir, manifest.MANIFEST_FILENAME }) catch |err| {
             self.ctx.allocator.free(content_hash);
             return self.fail(config.staging_dir, "failed to build manifest path", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
         };
@@ -227,7 +227,7 @@ pub const Packager = struct {
 
         const secret_key_path = self.ctx.signing_key_path orelse blk: {
             if (self.ctx.home_dir) |home| {
-                break :blk std.fmt.allocPrint(self.ctx.allocator, "{s}/.mere/keys/mere.key", .{home}) catch |err| {
+                break :blk self.ctx.allocator.print("{s}/.mere/keys/mere.key", .{home}) catch |err| {
                     self.ctx.allocator.free(content_hash);
                     return self.fail(home, "failed to build default signing key path", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
                 };
@@ -249,7 +249,7 @@ pub const Packager = struct {
             return self.fail(secret_key_path, "failed to sign manifest", PackagingError.SigningFailed);
         };
 
-        const manifest_sig_path = std.fmt.allocPrint(self.ctx.allocator, "{s}/{s}", .{ config.staging_dir, manifest.MANIFEST_SIG_FILENAME }) catch |err| {
+        const manifest_sig_path = self.ctx.allocator.print("{s}/{s}", .{ config.staging_dir, manifest.MANIFEST_SIG_FILENAME }) catch |err| {
             self.ctx.allocator.free(content_hash);
             return self.fail(config.staging_dir, "failed to build manifest signature path", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
         };
@@ -401,7 +401,7 @@ pub const Packager = struct {
             );
         };
 
-        const archive_temp = std.fmt.allocPrint(self.ctx.allocator, "{s}/{s}-{s}-{d}-{s}.pkg.tmp.tar.zst", .{
+        const archive_temp = self.ctx.allocator.print("{s}/{s}-{s}-{d}-{s}.pkg.tmp.tar.zst", .{
             config.output_dir,
             pkg.name orelse pkg_name,
             pkg.version orelse config.recipe.version,
@@ -435,7 +435,7 @@ pub const Packager = struct {
         };
         defer self.ctx.allocator.free(archive_file_name);
 
-        const archive_final = std.fmt.allocPrint(self.ctx.allocator, "{s}/{s}", .{ config.output_dir, archive_file_name }) catch |err| {
+        const archive_final = self.ctx.allocator.print("{s}/{s}", .{ config.output_dir, archive_file_name }) catch |err| {
             self.ctx.allocator.free(content_hash);
             return self.fail(config.output_dir, "failed to build output archive path", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
         };
@@ -755,8 +755,7 @@ test "Packager handles signing and metadata generation" {
 
     // Verify the archive filename format includes architecture + content hash.
     // The recipe declares arch = "x86_64", which is honored in the filename.
-    const expected_filename_prefix = try std.fmt.allocPrint(
-        test_env.ctx.allocator,
+    const expected_filename_prefix = try test_env.ctx.allocator.print(
         "custom-name-2.1.0-3-x86_64-{s}.pkg.tar.zst",
         .{result.archive_hash},
     );
@@ -833,13 +832,13 @@ test "Packager writes manifest.v1 and final archive" {
     defer result.deinit(test_env.ctx.allocator);
 
     // Verify .mere/manifest.v1 exists in the staging dir
-    const manifest_path = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}/{s}", .{ staging_dir, manifest.MANIFEST_FILENAME });
+    const manifest_path = try test_env.ctx.allocator.print("{s}/{s}", .{ staging_dir, manifest.MANIFEST_FILENAME });
     defer test_env.ctx.allocator.free(manifest_path);
     var manifest_file = try std.Io.Dir.openFileAbsolute(path_mod.currentIo(), manifest_path, .{});
     defer manifest_file.close(path_mod.currentIo());
 
     // Verify .mere/manifest.v1.sig exists
-    const sig_path = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}/{s}", .{ staging_dir, manifest.MANIFEST_SIG_FILENAME });
+    const sig_path = try test_env.ctx.allocator.print("{s}/{s}", .{ staging_dir, manifest.MANIFEST_SIG_FILENAME });
     defer test_env.ctx.allocator.free(sig_path);
     var sig_file = try std.Io.Dir.openFileAbsolute(path_mod.currentIo(), sig_path, .{});
     defer sig_file.close(path_mod.currentIo());

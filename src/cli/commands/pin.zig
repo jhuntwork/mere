@@ -92,7 +92,7 @@ pub fn handleAdd(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!ty
             return types.CommandResult{
                 .success = false,
                 .exit_code = 2,
-                .message = try std.fmt.allocPrint(ctx.allocator, "invalid store path format: {s}", .{store_path}),
+                .message = try ctx.allocator.print("invalid store path format: {s}", .{store_path}),
             };
         };
         break :blk default_name;

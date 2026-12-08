@@ -137,7 +137,7 @@ fn expectUsageError(argv: []const []const u8, message: []const u8, suggestion: ?
     try testing.expectEqual(@as(usize, 0), capture.info_lines);
     try testing.expect(capture.contains(message));
     if (suggestion) |s| {
-        const line = try std.fmt.allocPrint(testing.allocator, "did you mean '{s}'?", .{s});
+        const line = try testing.allocator.print("did you mean '{s}'?", .{s});
         defer testing.allocator.free(line);
         try testing.expect(capture.contains(line));
     } else {
@@ -334,7 +334,7 @@ fn writeProfileManifest(
     defer manifest.deinit();
 
     for (packages) |pkg| {
-        const store_path = try std.fmt.allocPrint(ctx.allocator, "/mere/store/{s}-{s}-{s}", .{ repeat("a", 64), pkg.name, pkg.version });
+        const store_path = try ctx.allocator.print("/mere/store/{s}-{s}-{s}", .{ repeat("a", 64), pkg.name, pkg.version });
         defer ctx.allocator.free(store_path);
         try manifest.addPackage(pkg.name, pkg.version, pkg.release, "x86_64", store_path, repeat("a", 64));
     }

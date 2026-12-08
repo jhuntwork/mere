@@ -53,7 +53,7 @@ fn printResult(name: []const u8, samples: []u64) void {
 }
 
 fn createBenchmarkPackage(ctx: anytype, fixture_root: []const u8, package_index: usize, bytes_per_file: usize) ![]const u8 {
-    const name = try std.fmt.allocPrint(ctx.allocator, "bench-{d:0>2}", .{package_index});
+    const name = try ctx.allocator.print("bench-{d:0>2}", .{package_index});
     errdefer ctx.allocator.free(name);
 
     const staging = try std.fs.path.join(ctx.allocator, &.{ fixture_root, "package-staging", name });
@@ -68,7 +68,7 @@ fn createBenchmarkPackage(ctx: anytype, fixture_root: []const u8, package_index:
     defer ctx.allocator.free(payload);
     @memset(payload, @intCast('a' + package_index % 26));
     for (0..files_per_package) |file_index| {
-        const file_path = try std.fmt.allocPrint(ctx.allocator, "{s}/file-{d:0>3}", .{ payload_dir, file_index });
+        const file_path = try ctx.allocator.print("{s}/file-{d:0>3}", .{ payload_dir, file_index });
         defer ctx.allocator.free(file_path);
         var file = try path.makePathAndOpenFile(file_path);
         try file.writeStreamingAll(path.currentIo(), payload);
@@ -102,7 +102,7 @@ fn createBenchmarkPackage(ctx: anytype, fixture_root: []const u8, package_index:
     defer projection.deinit();
     try projection_index.writeFile(ctx.allocator, staging, &projection);
 
-    const archive_path = try std.fmt.allocPrint(ctx.allocator, "{s}/archives/{s}.mpk", .{ fixture_root, name });
+    const archive_path = try ctx.allocator.print("{s}/archives/{s}.mpk", .{ fixture_root, name });
     defer ctx.allocator.free(archive_path);
     const archive_dir = std.fs.path.dirname(archive_path).?;
     try path.ensureDirExists(archive_dir);

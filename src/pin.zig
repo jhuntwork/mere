@@ -131,7 +131,7 @@ fn createLocked(
     errdefer gc_roots_dir_handle.deleteFile(io, pin_name) catch {};
 
     if (note) |n| {
-        const note_path = std.fmt.allocPrint(allocator, "{s}.note", .{pin_path}) catch {
+        const note_path = allocator.print("{s}.note", .{pin_path}) catch {
             return PinError.OutOfMemory;
         };
         defer allocator.free(note_path);
@@ -208,7 +208,7 @@ fn removeLocked(
         };
     };
 
-    const note_path = std.fmt.allocPrint(allocator, "{s}.note", .{pin_path}) catch {
+    const note_path = allocator.print("{s}.note", .{pin_path}) catch {
         return;
     };
     defer allocator.free(note_path);
@@ -254,7 +254,7 @@ pub fn get(
 
     const components_copy = store.parseStorePath(target_copy) catch unreachable;
 
-    const note_path = std.fmt.allocPrint(allocator, "{s}.note", .{pin_path}) catch {
+    const note_path = allocator.print("{s}.note", .{pin_path}) catch {
         return PinError.OutOfMemory;
     };
     defer allocator.free(note_path);

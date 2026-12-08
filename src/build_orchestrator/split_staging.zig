@@ -93,7 +93,7 @@ pub fn stageSplitPackages(
         };
     }
 
-    const summary_details = std.fmt.allocPrint(allocator, "{d} packages ({d} files)", .{ staged_packages.items.len, total_files_copied }) catch {
+    const summary_details = allocator.print("{d} packages ({d} files)", .{ staged_packages.items.len, total_files_copied }) catch {
         return ctx.fail(error.OutOfMemory, recipe_name, "failed to format split staging summary");
     };
     defer allocator.free(summary_details);

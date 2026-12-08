@@ -456,7 +456,7 @@ fn stripTmpSuffix(name: []const u8) []const u8 {
 fn moveCursorUp(writer: *render_default.Writer, lines: usize) !void {
     if (lines == 0) return;
     var buf: [16]u8 = undefined;
-    const slice = std.fmt.bufPrint(&buf, "\x1b[{d}A", .{lines}) catch return;
+    const slice = std.mem.print(&buf, "\x1b[{d}A", .{lines}) catch return;
     try writer.writeAll(slice);
 }
 
@@ -525,7 +525,7 @@ fn formatBytes(buf: []u8, bytes: u64) []const u8 {
     }
 
     if (unit_index == 0) {
-        return std.fmt.bufPrint(buf, "{d} {s}", .{ bytes, units[unit_index] }) catch "0 B";
+        return std.mem.print(buf, "{d} {s}", .{ bytes, units[unit_index] }) catch "0 B";
     }
 
     const unit_size = @as(u64, 1) << @intCast(10 * unit_index);
@@ -533,9 +533,9 @@ fn formatBytes(buf: []u8, bytes: u64) []const u8 {
     const whole = scaled / 10;
     const frac = scaled % 10;
     if (whole >= 10) {
-        return std.fmt.bufPrint(buf, "{d} {s}", .{ whole, units[unit_index] }) catch "0 B";
+        return std.mem.print(buf, "{d} {s}", .{ whole, units[unit_index] }) catch "0 B";
     }
-    return std.fmt.bufPrint(buf, "{d}.{d} {s}", .{ whole, frac, units[unit_index] }) catch "0 B";
+    return std.mem.print(buf, "{d}.{d} {s}", .{ whole, frac, units[unit_index] }) catch "0 B";
 }
 
 test "progress emitter formats completion line" {

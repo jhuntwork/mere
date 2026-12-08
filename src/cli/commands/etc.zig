@@ -252,7 +252,7 @@ pub fn handleDiff(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
         const source = entry.source_link orelse "regular file";
         return .{
             .success = true,
-            .message = try std.fmt.allocPrint(ctx.allocator, "Current /etc entry: {s}{s}\nActive default: {s}{s}", .{
+            .message = try ctx.allocator.print("Current /etc entry: {s}{s}\nActive default: {s}{s}", .{
                 if (entry.live_link != null) "symlink -> " else "",   live,
                 if (entry.source_link != null) "symlink -> " else "", source,
             }),
@@ -305,7 +305,7 @@ pub fn handleApply(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!
         return etcPathResult(ctx, "installed", entry.etc_path, null);
     }
 
-    const backup_path = try std.fmt.allocPrint(ctx.allocator, "{s}.old", .{entry.etc_path});
+    const backup_path = try ctx.allocator.print("{s}.old", .{entry.etc_path});
     return etcPathResult(ctx, "applied", entry.etc_path, backup_path);
 }
 

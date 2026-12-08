@@ -94,7 +94,7 @@ fn isCompressibleManpage(rel_path: []const u8) bool {
 fn compressFile(ctx: *mere.Context, abs_path: []const u8) CompressError!void {
     const allocator = ctx.allocator;
     const io = path.currentIo();
-    const out_path = std.fmt.allocPrint(allocator, "{s}.zst", .{abs_path}) catch {
+    const out_path = allocator.print("{s}.zst", .{abs_path}) catch {
         return ctx.fail(CompressError.OutOfMemory, abs_path, "failed to allocate compressed man page path");
     };
     defer allocator.free(out_path);
@@ -147,7 +147,7 @@ fn rewriteSymlinkTarget(ctx: *mere.Context, abs_path: []const u8) CompressError!
     if (std.mem.endsWith(u8, target, ".zst")) return false;
 
     const allocator = ctx.allocator;
-    const new_target = std.fmt.allocPrint(allocator, "{s}.zst", .{target}) catch {
+    const new_target = allocator.print("{s}.zst", .{target}) catch {
         return ctx.fail(CompressError.OutOfMemory, abs_path, "failed to allocate man page symlink target");
     };
     defer allocator.free(new_target);
@@ -219,7 +219,7 @@ test "compressDirectory compresses man pages and rewrites symlinks" {
         try std.testing.expectEqual(error.FileNotFound, err);
     };
 
-    const compressed_path = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}.zst", .{page_path});
+    const compressed_path = try test_env.ctx.allocator.print("{s}.zst", .{page_path});
     defer test_env.ctx.allocator.free(compressed_path);
     try std.Io.Dir.accessAbsolute(path.currentIo(), compressed_path, .{});
 

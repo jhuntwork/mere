@@ -69,7 +69,7 @@ fn emitGenerationStatus(
     phase: ui.Phase,
 ) void {
     var gen_buf: [32]u8 = undefined;
-    const gen_text = std.fmt.bufPrint(&gen_buf, "{d}", .{gen_num}) catch return;
+    const gen_text = std.mem.print(&gen_buf, "{d}", .{gen_num}) catch return;
     if (profile_name) |prof_name| {
         const segments = [_]mere.ui.Segment{
             .{ .text = "generation ", .kind = .normal },
@@ -233,7 +233,7 @@ fn emitResolutionDiff(
 
     const current = (loadCurrentManifest(ctx, profile_name, profile_dir) catch null) orelse {
         var buf: [32]u8 = undefined;
-        const count_text = std.fmt.bufPrint(&buf, "{d}", .{sorted.len}) catch return;
+        const count_text = std.mem.print(&buf, "{d}", .{sorted.len}) catch return;
         const segments = [_]mere.ui.Segment{
             .{ .text = count_text, .kind = .detail },
             .{ .text = " packages added", .kind = .success },
@@ -299,7 +299,7 @@ fn emitProfileDiff(
 
     const current = (loadCurrentManifest(ctx, profile_name, profile_dir) catch null) orelse {
         var buf: [32]u8 = undefined;
-        const count_text = std.fmt.bufPrint(&buf, "{d}", .{new_packages.len}) catch return;
+        const count_text = std.mem.print(&buf, "{d}", .{new_packages.len}) catch return;
         const segments = [_]mere.ui.Segment{
             .{ .text = count_text, .kind = .detail },
             .{ .text = " packages added", .kind = .success },
@@ -372,7 +372,7 @@ fn emitDiffCounts(
     }
     if (unchanged > 0) {
         var buf: [32]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "{d} unchanged", .{unchanged}) catch return;
+        const text = std.mem.print(&buf, "{d} unchanged", .{unchanged}) catch return;
         const segments = [_]mere.ui.Segment{
             .{ .text = text, .kind = .normal },
         };
@@ -547,7 +547,7 @@ fn emitStoreAdmissionPreview(ctx: *Context, sorted: []const resolver.ResolvedPac
     }
     if (present > 0) {
         var buf: [48]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf, "{d} already in store", .{present}) catch return;
+        const text = std.mem.print(&buf, "{d} already in store", .{present}) catch return;
         const segments = [_]mere.ui.Segment{
             .{ .text = text, .kind = .normal },
         };
@@ -845,8 +845,7 @@ pub fn uninstallPackagesFromConfig(
             }
 
             if (!cascade) {
-                const msg = try std.fmt.allocPrint(
-                    ctx.allocator,
+                const msg = try ctx.allocator.print(
                     "cannot uninstall '{s}': it is required by {s}. Use --cascade to remove dependent packages.",
                     .{ removed_name, dependents.items },
                 );
@@ -1377,9 +1376,9 @@ fn specsToInstallRequirements(
             content_hash_copy = try allocator.dupe(u8, h);
         } else if (spec.version) |v| {
             constraint = if (spec.release) |r|
-                try std.fmt.allocPrint(allocator, "=={s}-{d}", .{ v, r })
+                try allocator.print("=={s}-{d}", .{ v, r })
             else
-                try std.fmt.allocPrint(allocator, "=={s}", .{v});
+                try allocator.print("=={s}", .{v});
         }
 
         try requirements.append(allocator, .{
@@ -1977,8 +1976,7 @@ fn symlinkPackagesToProfile(ctx: *Context, profile_path: []const u8, installed_p
         return ctx.fail(error.ConflictingProvision, profile_path, "path conflicts");
     }
 
-    const details = std.fmt.allocPrint(
-        ctx.allocator,
+    const details = ctx.allocator.print(
         "{d} packages ({d} entries, {d} materialized, {d} reused, {d} ms)",
         .{
             installed_packages.len,
@@ -2144,11 +2142,11 @@ fn applyProfileRealizationLocked(ctx: *Context, prof_name: []const u8, installed
         var unchanged_buf: [32]u8 = undefined;
         var differing_buf: [32]u8 = undefined;
         var boot_buf: [32]u8 = undefined;
-        const gen_text = std.fmt.bufPrint(&gen_buf, "{d}", .{gen_num}) catch return error.OutOfMemory;
-        const copied_text = std.fmt.bufPrint(&copied_buf, "{d}", .{result.etc_copied}) catch return error.OutOfMemory;
-        const unchanged_text = std.fmt.bufPrint(&unchanged_buf, "{d}", .{result.etc_skipped}) catch return error.OutOfMemory;
-        const differing_text = std.fmt.bufPrint(&differing_buf, "{d}", .{result.etc_differing}) catch return error.OutOfMemory;
-        const boot_text = std.fmt.bufPrint(&boot_buf, "{d}", .{result.boot_artifacts_staged}) catch return error.OutOfMemory;
+        const gen_text = std.mem.print(&gen_buf, "{d}", .{gen_num}) catch return error.OutOfMemory;
+        const copied_text = std.mem.print(&copied_buf, "{d}", .{result.etc_copied}) catch return error.OutOfMemory;
+        const unchanged_text = std.mem.print(&unchanged_buf, "{d}", .{result.etc_skipped}) catch return error.OutOfMemory;
+        const differing_text = std.mem.print(&differing_buf, "{d}", .{result.etc_differing}) catch return error.OutOfMemory;
+        const boot_text = std.mem.print(&boot_buf, "{d}", .{result.boot_artifacts_staged}) catch return error.OutOfMemory;
         const segments = [_]mere.ui.Segment{
             .{ .text = "generation ", .kind = .normal },
             .{ .text = "activated", .kind = .success },
@@ -2185,8 +2183,7 @@ fn applyProfileRealizationLocked(ctx: *Context, prof_name: []const u8, installed
                 else => error.FileSystem,
             };
         };
-        const details = std.fmt.allocPrint(
-            ctx.allocator,
+        const details = ctx.allocator.print(
             "{d} packages ({d} entries, {d} materialized, {d} reused, {d} ms)",
             .{
                 installed_packages.len,
@@ -2228,10 +2225,10 @@ fn installSinglePackageToStore(
     reinstall: bool,
     loaded_keys: []const sign.LoadedKey,
 ) !generation.PackageEntry {
-    const pkg_label = try std.fmt.allocPrint(ctx.allocator, "{s}-{s}-{d}", .{ pkg.name.?, pkg.version.?, pkg.release.? });
+    const pkg_label = try ctx.allocator.print("{s}-{s}-{d}", .{ pkg.name.?, pkg.version.?, pkg.release.? });
     defer ctx.allocator.free(pkg_label);
 
-    const pkg_id = try std.fmt.allocPrint(ctx.allocator, "{s}-{s}", .{ pkg.name.?, pkg.version.? });
+    const pkg_id = try ctx.allocator.print("{s}-{s}", .{ pkg.name.?, pkg.version.? });
     defer ctx.allocator.free(pkg_id);
 
     // === Step 1: Pre-extraction manifest verification (fast-fail) ===
@@ -2926,7 +2923,7 @@ fn finalizeAdmittedStoreObject(
             .applied => ctx.debug("store object hardened (root ownership, immutable)", .{}),
             .unsupported => ctx.debug("store object hardened (root ownership, read-only; filesystem has no immutable flag)", .{}),
             .failed => {
-                const msg = std.fmt.allocPrint(ctx.allocator, "store object is root-owned and read-only, but the immutable flag could not be set: {s}", .{install_dir}) catch return error.OutOfMemory;
+                const msg = ctx.allocator.print("store object is root-owned and read-only, but the immutable flag could not be set: {s}", .{install_dir}) catch return error.OutOfMemory;
                 defer ctx.allocator.free(msg);
                 emit.logLineSeverity(ctx, .install, .warn, msg);
             },
@@ -3196,9 +3193,9 @@ test "multi-repository install uses priority and resolves dependencies across re
     try keypair2.public_key.saveToFile(user_pub2);
 
     // Use file:// URLs for repo sync logic
-    const repo_url1 = try std.fmt.allocPrint(std.testing.allocator, "file://{s}", .{repo1_dir});
+    const repo_url1 = try std.testing.allocator.print("file://{s}", .{repo1_dir});
     defer std.testing.allocator.free(repo_url1);
-    const repo_url2 = try std.fmt.allocPrint(std.testing.allocator, "file://{s}", .{repo2_dir});
+    const repo_url2 = try std.testing.allocator.print("file://{s}", .{repo2_dir});
     defer std.testing.allocator.free(repo_url2);
 
     // Build trusted_fingerprints lists for each repo
@@ -3249,7 +3246,7 @@ test "multi-repository install uses priority and resolves dependencies across re
     // Print expected cache destination for A after repocache1 is declared
     const cache_dir1 = try repocache1.archiveCacheDir();
     defer ctx.allocator.free(cache_dir1);
-    const pkg_a_canon = try std.fmt.allocPrint(ctx.allocator, "A-1.0.0-1-{s}-{s}.pkg.tar.zst", .{ th.host_arch, pkg_a.archive_hash });
+    const pkg_a_canon = try ctx.allocator.print("A-1.0.0-1-{s}-{s}.pkg.tar.zst", .{ th.host_arch, pkg_a.archive_hash });
     defer ctx.allocator.free(pkg_a_canon);
     const cache_path_a = try std.fs.path.join(ctx.allocator, &.{ cache_dir1, pkg_a_canon });
     defer ctx.allocator.free(cache_path_a);
@@ -3267,7 +3264,7 @@ test "resolveInstallPlan batches multiple roots and deduplicates shared dependen
     }
     const ctx = &test_env.ctx;
 
-    const repo_url = try std.fmt.allocPrint(ctx.allocator, "file://{s}/repo", .{test_env.path});
+    const repo_url = try ctx.allocator.print("file://{s}/repo", .{test_env.path});
     defer ctx.allocator.free(repo_url);
     var repocache = try RepoCache.init(ctx, "plan-batch", repo_url, &[_][]const u8{}, 100);
     defer repocache.deinit();
@@ -3702,7 +3699,7 @@ test "integration: full install pipeline publishes named profile root" {
     try keypair.public_key.saveToFile(user_pub);
 
     // Use file:// URL
-    const repo_url = try std.fmt.allocPrint(std.testing.allocator, "file://{s}", .{repo_dir});
+    const repo_url = try std.testing.allocator.print("file://{s}", .{repo_dir});
     defer std.testing.allocator.free(repo_url);
 
     // Build trusted fingerprints list
@@ -3998,7 +3995,7 @@ test "integration: named profile lifecycle replaces root atomically and additive
     defer std.testing.allocator.free(user_pub);
     try keypair.public_key.saveToFile(user_pub);
 
-    const repo_url = try std.fmt.allocPrint(std.testing.allocator, "file://{s}", .{repo_dir});
+    const repo_url = try std.testing.allocator.print("file://{s}", .{repo_dir});
     defer std.testing.allocator.free(repo_url);
 
     var fps: std.ArrayList([]const u8) = .empty;
@@ -4319,7 +4316,7 @@ test "integration: symlink tree conflict detection" {
     defer std.testing.allocator.free(user_pub);
     try keypair.public_key.saveToFile(user_pub);
 
-    const repo_url = try std.fmt.allocPrint(std.testing.allocator, "file://{s}", .{repo_dir});
+    const repo_url = try std.testing.allocator.print("file://{s}", .{repo_dir});
     defer std.testing.allocator.free(repo_url);
 
     var fps: std.ArrayList([]const u8) = .empty;
@@ -4582,9 +4579,9 @@ test "integration: multi-repository priority selection" {
     try keypair_low.public_key.saveToFile(user_pub_low);
 
     // Configure repos (high priority = lower number)
-    const repo_url_high = try std.fmt.allocPrint(std.testing.allocator, "file://{s}", .{high_repo_dir});
+    const repo_url_high = try std.testing.allocator.print("file://{s}", .{high_repo_dir});
     defer std.testing.allocator.free(repo_url_high);
-    const repo_url_low = try std.fmt.allocPrint(std.testing.allocator, "file://{s}", .{low_repo_dir});
+    const repo_url_low = try std.testing.allocator.print("file://{s}", .{low_repo_dir});
     defer std.testing.allocator.free(repo_url_low);
 
     var fps_high: std.ArrayList([]const u8) = .empty;
@@ -4740,7 +4737,7 @@ test "integration: garbage collection removes unreferenced store paths" {
             var pkg_file: []const u8 = "";
             defer if (pkg_file.len > 0) context.allocator.free(pkg_file);
 
-            const staging_name = try std.fmt.allocPrint(context.allocator, "{s}_staging", .{pkg_name});
+            const staging_name = try context.allocator.print("{s}_staging", .{pkg_name});
             defer context.allocator.free(staging_name);
             const pkg_staging = try std.fs.path.join(context.allocator, &.{ env_path, staging_name });
             defer context.allocator.free(pkg_staging);
@@ -4750,12 +4747,12 @@ test "integration: garbage collection removes unreferenced store paths" {
             const usr_bin = try std.fs.path.join(context.allocator, &.{ pkg_staging, "usr", "bin" });
             defer context.allocator.free(usr_bin);
             try path.ensureDirExists(usr_bin);
-            const tool_name = try std.fmt.allocPrint(context.allocator, "{s}-tool", .{pkg_name});
+            const tool_name = try context.allocator.print("{s}-tool", .{pkg_name});
             defer context.allocator.free(tool_name);
             const tool_path = try std.fs.path.join(context.allocator, &.{ usr_bin, tool_name });
             defer context.allocator.free(tool_path);
             var tool_f = try path.makePathAndOpenFile(tool_path);
-            const content = try std.fmt.allocPrint(context.allocator, "#!/bin/sh\necho {s} {s}\n", .{ pkg_name, pkg_version });
+            const content = try context.allocator.print("#!/bin/sh\necho {s} {s}\n", .{ pkg_name, pkg_version });
             defer context.allocator.free(content);
             try tool_f.writeStreamingAll(path.currentIo(), content);
             tool_f.close(path.currentIo());
@@ -4825,7 +4822,7 @@ test "integration: garbage collection removes unreferenced store paths" {
     defer std.testing.allocator.free(user_pub);
     try keypair.public_key.saveToFile(user_pub);
 
-    const repo_url = try std.fmt.allocPrint(std.testing.allocator, "file://{s}", .{repo_dir});
+    const repo_url = try std.testing.allocator.print("file://{s}", .{repo_dir});
     defer std.testing.allocator.free(repo_url);
 
     var fps: std.ArrayList([]const u8) = .empty;
@@ -4868,7 +4865,7 @@ test "integration: garbage collection removes unreferenced store paths" {
     try installPackagesToProfile(ctx, &repocaches, pkg_a_names[0..], client, false, false, false, profile_name, null);
     try gcroots.updateRoots(ctx, store_dir, gc_roots_dir, profile_dir, 2);
 
-    const store_path_a = try std.fmt.allocPrint(ctx.allocator, "{s}/{s}-pkgA-1.0.0", .{ store_dir, hash_a });
+    const store_path_a = try ctx.allocator.print("{s}/{s}-pkgA-1.0.0", .{ store_dir, hash_a });
     defer ctx.allocator.free(store_path_a);
 
     // Verify A exists in store
@@ -4879,7 +4876,7 @@ test "integration: garbage collection removes unreferenced store paths" {
     try installPackagesToProfile(ctx, &repocaches, pkg_b_names[0..], client, false, false, false, profile_name, null);
     try gcroots.updateRoots(ctx, store_dir, gc_roots_dir, profile_dir, 2);
 
-    const store_path_b = try std.fmt.allocPrint(ctx.allocator, "{s}/{s}-pkgB-1.0.0", .{ store_dir, hash_b });
+    const store_path_b = try ctx.allocator.print("{s}/{s}-pkgB-1.0.0", .{ store_dir, hash_b });
     defer ctx.allocator.free(store_path_b);
 
     // Verify B exists
@@ -5121,9 +5118,9 @@ test "store admission publication failures retain the boundary and retries verif
     }.run;
 
     for (0..3) |case| {
-        const staged = try std.fmt.allocPrint(ctx.allocator, "{s}/.incoming/case-{d}", .{ store_root, case });
+        const staged = try ctx.allocator.print("{s}/.incoming/case-{d}", .{ store_root, case });
         defer ctx.allocator.free(staged);
-        const final = try std.fmt.allocPrint(ctx.allocator, "{s}/{s}-case-{d}", .{ store_root, repeat("a", 64), case });
+        const final = try ctx.allocator.print("{s}/{s}-case-{d}", .{ store_root, repeat("a", 64), case });
         defer ctx.allocator.free(final);
         const expected_hash = try writeObject(ctx, staged, "original");
         defer ctx.allocator.free(expected_hash);
@@ -5413,7 +5410,7 @@ fn createSignedTestPackage(
     pkg.release = 1;
     pkg.arch = try ctx.allocator.dupe(u8, th.host_arch);
 
-    const staging_name = try std.fmt.allocPrint(ctx.allocator, "{s}-{s}", .{ name, version });
+    const staging_name = try ctx.allocator.print("{s}-{s}", .{ name, version });
     defer ctx.allocator.free(staging_name);
     const staging = try std.fs.path.join(ctx.allocator, &.{ staging_root, staging_name });
     defer ctx.allocator.free(staging);
@@ -5423,7 +5420,7 @@ fn createSignedTestPackage(
     // merged into the same profile, and identical paths across packages
     // would collide when publishing the symlink tree. The content includes
     // the version so each version of a package has its own content hash.
-    const file_txt_name = try std.fmt.allocPrint(ctx.allocator, "{s}.txt", .{name});
+    const file_txt_name = try ctx.allocator.print("{s}.txt", .{name});
     defer ctx.allocator.free(file_txt_name);
     const file_txt_path = try std.fs.path.join(ctx.allocator, &.{ staging, file_txt_name });
     defer ctx.allocator.free(file_txt_path);
@@ -5527,7 +5524,7 @@ pub const test_support = struct {
             defer allocator.free(fingerprint);
             var fps: std.ArrayList([]const u8) = .empty;
             try fps.append(allocator, try allocator.dupe(u8, fingerprint));
-            const repo_url = try std.fmt.allocPrint(allocator, "file://{s}", .{repo_dir});
+            const repo_url = try allocator.print("file://{s}", .{repo_dir});
             errdefer allocator.free(repo_url);
             try ctx.configuration.?.repos.append(allocator, config_mod.RepoConfig{
                 .name = try allocator.dupe(u8, "fixture"),
@@ -5632,7 +5629,7 @@ pub const test_support = struct {
                 },
                 else => "",
             };
-            const line = try std.fmt.allocPrint(self.allocator, "{s} {s} mode={o} size={d} mtime={d} {s}", .{
+            const line = try self.allocator.print("{s} {s} mode={o} size={d} mtime={d} {s}", .{
                 rel_path,
                 @tagName(kind),
                 stat.permissions.toMode(),
@@ -5821,7 +5818,7 @@ test "uninstallPackagesFromConfig cascade handles multiple independently-require
     var fps: std.ArrayList([]const u8) = .empty;
     try fps.append(allocator, try allocator.dupe(u8, fingerprint));
 
-    const repo_url = try std.fmt.allocPrint(allocator, "file://{s}", .{repo_dir});
+    const repo_url = try allocator.print("file://{s}", .{repo_dir});
     defer allocator.free(repo_url);
     try ctx.configuration.?.repos.append(allocator, config_mod.RepoConfig{
         .name = try allocator.dupe(u8, "testrepo"),

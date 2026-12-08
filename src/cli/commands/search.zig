@@ -58,13 +58,13 @@ fn handleSearch(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
         return types.CommandResult{
             .success = false,
             .exit_code = 1,
-            .message = try std.fmt.allocPrint(ctx.allocator, "no packages found matching '{s}'", .{term}),
+            .message = try ctx.allocator.print("no packages found matching '{s}'", .{term}),
         };
     }
 
     for (results.items) |r| {
         var release_buf: [32]u8 = undefined;
-        const release_text = std.fmt.bufPrint(&release_buf, "{d}", .{r.release}) catch continue;
+        const release_text = std.mem.print(&release_buf, "{d}", .{r.release}) catch continue;
         if (r.is_local) {
             const segments = [_]ui.Segment{
                 .{ .text = r.repo_name, .kind = .label },

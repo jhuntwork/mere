@@ -74,11 +74,11 @@ fn createTempDirWithPermissions(prefix: []const u8, permissions: std.Io.File.Per
     io.random(&random_bytes);
 
     var encoded_buf: [TempDir.encoded_size]u8 = undefined;
-    _ = std.fmt.bufPrint(&encoded_buf, "{s}", .{std.fmt.bytesToHex(random_bytes, .lower)}) catch unreachable;
+    _ = std.mem.print(&encoded_buf, "{s}", .{std.fmt.bytesToHex(random_bytes, .lower)}) catch unreachable;
     const encoded = encoded_buf[0..];
 
     var dir_name_buf: [TempDir.encoded_size + 32]u8 = undefined;
-    const dir_name = try std.fmt.bufPrint(&dir_name_buf, "{s}_{s}", .{ prefix, encoded });
+    const dir_name = try std.mem.print(&dir_name_buf, "{s}_{s}", .{ prefix, encoded });
 
     var parent_dir = try std.Io.Dir.openDirAbsolute(io, "/tmp", .{});
     errdefer parent_dir.close(io);
