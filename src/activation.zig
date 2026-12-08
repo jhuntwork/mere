@@ -298,7 +298,7 @@ fn activateSystemGenerationInternal(
     try checkFault(ctx, .etc_before_changes, etc_dir);
     var etc_result = try applyEtcTemplatesForManifest(ctx, &manifest, etc_dir);
     errdefer if (!pointer_committed) {
-        etc.rollbackCreatedFiles(ctx, &etc_result) catch {};
+        etc.rollbackCreatedFiles(ctx, etc_dir, &etc_result) catch {};
         rollbackBootArtifacts(&boot_artifacts_created);
         etc_result.deinit();
     };

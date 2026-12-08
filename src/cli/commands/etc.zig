@@ -244,6 +244,21 @@ pub fn handleDiff(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     defer lookup.deinit();
     const entry = lookup.entry();
 
+    if (entry.source_link != null or (entry.live_kind != null and entry.live_kind.? != .file)) {
+        if (entry.state == .identical) {
+            return .{ .success = true, .message = try ctx.allocator.dupe(u8, "Symlinks are identical") };
+        }
+        const live = entry.live_link orelse if (entry.live_kind) |kind| @tagName(kind) else "missing";
+        const source = entry.source_link orelse "regular file";
+        return .{
+            .success = true,
+            .message = try std.fmt.allocPrint(ctx.allocator, "Current /etc entry: {s}{s}\nActive default: {s}{s}", .{
+                if (entry.live_link != null) "symlink -> " else "",   live,
+                if (entry.source_link != null) "symlink -> " else "", source,
+            }),
+        };
+    }
+
     const left_path = if (entry.state == .missing) "/dev/null" else entry.etc_path;
     const diff_result = collectUnifiedDiff(ctx, left_path, entry.source_path) catch |err| {
         return try command.errorResult(ctx, err, "failed to run diff -u");
@@ -282,7 +297,7 @@ pub fn handleApply(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!
         return types.CommandResult.createSuccessSegments(ctx.allocator, &segments);
     }
 
-    etc.applyTemplate(ctx, entry.source_path, entry.etc_path) catch |err| {
+    etc.applyTemplate(ctx, entry) catch |err| {
         return mapEtcCommandError(ctx, err, "failed to apply active system default");
     };
 

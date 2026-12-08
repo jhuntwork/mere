@@ -1315,12 +1315,23 @@ idempotent rules (copy if missing, skip if identical, report drift if differs)
 make this safe and simple.
 
 **Activation behavior**:
-- If destination **missing** → copy template to `/etc`
+- If destination **missing** → copy the regular file or create the symlink in `/etc`
 - If destination **exists and differs** → leave `/etc` unchanged and record the
   drift in activation output
-- If destination **exists and identical** → do nothing
+- If destination **exists and identical** → do nothing. Compare symlinks by
+  their target text, not by reading their referents.
 
-**Key rule**: Activation **never overwrites** existing `/etc` files. User customizations are always preserved.
+**Key rule**: Activation **never overwrites** an existing `/etc` entry, including
+an administrator's dangling symlink. Activation does not write through symlinked
+parent directories. As with regular defaults, a deleted link is created again on
+later activation if its package is still in the system profile. Removing the
+package stops that seeding; it does not delete existing `/etc` entries.
+
+**Symlink templates**: Use a relative target that stays within the package's
+filesystem tree. For example, a package can ship
+`/etc/ssl/cert.pem -> ../../usr/share/example/bundle.pem` together with that
+bundle. The link is materialized as written, so it follows the active system
+profile at the standard path rather than pointing at a particular store object.
 
 **Duplicate template paths**: If two packages in the same generation both provide `etc-defaults/<path>` (same destination), activation MUST fail with an error. No implicit ordering or "last wins" behavior is permitted.
 
@@ -1347,7 +1358,8 @@ truth.
 - `mere etc diff <path>` - show diff between current `/etc` content and the active generation's default
 - `mere etc apply <path>` - install or replace `/etc` with the active generation's default, backing up to `.old` when replacing
 
-**No templating language**: Despite the name "templates," these are literal config files, not a templating language with variables or conditionals. "Template" here means "packaged default config file."
+**No templating language**: These are literal files or symlinks, not a
+language with variables or conditionals.
 
 ---
 
