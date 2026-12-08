@@ -42,3 +42,13 @@ must be public and contain both Linux binaries and `SHA256SUMS`.
 If the final publication job fails, rerun the failed jobs in the same workflow
 run to reuse the staged architecture images. The binary release is unaffected.
 Staging tags can be removed after the version indexes have been published.
+
+## CI image pins
+
+Mere and Mere Linux consume `mere/ci` by stable version and multi-architecture
+manifest digest. The repository Renovate configuration groups all Actions job
+container pins for that image in one pull request per repository and excludes
+staging and `latest` tags. Enable Renovate for both repositories to receive these
+updates. Review the CI results before merging; the image update is not
+merged automatically. Each Mere release therefore builds with a previously
+reviewed CI image.
