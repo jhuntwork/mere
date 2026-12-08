@@ -1,6 +1,6 @@
 .{
     .name = .mere,
-    .version = "0.26.1",
+    .version = "0.27.0",
     .fingerprint = 0x86c577aae39c0548,
     .minimum_zig_version = "0.17.0",
     .paths = .{
