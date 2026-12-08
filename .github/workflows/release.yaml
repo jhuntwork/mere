@@ -502,3 +502,13 @@ jobs:
             --data '{"draft":false}' \
             "$api_base/$release_id" >/dev/null
           printf 'Published complete release %s.\n' "$tag"
+
+  images:
+    needs: [detect, publish]
+    if: needs.detect.outputs.version_changed == 'true'
+    uses: ./.github/workflows/images.yaml
+    with:
+      version: ${{ needs.detect.outputs.version }}
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

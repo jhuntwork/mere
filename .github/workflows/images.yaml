@@ -1,0 +1,135 @@
+name: Publish Mere images
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: true
+      DOCKERHUB_TOKEN:
+        required: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published Mere version, without the leading v
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mere-docker-hub-publication
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'jhuntwork/mere' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      revision: ${{ steps.validate.outputs.revision }}
+    steps:
+      - name: Verify published release and registry credentials
+        id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${DOCKERHUB_USERNAME:?Set the DOCKERHUB_USERNAME Actions secret}"
+          : "${DOCKERHUB_TOKEN:?Set the DOCKERHUB_TOKEN Actions secret}"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,isPrerelease,assets | jq -e --arg v "$VERSION" '
+              (.assets | map(.name)) as $assets |
+              (.isDraft | not) and (.isPrerelease | not) and
+              ([$assets[] | select(. == "mere-\($v)-linux-x86_64" or
+                . == "mere-\($v)-linux-aarch64" or . == "SHA256SUMS")] | length == 3)
+            '
+          revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/v$VERSION" --jq .sha)
+          printf 'version=%s\nrevision=%s\n' "$VERSION" "$revision" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      VERSION: ${{ needs.release.outputs.version }}
+      REVISION: ${{ needs.release.outputs.revision }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build and test base and CI on their native architecture
+        run: |
+          set -euo pipefail
+          base="mere-base-local:$GITHUB_RUN_ID"
+          ci="mere-ci-local:$GITHUB_RUN_ID"
+          build() {
+            docker buildx build --load --provenance=false --sbom=false --platform "linux/$ARCH" \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --label "org.opencontainers.image.revision=$REVISION" \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" "$@" .
+          }
+          build --tag "$base" --build-arg "VERSION=$VERSION"
+          docker run --rm --network none -e VERSION "$base" sh -ec '
+            test "$(mere --version)" = "mere $VERSION"
+            for path in /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt; do
+              test -s "$path"
+              cmp "$path" /usr/share/mere/ca-bundle.pem
+            done
+          '
+          build --tag "$ci" -f ci.Dockerfile --build-arg "BASE_IMAGE=$base"
+          docker run --rm -e VERSION "$ci" sh -ec '
+            test "$(mere --version)" = "mere $VERSION"
+            test "$(zig version)" = "0.16.0"
+            cmake --version
+            curl --fail --silent --show-error --max-time 30 https://pkgs.merelinux.org/config.kdl >/dev/null
+          '
+      - name: Upload tested architecture images under staging tags
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          trap 'docker logout docker.io >/dev/null 2>&1 || true' EXIT
+          printf '%s\n' "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
+          for image in base ci; do
+            staging="docker.io/mere/$image:staging-$GITHUB_RUN_ID-$ARCH"
+            docker tag "mere-$image-local:$GITHUB_RUN_ID" "$staging"
+            docker push "$staging"
+          done
+
+  publish:
+    needs: [release, build]
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Publish multi-architecture version tags and advance latest
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          trap 'docker logout docker.io >/dev/null 2>&1 || true' EXIT
+          printf '%s\n' "$DOCKERHUB_TOKEN" | docker login docker.io -u "$DOCKERHUB_USERNAME" --password-stdin
+          sh .github/scripts/publish-images.sh "$VERSION" "$GITHUB_RUN_ID"
