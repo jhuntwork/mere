@@ -42,6 +42,7 @@ const upgrade_meta = command.CommandMeta{
         },
         .{
             .name = "dry-run",
+            .short = 'n',
             .description = "Preview changes without downloading packages or changing the store, profiles, or GC roots; repository metadata follows the sync options",
             .flag_type = .bool,
         },

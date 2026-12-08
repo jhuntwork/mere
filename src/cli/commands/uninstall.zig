@@ -32,6 +32,7 @@ const uninstall_meta = command.CommandMeta{
         },
         .{
             .name = "dry-run",
+            .short = 'n',
             .description = "Preview removals without changing the store, profiles, or GC roots; repository metadata follows the sync options",
             .flag_type = .bool,
         },
