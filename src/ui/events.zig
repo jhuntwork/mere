@@ -24,6 +24,7 @@ pub const Phase = enum {
     prepare,
     build,
     install,
+    upgrade,
     uninstall,
     verify,
     gc,

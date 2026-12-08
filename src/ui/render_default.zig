@@ -93,28 +93,14 @@ pub const Renderer = struct {
         self.indent_level = 1;
     }
 
+    /// A failed phase prints nothing of its own. The command's result names
+    /// the failure and its cause in one `error:` line, and a second header
+    /// saying only that the phase failed would repeat it with less detail.
     fn renderPhaseEnd(self: *Renderer, event: ui.Event) !void {
+        _ = event;
         try self.flushPendingChild(true);
-        const data = event.data.phase_end;
         self.step_depth = 0;
         self.indent_level = 0;
-        if (data.status_ok) return;
-
-        const allocator = self.allocator;
-        var line: std.ArrayList(u8) = .empty;
-        defer line.deinit(allocator);
-
-        try appendLabelCode(allocator, &line, "error", self.options.use_color, palette.code(.err));
-        if (event.message) |msg| {
-            try line.append(allocator, ' ');
-            try line.appendSlice(allocator, msg);
-        } else if (phaseName(event.phase)) |phase_label| {
-            try line.append(allocator, ' ');
-            try line.appendSlice(allocator, phase_label);
-            try line.appendSlice(allocator, " failed");
-        }
-
-        try writeLine(&self.err, line.items);
     }
 
     fn renderStepStart(self: *Renderer, event: ui.Event) !void {
@@ -355,6 +341,7 @@ fn phaseName(phase: ?ui.Phase) ?[]const u8 {
         .prepare => "prepare",
         .build => "build",
         .install => "install",
+        .upgrade => "upgrade",
         .uninstall => "uninstall",
         .verify => "verify",
         .gc => "gc",
@@ -588,7 +575,7 @@ test "default renderer prints diagnostic details" {
     try std.testing.expectEqualStrings(expected, err_buf.written());
 }
 
-test "default renderer prints fallback failed phase label without message" {
+test "default renderer leaves a failed phase to the command's error line" {
     var out_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out_buf.deinit();
     var err_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -601,7 +588,23 @@ test "default renderer prints fallback failed phase label without message" {
 
     try renderer.render(event);
 
-    try std.testing.expectEqualStrings("error build failed\n", err_buf.written());
+    try std.testing.expectEqualStrings("", err_buf.written());
+    try std.testing.expectEqualStrings("", out_buf.written());
+}
+
+test "default renderer heads an upgrade with upgrade" {
+    var out_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out_buf.deinit();
+    var err_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err_buf.deinit();
+
+    var renderer = Renderer.init(std.testing.allocator, &out_buf.writer, &err_buf.writer, .{ .use_color = false });
+    var event = ui.Event.init(4, .phase_start);
+    event.phase = .upgrade;
+    event.subject = .{ .name = "system" };
+
+    try renderer.render(event);
+    try std.testing.expectEqualStrings("upgrade system\n", out_buf.written());
 }
 
 test "default renderer dims hash values in diagnostic details" {

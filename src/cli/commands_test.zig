@@ -145,6 +145,32 @@ fn expectUsageError(argv: []const []const u8, message: []const u8, suggestion: ?
     try testing.expect(capture.contains("--help' for more information."));
 }
 
+fn silentFailure(_: *mere.Context, _: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
+    return .{ .success = false, .exit_code = 1 };
+}
+
+test "a failure that reports nothing still prints one error line" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/test");
+    defer ctx.deinit();
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+
+    var cli = cli_mod.CLI.init(testing.allocator, "mere", &.{});
+    defer cli.deinit();
+    var store = command.Command.init(testing.allocator, .{ .name = "store", .description = "Store" }, unreachableHandler);
+    defer store.deinit();
+    var check = command.Command.init(testing.allocator, .{ .name = "check", .description = "Check" }, silentFailure);
+    defer check.deinit();
+    try store.addSubcommand(&check);
+    try cli.registerCommand(&store);
+
+    try testing.expectEqual(@as(u8, 1), cli.execute(&.{ "mere", "store", "check" }, &ctx));
+    try testing.expectEqual(@as(usize, 1), capture.lines.items.len);
+    try testing.expectEqualStrings("error: mere store check failed", capture.lines.items[0]);
+}
+
 test "every --dry-run is also -n, and no command reuses a short flag" {
     const testing = std.testing;
     const constructors = [_]*const fn (std.mem.Allocator) anyerror!*command.Command{
