@@ -880,7 +880,7 @@ fn realizerApplies(
     defer walker.deinit();
     while (walker.next(path.currentIo()) catch return ProfileError.FileSystem) |entry| {
         if (entry.kind != .file and entry.kind != .sym_link) continue;
-        if (package_staging.matchesPathPatterns(allocator, entry.path, inputs) catch |err| return switch (err) {
+        if (package_staging.matchesPathPatterns(entry.path, inputs) catch |err| return switch (err) {
             error.OutOfMemory => ProfileError.OutOfMemory,
             else => ProfileError.InvalidInput,
         }) return true;
