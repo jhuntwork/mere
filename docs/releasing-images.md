@@ -1,41 +1,44 @@
-# Release container images
+# Container image releases
 
-Mere publishes `docker.io/mere/base` (Mere, BusyBox and CA certificates) and
-`docker.io/mere/ci` (the base image plus the pinned Zig and other build tools).
-Both version tags and `latest` are Linux amd64/arm64 image indexes.
+Mere publishes two Docker Hub images for Linux `amd64` and `arm64`:
 
-## Registry setup
+| Image | Contents |
+| --- | --- |
+| `docker.io/mere/base` | Mere, BusyBox, and the Mere Linux CA bundle |
+| `docker.io/mere/ci` | The base image plus the build toolchain, including the pinned Zig version |
 
-Set two GitHub Actions repository secrets on `jhuntwork/mere`:
+Use `v<version>` to select a particular Mere release. The `latest` tags track
+GitHub's latest release once both images have been published for it. For CI and
+other repeatable builds, pin a version tag or a manifest digest.
 
-- `DOCKERHUB_USERNAME`: Docker Hub login for the publisher.
-- `DOCKERHUB_TOKEN`: a Docker Hub token with read/push access to `mere/base`
-  and `mere/ci`. Use a dedicated publisher that has access to those repositories;
-  the workflow does not need registry deletion privileges.
+## Registry credentials
 
-## Publication and retries
+Configure the following GitHub Actions repository secrets in `jhuntwork/mere`:
 
-After a complete binary release, `Release Mere` calls `Publish Mere images`.
-The image workflow checks that the release is public and contains both binaries
-and `SHA256SUMS`. The base Dockerfile uses the matching release binary and checks
-its SHA-256 before running it. It installs BusyBox and `ca-certs` into a clean
-staging root instead of copying Alpine's trust bundle. The CI image builds on
-that run's base image, not on a floating Docker Hub tag.
+- `DOCKERHUB_USERNAME`: the publisher's Docker Hub login.
+- `DOCKERHUB_TOKEN`: a token with read and push access to `mere/base` and
+  `mere/ci`. The workflow does not require delete access.
 
-Both architectures build and smoke-test natively before publication. The jobs
-push run-specific architecture tags; the final job combines their digests into
-`v<version>` indexes. An existing version tag is accepted only when its two
-architecture digests match the tested images. `latest` advances only after both
-versioned indexes have been verified and only for the current GitHub latest
-release. Older backfills don't move it.
+## Publication
 
-For a version that was published before the image workflow existed, run
-`Publish Mere images` on `main` with the version without `v` (for example,
-`0.25.0`). If only the final publication job fails, rerun failed jobs in the
-same run to reuse the tested architecture images. A new run that produces
-different digests will not replace an existing version tag. Staging tags can be
-removed manually after publication is complete. The binary release remains
-published if an image job fails.
+The release workflow invokes **Publish Mere images** after publishing the
+binary release. The base build checks the release binary against `SHA256SUMS`
+and installs BusyBox and `ca-certs` into a clean Mere root. The CI image builds
+from that run's base image. Both images are smoke-tested on native runners for
+each architecture.
 
-Mere Linux and other consumers should update their pinned CI image separately,
-after both architecture images are available.
+The workflow pushes per-architecture staging tags, then publishes the two
+multi-architecture version indexes from those digests. It does not replace an
+existing version tag with different images. After verifying both version indexes,
+it updates `latest` if the version is GitHub's latest release. Publishing an
+older release does not change `latest`.
+
+## Manual runs and recovery
+
+To publish images for an existing stable release, run **Publish Mere images**
+from `main` and enter the release version without the `v` prefix. The release
+must be public and contain both Linux binaries and `SHA256SUMS`.
+
+If the final publication job fails, rerun the failed jobs in the same workflow
+run to reuse the staged architecture images. The binary release is unaffected.
+Staging tags can be removed after the version indexes have been published.

@@ -15,7 +15,7 @@ RUN set -eu; \
     sha256sum -c selected.sha256; \
     install -m 755 "$asset" /usr/local/bin/mere; \
     mere --root /image store init; \
-    mere --root /image install -p system busybox ca-certs; \
+    mere --root /image install busybox ca-certs; \
     rm -rf /image/mere/cache/packages /image/mere/cache/repos
 
 FROM scratch
