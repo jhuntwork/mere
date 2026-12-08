@@ -13,20 +13,13 @@
         // Vendored C dependencies, fetched and verified by Zig's package
         // manager instead of a hand-rolled curl+sha256sum shell script.
         //
-        // Two are deliberately NOT listed here, kept on the old
-        // curl+sha256sum fetch instead (see bootstrapLibsodium and
-        // bootstrapMbedTls in build.zig for why each is a genuine
-        // blocker, not a preference):
-        //   - libsodium ships its own build.zig, which Zig's package
-        //     manager unconditionally tries to run while resolving the
-        //     dependency; that build.zig targets a different Zig version
-        //     than this project's and fails to compile.
-        //   - mbedtls's CMakeLists.txt requires a git submodule
-        //     (framework/) that a plain GitHub tag-archive tarball never
-        //     includes (git archives never include submodule content);
-        //     only its official release asset bundles it, and that host
-        //     sends Content-Type/Content-Disposition headers Zig's
-        //     fetcher rejects.
+        // mbedtls is deliberately NOT listed here and keeps the old
+        // curl+sha256sum fetch (see bootstrapMbedTls in build.zig): its
+        // CMakeLists.txt requires a git submodule (framework/) that a plain
+        // GitHub tag-archive tarball never includes (git archives never
+        // include submodule content); only its official release asset
+        // bundles it, and that host sends Content-Type/Content-Disposition
+        // headers Zig's fetcher rejects.
         .zlib_ng = .{
             .url = "https://github.com/zlib-ng/zlib-ng/archive/refs/tags/2.2.5.tar.gz",
             .hash = "N-V-__8AAM_abQARVOuSWYyopJIgTFhIR_mCG1ZS6XAVi2lO",

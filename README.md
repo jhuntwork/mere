@@ -193,9 +193,9 @@ state only.
 ## Building from Source
 
 Requires [Zig](https://ziglang.org/) 0.17. The build system automatically
-fetches and builds all C library dependencies (libsodium, zstd, libarchive,
-libcurl, sqlite3). Host prerequisites: musl, LLVM, busybox (for sha256sum),
-curl, and cmake.
+fetches and builds all C library dependencies (zstd, libarchive, libcurl,
+sqlite3). Host prerequisites: musl, LLVM, busybox (for sha256sum), curl, and
+cmake.
 
 ```sh
 zig build

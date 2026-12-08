@@ -337,9 +337,9 @@ pub fn dummy_download_file(
 }
 
 // MockSigner returns deterministic raw signature bytes (fixed-size) matching SignerFn.
-// This returns a `[sign.c.crypto_sign_BYTES]u8` signature by value (no allocator ownership).
-pub fn MockSigner(_: *Context, _: []const u8, _: []const u8) sign.SignError![sign.c.crypto_sign_BYTES]u8 {
-    var sig: [sign.c.crypto_sign_BYTES]u8 = undefined;
+// This returns a `[sign.signature_len]u8` signature by value (no allocator ownership).
+pub fn MockSigner(_: *Context, _: []const u8, _: []const u8) sign.SignError![sign.signature_len]u8 {
+    var sig: [sign.signature_len]u8 = undefined;
     var i: usize = 0;
     while (i < sig.len) : (i += 1) {
         sig[i] = 0xAA;
@@ -349,7 +349,7 @@ pub fn MockSigner(_: *Context, _: []const u8, _: []const u8) sign.SignError![sig
 
 // MockPubWriter writes a deterministic 32-byte public key file to pub_path.
 pub fn MockPubWriter(ctx: *Context, _: []const u8, pub_path: []const u8) sign.SignError!void {
-    var pub_buf: [sign.c.crypto_sign_PUBLICKEYBYTES]u8 = undefined;
+    var pub_buf: [sign.public_key_len]u8 = undefined;
     var i: usize = 0;
     while (i < pub_buf.len) : (i += 1) {
         pub_buf[i] = 0x42;
@@ -770,9 +770,9 @@ pub fn setupBusyboxRepo(test_env: *TestEnv) !TestRepoSetup {
 
     ctx.signing_key_path = try ctx.allocator.dupe(u8, key_path);
     const sig_bytes = try sign.signWithResolvedKey(ctx, pkg_file, null, null);
-    var sig_buf = try ctx.allocator.alloc(u8, sign.c.crypto_sign_BYTES);
-    std.mem.copyForwards(u8, sig_buf, sig_bytes[0..sign.c.crypto_sign_BYTES]);
-    pkg.signature = sig_buf[0..sign.c.crypto_sign_BYTES];
+    var sig_buf = try ctx.allocator.alloc(u8, sign.signature_len);
+    std.mem.copyForwards(u8, sig_buf, sig_bytes[0..sign.signature_len]);
+    pkg.signature = sig_buf[0..sign.signature_len];
 
     _ = try repo.db.insertPackageTransaction(&pkg, null);
     try repo.signDb();

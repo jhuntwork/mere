@@ -1424,7 +1424,7 @@ fn createRepoCachesForBuild(ctx: *mere.Context, config: *const config_mod.Config
             error.Network => BuildError.Network,
             error.PermissionDenied, error.AccessDenied => BuildError.PermissionDenied,
             error.FileSystem, error.SystemResources, error.Unexpected, error.Canceled => BuildError.FileSystem,
-            error.SignatureInvalid, error.InvalidKey, error.VerifyFailed, error.SodiumInitFailed => BuildError.InvalidInput,
+            error.SignatureInvalid, error.InvalidKey, error.VerifyFailed => BuildError.InvalidInput,
             error.CorruptData => BuildError.FileSystem,
             error.InvalidInput => BuildError.InvalidInput,
         };
