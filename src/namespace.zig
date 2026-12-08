@@ -6,16 +6,8 @@ const scratch = @import("scratch.zig");
 const Context = @import("mere.zig").Context;
 const posix = std.posix;
 
-const c = @import("c_linux");
-
-const MS_RDONLY: c_ulong = 1;
-const MS_NOSUID: c_ulong = 2;
-const MS_NODEV: c_ulong = 4;
-const MS_NOEXEC: c_ulong = 8;
-const MS_REMOUNT: c_ulong = 32;
-const MS_BIND: c_ulong = 4096;
-const MS_REC: c_ulong = 16384;
-const MS_PRIVATE: c_ulong = 262144;
+const linux = std.os.linux;
+const MS = linux.MS;
 
 const DEV_NULL_MAJOR: u32 = 1;
 const DEV_NULL_MINOR: u32 = 3;
@@ -41,7 +33,7 @@ fn buildEnvBasePath(allocator: std.mem.Allocator, xdg_runtime: ?[]const u8) ![]c
     if (xdg_runtime) |runtime| {
         return std.fs.path.join(allocator, &.{ runtime, "mere-env" });
     }
-    return allocator.print("/tmp/mere-env-{d}", .{c.geteuid()});
+    return allocator.print("/tmp/mere-env-{d}", .{linux.geteuid()});
 }
 
 // Create the session base directory owned by us and reachable only by us, or
@@ -52,8 +44,9 @@ fn ensurePrivateBaseDir(base: []const u8) EnvError!void {
     const base_c = toCString(base) catch return EnvError.OutOfMemory;
     defer std.heap.page_allocator.free(base_c);
 
-    if (c.mkdir(base_c.ptr, 0o700) != 0 and std.c._errno().* != c.EEXIST) {
-        return EnvError.SessionSetupError;
+    switch (linux.errno(linux.mkdir(base_c.ptr, 0o700))) {
+        .SUCCESS, .EXIST => {},
+        else => return EnvError.SessionSetupError,
     }
 
     // AT_SYMLINK_NOFOLLOW: a symlink planted at this path must be rejected,
@@ -74,7 +67,7 @@ fn ensurePrivateBaseDir(base: []const u8) EnvError!void {
     if (!stx.mask.TYPE or !stx.mask.MODE or !stx.mask.UID) return EnvError.SessionSetupError;
 
     if (stx.mode & std.os.linux.S.IFMT != std.os.linux.S.IFDIR) return EnvError.SessionSetupError;
-    if (stx.uid != c.geteuid()) return EnvError.SessionSetupError;
+    if (stx.uid != linux.geteuid()) return EnvError.SessionSetupError;
     if (stx.mode & 0o077 != 0) return EnvError.SessionSetupError;
 }
 
@@ -179,11 +172,11 @@ const SessionInfo = struct {
 };
 
 const NamespaceIdentity = struct {
-    uid: c_uint,
-    gid: c_uint,
+    uid: linux.uid_t,
+    gid: linux.gid_t,
 };
 
-fn insideIdentity(mode: EnvMode, needs_root: bool, original_uid: c_uint, original_gid: c_uint) NamespaceIdentity {
+fn insideIdentity(mode: EnvMode, needs_root: bool, original_uid: linux.uid_t, original_gid: linux.gid_t) NamespaceIdentity {
     return if (mode == .build and needs_root)
         .{ .uid = 0, .gid = 0 }
     else
@@ -223,8 +216,8 @@ pub fn enterEnv(ctx: *Context, mode: EnvMode, opts: EnvOptions) EnvError!void {
     try validateInputs(opts, mode);
     try checkCapabilities(mode, opts.no_etc_overlay);
 
-    const original_uid = c.getuid();
-    const original_gid = c.getgid();
+    const original_uid = linux.getuid();
+    const original_gid = linux.getgid();
     const identity = insideIdentity(mode, opts.needs_root, original_uid, original_gid);
 
     try createUserNamespace(ctx);
@@ -329,39 +322,42 @@ pub fn forkAndEnterEnv(ctx: *Context, mode: EnvMode, opts: EnvOptions) EnvError!
 
 fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn: *const fn (*Context, EnvMode, EnvOptions) EnvError!void) EnvError!u8 {
     var stdout_pipe: [2]posix.fd_t = undefined;
-    if (c.pipe(&stdout_pipe) != 0) return EnvError.ForkError;
+    if (linux.errno(linux.pipe(&stdout_pipe)) != .SUCCESS) return EnvError.ForkError;
     var child_started = false;
     errdefer if (!child_started) {
-        _ = c.close(stdout_pipe[0]);
-        _ = c.close(stdout_pipe[1]);
+        _ = linux.close(stdout_pipe[0]);
+        _ = linux.close(stdout_pipe[1]);
     };
     var stderr_pipe: [2]posix.fd_t = undefined;
-    if (c.pipe(&stderr_pipe) != 0) return EnvError.ForkError;
+    if (linux.errno(linux.pipe(&stderr_pipe)) != .SUCCESS) return EnvError.ForkError;
     errdefer if (!child_started) {
-        _ = c.close(stderr_pipe[0]);
-        _ = c.close(stderr_pipe[1]);
+        _ = linux.close(stderr_pipe[0]);
+        _ = linux.close(stderr_pipe[1]);
     };
 
     // Separate setup errors from command output and exit status. Close on exec
     // ensures an executed command cannot keep or write this control channel.
     var setup_pipe: [2]posix.fd_t = undefined;
-    if (c.pipe2(&setup_pipe, c.O_CLOEXEC) != 0) return EnvError.ForkError;
+    if (linux.errno(linux.pipe2(&setup_pipe, .{ .CLOEXEC = true })) != .SUCCESS) return EnvError.ForkError;
     defer {
-        _ = c.close(setup_pipe[0]);
-        if (setup_pipe[1] >= 0) _ = c.close(setup_pipe[1]);
+        _ = linux.close(setup_pipe[0]);
+        if (setup_pipe[1] >= 0) _ = linux.close(setup_pipe[1]);
     }
 
-    const pid = c.fork();
+    // libc's fork, not the raw syscall: musl takes its internal locks around
+    // the fork and resets its thread state in the child, which then allocates
+    // before it execs.
+    const pid = std.c.fork();
     if (pid < 0) return EnvError.ForkError;
 
     if (pid == 0) {
-        _ = c.close(setup_pipe[0]);
-        _ = c.close(stdout_pipe[0]);
-        _ = c.close(stderr_pipe[0]);
-        _ = c.dup2(stdout_pipe[1], c.STDOUT_FILENO);
-        _ = c.dup2(stderr_pipe[1], c.STDERR_FILENO);
-        _ = c.close(stdout_pipe[1]);
-        _ = c.close(stderr_pipe[1]);
+        _ = linux.close(setup_pipe[0]);
+        _ = linux.close(stdout_pipe[0]);
+        _ = linux.close(stderr_pipe[0]);
+        _ = linux.dup2(stdout_pipe[1], linux.STDOUT_FILENO);
+        _ = linux.dup2(stderr_pipe[1], linux.STDERR_FILENO);
+        _ = linux.close(stdout_pipe[1]);
+        _ = linux.close(stderr_pipe[1]);
 
         // The child inherited the parent's diagnostics. Clear them so only what
         // setup itself reports is sent back, not stale context from before the fork.
@@ -372,10 +368,14 @@ fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn:
             const report = encodeSetupFailure(&report_buf, @errorName(err), diag.subject, diag.details);
             var offset: usize = 0;
             while (offset < report.len) {
-                const n = c.write(setup_pipe[1], report.ptr + offset, report.len - offset);
-                if (n < 0 and std.c._errno().* == c.EINTR) continue;
-                if (n <= 0) break;
-                offset += @intCast(n);
+                const n = linux.write(setup_pipe[1], report.ptr + offset, report.len - offset);
+                switch (linux.errno(n)) {
+                    .SUCCESS => {},
+                    .INTR => continue,
+                    else => break,
+                }
+                if (n == 0) break;
+                offset += n;
             }
             std.process.exit(1);
         };
@@ -383,26 +383,28 @@ fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn:
     }
 
     child_started = true;
-    _ = c.close(setup_pipe[1]);
+    _ = linux.close(setup_pipe[1]);
     setup_pipe[1] = -1;
-    _ = c.close(stdout_pipe[1]);
-    _ = c.close(stderr_pipe[1]);
+    _ = linux.close(stdout_pipe[1]);
+    _ = linux.close(stderr_pipe[1]);
 
-    var poll_fds = [_]c.struct_pollfd{
-        .{ .fd = stdout_pipe[0], .events = c.POLLIN | c.POLLHUP | c.POLLERR, .revents = 0 },
-        .{ .fd = stderr_pipe[0], .events = c.POLLIN | c.POLLHUP | c.POLLERR, .revents = 0 },
+    const poll_events = linux.POLL.IN | linux.POLL.HUP | linux.POLL.ERR;
+    var poll_fds = [_]linux.pollfd{
+        .{ .fd = stdout_pipe[0], .events = poll_events, .revents = 0 },
+        .{ .fd = stderr_pipe[0], .events = poll_events, .revents = 0 },
     };
     var open_streams: usize = 2;
     var read_buf: [4096]u8 = undefined;
 
     while (open_streams > 0) {
-        const poll_rc = c.poll(&poll_fds, poll_fds.len, -1);
-        if (poll_rc < 0) {
+        const poll_rc = linux.poll(&poll_fds, poll_fds.len, -1);
+        switch (linux.errno(poll_rc)) {
+            .SUCCESS => {},
             // EINTR is a legitimate retry; anything else would spin this loop
             // at full CPU forever, so give up on streaming and go collect the
             // child's status instead.
-            if (std.c._errno().* == c.EINTR) continue;
-            break;
+            .INTR => continue,
+            else => break,
         }
         if (poll_rc == 0) continue;
 
@@ -410,14 +412,15 @@ fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn:
         while (i < poll_fds.len) : (i += 1) {
             const pfd = &poll_fds[i];
             if (pfd.fd < 0) continue;
-            if ((pfd.revents & (c.POLLIN | c.POLLHUP | c.POLLERR)) == 0) continue;
+            if ((pfd.revents & poll_events) == 0) continue;
 
-            const n = c.read(pfd.fd, &read_buf, read_buf.len);
+            const n = linux.read(pfd.fd, &read_buf, read_buf.len);
+            const read_errno = linux.errno(n);
             // A signal-interrupted read is not end-of-stream; closing here
             // would silently truncate the child's output.
-            if (n < 0 and std.c._errno().* == c.EINTR) continue;
-            if (n > 0) {
-                const data = read_buf[0..@intCast(n)];
+            if (read_errno == .INTR) continue;
+            if (read_errno == .SUCCESS and n > 0) {
+                const data = read_buf[0..n];
                 const is_stderr = i == 1;
                 if (opts.output_handler) |handler| {
                     handler.handle(data, is_stderr);
@@ -429,7 +432,7 @@ fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn:
                     }
                 }
             } else {
-                _ = c.close(pfd.fd);
+                _ = linux.close(pfd.fd);
                 pfd.fd = -1;
                 open_streams -= 1;
             }
@@ -441,22 +444,25 @@ fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn:
     // nobody is draining.
     for (&poll_fds) |*pfd| {
         if (pfd.fd >= 0) {
-            _ = c.close(pfd.fd);
+            _ = linux.close(pfd.fd);
             pfd.fd = -1;
         }
     }
 
     // The output descriptors have already been closed above. The remaining
     // failure path must not run their pre-fork cleanup a second time.
-    const status = waitForExitStatus(@intCast(pid));
+    const status = waitForExitStatus(pid);
     var error_buf: [setup_report_max]u8 = undefined;
     var error_len: usize = 0;
     while (error_len < error_buf.len) {
-        const n = c.read(setup_pipe[0], error_buf[error_len..].ptr, error_buf.len - error_len);
-        if (n < 0 and std.c._errno().* == c.EINTR) continue;
-        if (n < 0) return EnvError.FileSystem;
+        const n = linux.read(setup_pipe[0], error_buf[error_len..].ptr, error_buf.len - error_len);
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return EnvError.FileSystem,
+        }
         if (n == 0) break;
-        error_len += @intCast(n);
+        error_len += n;
     }
     if (error_len != 0) {
         const failure = decodeSetupFailure(error_buf[0..error_len]);
@@ -548,14 +554,14 @@ fn reportUnshareFailure(ctx: *Context, name: []const u8, errno_value: std.posix.
     return failNamespaceSetup(ctx, EnvError.UnshareError, name, "unshare", std.enums.tagName(std.posix.E, errno_value) orelse "unknown errno", unshareRestricted(errno_value));
 }
 
-fn unshareNamespace(ctx: *Context, flags: c_int, name: []const u8) EnvError!void {
-    if (c.unshare(flags) == 0) return;
-    // Read errno before anything else can overwrite it.
-    return reportUnshareFailure(ctx, name, @fromBackingInt(@intCast(std.c._errno().*)));
+fn unshareNamespace(ctx: *Context, flags: usize, name: []const u8) EnvError!void {
+    const errno_value = linux.errno(linux.unshare(flags));
+    if (errno_value == .SUCCESS) return;
+    return reportUnshareFailure(ctx, name, errno_value);
 }
 
 fn createUserNamespace(ctx: *Context) EnvError!void {
-    return unshareNamespace(ctx, c.CLONE_NEWUSER, "user namespace");
+    return unshareNamespace(ctx, linux.CLONE.NEWUSER, "user namespace");
 }
 
 fn writeIdMapFile(ctx: *Context, map_path: []const u8, map: []const u8, err_tag: EnvError) EnvError!void {
@@ -573,7 +579,7 @@ fn isPermissionError(e: anyerror) bool {
     return e == error.AccessDenied or e == error.PermissionDenied;
 }
 
-fn writeIdMappings(ctx: *Context, uid: c_uint, gid: c_uint, identity: NamespaceIdentity) EnvError!void {
+fn writeIdMappings(ctx: *Context, uid: linux.uid_t, gid: linux.gid_t, identity: NamespaceIdentity) EnvError!void {
     const io = path_mod.currentIo();
     // Disable setgroups before writing gid_map
     if (std.Io.Dir.openFileAbsolute(io, "/proc/self/setgroups", .{ .mode = .write_only })) |file| {
@@ -601,45 +607,46 @@ fn writeIdMappings(ctx: *Context, uid: c_uint, gid: c_uint, identity: NamespaceI
 }
 
 fn createMountNamespace(ctx: *Context) EnvError!void {
-    return unshareNamespace(ctx, c.CLONE_NEWNS, "mount namespace");
+    return unshareNamespace(ctx, linux.CLONE.NEWNS, "mount namespace");
 }
 
 fn createPidNamespace(ctx: *Context) EnvError!void {
-    return unshareNamespace(ctx, c.CLONE_NEWPID, "pid namespace");
+    return unshareNamespace(ctx, linux.CLONE.NEWPID, "pid namespace");
 }
 
 /// Fork so the child becomes PID 1 of the PID namespace created by
 /// `createPidNamespace`. Returns 0 in the child and the child's pid in the
 /// parent.
-fn forkPidNamespaceInit() EnvError!c_int {
-    const pid = c.fork();
+fn forkPidNamespaceInit() EnvError!linux.pid_t {
+    const pid = std.c.fork();
     if (pid < 0) return EnvError.ForkError;
     return pid;
 }
 
 /// Wait for `pid` and translate its wait status into an exit code, retrying
 /// across EINTR. Signal deaths are reported as 128.
-fn waitForExitStatus(pid: c_int) u8 {
-    var wait_status: c_int = 0;
+fn waitForExitStatus(pid: linux.pid_t) u8 {
+    var wait_status: i32 = 0;
     while (true) {
-        if (c.waitpid(pid, &wait_status, 0) >= 0) break;
-        if (std.c._errno().* == c.EINTR) continue;
-        return 128;
+        switch (linux.errno(linux.waitpid(pid, &wait_status, 0))) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => return 128,
+        }
     }
     return decodeWaitStatus(wait_status);
 }
 
 /// Translate a `waitpid` status into an exit code. The exit code lives in bits
 /// 8-15 when the low 7 bits indicate a normal exit; a signal death reports 128.
-fn decodeWaitStatus(wait_status: c_int) u8 {
+fn decodeWaitStatus(wait_status: i32) u8 {
     const status: u32 = @bitCast(wait_status);
     if (status & 0x7f == 0) return @truncate(status >> 8);
     return 128;
 }
 
 fn makeMountsPrivate() EnvError!void {
-    const rc = c.mount(null, "/", null, MS_REC | MS_PRIVATE, null);
-    if (rc != 0) {
+    if (linux.errno(linux.mount(null, "/", null, MS.REC | MS.PRIVATE, 0)) != .SUCCESS) {
         return EnvError.MountPrivateError;
     }
 }
@@ -742,7 +749,7 @@ fn createSessionAtBase(allocator: std.mem.Allocator, mode: EnvMode, env_base: []
 }
 
 fn createSession(allocator: std.mem.Allocator, mode: EnvMode) EnvError!SessionInfo {
-    if (c.getenv("XDG_RUNTIME_DIR")) |xdg_runtime| {
+    if (std.c.getenv("XDG_RUNTIME_DIR")) |xdg_runtime| {
         const xdg_base = buildEnvBasePath(allocator, std.mem.span(xdg_runtime)) catch {
             return EnvError.OutOfMemory;
         };
@@ -836,14 +843,14 @@ fn buildSyntheticRoot(allocator: std.mem.Allocator, session: *const SessionInfo,
 const BindMountOptions = struct {
     read_only: bool = false,
     recursive: bool = true,
-    remount_flags: c_ulong = 0,
+    remount_flags: u32 = 0,
 
-    fn bindFlags(self: BindMountOptions) c_ulong {
-        return MS_BIND | (if (self.recursive) MS_REC else @as(c_ulong, 0));
+    fn bindFlags(self: BindMountOptions) u32 {
+        return MS.BIND | (if (self.recursive) MS.REC else @as(u32, 0));
     }
 
-    fn readOnlyFlags(self: BindMountOptions) c_ulong {
-        return self.bindFlags() | MS_REMOUNT | MS_RDONLY | self.remount_flags;
+    fn readOnlyFlags(self: BindMountOptions) u32 {
+        return self.bindFlags() | MS.REMOUNT | MS.RDONLY | self.remount_flags;
     }
 };
 
@@ -864,7 +871,7 @@ const shell_bind_mounts = [_]ShellBindMount{
     .{ .source = "/sys", .target = "sys", .options = .{
         .read_only = true,
         .recursive = false,
-        .remount_flags = MS_NOSUID | MS_NODEV | MS_NOEXEC,
+        .remount_flags = MS.NOSUID | MS.NODEV | MS.NOEXEC,
     } },
 };
 
@@ -978,24 +985,18 @@ fn mountBindWithOptions(source: []const u8, target: []const u8, options: BindMou
     const tgt_c = toCString(target) catch return EnvError.OutOfMemory;
     defer std.heap.page_allocator.free(tgt_c);
 
-    var rc = c.mount(src_c.ptr, tgt_c.ptr, null, options.bindFlags(), null);
-    if (rc != 0) {
-        switch (std.c._errno().*) {
-            c.EPERM, c.EACCES => return EnvError.MountRestricted,
-            c.ENOENT => return EnvError.MountSourceMissing,
-            else => {},
-        }
-        return EnvError.MountBindError;
+    switch (linux.errno(linux.mount(src_c.ptr, tgt_c.ptr, null, options.bindFlags(), 0))) {
+        .SUCCESS => {},
+        .PERM, .ACCES => return EnvError.MountRestricted,
+        .NOENT => return EnvError.MountSourceMissing,
+        else => return EnvError.MountBindError,
     }
 
     if (options.read_only) {
-        rc = c.mount(null, tgt_c.ptr, null, options.readOnlyFlags(), null);
-        if (rc != 0) {
-            switch (std.c._errno().*) {
-                c.EPERM, c.EACCES => return EnvError.MountRestricted,
-                else => {},
-            }
-            return EnvError.MountBindError;
+        switch (linux.errno(linux.mount(null, tgt_c.ptr, null, options.readOnlyFlags(), 0))) {
+            .SUCCESS => {},
+            .PERM, .ACCES => return EnvError.MountRestricted,
+            else => return EnvError.MountBindError,
         }
     }
 }
@@ -1007,19 +1008,13 @@ fn mountTmpfs(target: []const u8, options: ?[]const u8) EnvError!void {
     const fs_type = toCString("tmpfs") catch return EnvError.OutOfMemory;
     defer std.heap.page_allocator.free(fs_type);
 
-    const opts_ptr: ?*const anyopaque = if (options) |o| blk: {
-        const opts_c = toCString(o) catch return EnvError.OutOfMemory;
-        break :blk @ptrCast(opts_c.ptr);
-    } else null;
-    defer if (options != null) {
-        const ptr: [*]u8 = @ptrCast(@constCast(opts_ptr.?));
-        std.heap.page_allocator.free(ptr[0 .. options.?.len + 1]);
-    };
+    const opts_c: ?[:0]u8 = if (options) |o| toCString(o) catch return EnvError.OutOfMemory else null;
+    defer if (opts_c) |o| std.heap.page_allocator.free(o);
+    const data: usize = if (opts_c) |o| @intFromPtr(o.ptr) else 0;
 
-    const flags: c_ulong = MS_NODEV | MS_NOSUID;
+    const flags: u32 = MS.NODEV | MS.NOSUID;
 
-    const rc = c.mount(null, tgt_c.ptr, fs_type.ptr, flags, opts_ptr);
-    if (rc != 0) {
+    if (linux.errno(linux.mount(null, tgt_c.ptr, fs_type.ptr, flags, data)) != .SUCCESS) {
         return EnvError.MountTmpfsError;
     }
 }
@@ -1048,10 +1043,9 @@ fn mountOverlay(target: []const u8, lowerdir: []const u8, upperdir: []const u8, 
     const opts_c = toCString(opts) catch return EnvError.OutOfMemory;
     defer std.heap.page_allocator.free(opts_c);
 
-    const flags: c_ulong = 0;
+    const flags: u32 = 0;
 
-    const rc = c.mount(null, tgt_c.ptr, fs_type.ptr, flags, @ptrCast(opts_c.ptr));
-    if (rc != 0) {
+    if (linux.errno(linux.mount(null, tgt_c.ptr, fs_type.ptr, flags, @intFromPtr(opts_c.ptr))) != .SUCCESS) {
         return EnvError.MountOverlayError;
     }
 }
@@ -1082,15 +1076,18 @@ fn mountProc(allocator: std.mem.Allocator, root: []const u8) EnvError!void {
     //
     // This fails closed on purpose: falling back to a host bind mount would
     // quietly reintroduce the leak it exists to prevent.
-    const flags: c_ulong = MS_NOSUID | MS_NODEV | MS_NOEXEC;
-    const rc = c.mount(fs_type.ptr, tgt_c.ptr, fs_type.ptr, flags, null);
-    if (rc != 0) {
-        switch (std.c._errno().*) {
-            c.EPERM, c.EACCES => return EnvError.MountRestricted,
-            else => {},
-        }
-        return EnvError.MountProcError;
+    const flags: u32 = MS.NOSUID | MS.NODEV | MS.NOEXEC;
+    switch (linux.errno(linux.mount(fs_type.ptr, tgt_c.ptr, fs_type.ptr, flags, 0))) {
+        .SUCCESS => {},
+        .PERM, .ACCES => return EnvError.MountRestricted,
+        else => return EnvError.MountProcError,
     }
+}
+
+/// A device number as mknod(2) takes it: the kernel's `new_encode_dev`, which
+/// is what libc's `makedev` produces for any number that fits in 32 bits.
+fn makedev(major: u32, minor: u32) linux.dev_t {
+    return (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & ~@as(u32, 0xff)) << 12);
 }
 
 fn setupMinimalDev(allocator: std.mem.Allocator, dev_path: []const u8) EnvError!void {
@@ -1113,11 +1110,9 @@ fn setupMinimalDev(allocator: std.mem.Allocator, dev_path: []const u8) EnvError!
         const path_c = toCString(path) catch return EnvError.OutOfMemory;
         defer std.heap.page_allocator.free(path_c);
 
-        const dev_num = c.makedev(dev.major, dev.minor);
-
-        const rc = c.mknod(path_c.ptr, std.os.linux.S.IFCHR | dev.mode, dev_num);
-        if (rc != 0 and std.c._errno().* != c.EEXIST) {
-            try bindDeviceNode(path, dev.name);
+        switch (linux.errno(linux.mknod(path_c.ptr, linux.S.IFCHR | dev.mode, makedev(dev.major, dev.minor)))) {
+            .SUCCESS, .EXIST => {},
+            else => try bindDeviceNode(path, dev.name),
         }
     }
 
@@ -1222,8 +1217,7 @@ fn chrootAndChdir(root_path: []const u8, cwd: ?[]const u8) EnvError!void {
     const root_c = toCString(root) catch return EnvError.OutOfMemory;
     defer std.heap.page_allocator.free(root_c);
 
-    const rc_chroot = c.chroot(root_c.ptr);
-    if (rc_chroot != 0) {
+    if (linux.errno(linux.chroot(root_c.ptr)) != .SUCCESS) {
         return EnvError.ChrootError;
     }
 
@@ -1231,8 +1225,7 @@ fn chrootAndChdir(root_path: []const u8, cwd: ?[]const u8) EnvError!void {
     const cwd_c = toCString(target_cwd) catch return EnvError.OutOfMemory;
     defer std.heap.page_allocator.free(cwd_c);
 
-    const rc_chdir = c.chdir(cwd_c.ptr);
-    if (rc_chdir != 0) {
+    if (linux.errno(linux.chdir(cwd_c.ptr)) != .SUCCESS) {
         return if (cwd != null)
             EnvError.WorkingDirectoryUnavailable
         else
@@ -1240,14 +1233,12 @@ fn chrootAndChdir(root_path: []const u8, cwd: ?[]const u8) EnvError!void {
     }
 }
 
-fn dropPrivileges(uid: c_uint, gid: c_uint) EnvError!void {
-    const rc_gid = c.setresgid(gid, gid, gid);
-    if (rc_gid != 0) {
+fn dropPrivileges(uid: linux.uid_t, gid: linux.gid_t) EnvError!void {
+    if (linux.errno(linux.setresgid(gid, gid, gid)) != .SUCCESS) {
         return EnvError.SetuidError;
     }
 
-    const rc_uid = c.setresuid(uid, uid, uid);
-    if (rc_uid != 0) {
+    if (linux.errno(linux.setresuid(uid, uid, uid)) != .SUCCESS) {
         return EnvError.SetuidError;
     }
 }
@@ -1309,7 +1300,7 @@ fn execCommand(allocator: std.mem.Allocator, command: ?[]const []const u8, env_o
     const exec_path_z = allocator.dupeSentinel(u8, exec_path, 0) catch return EnvError.OutOfMemory;
     defer allocator.free(exec_path_z);
 
-    _ = c.execve(exec_path_z.ptr, @ptrCast(argv.ptr), @ptrCast(envp));
+    _ = linux.execve(exec_path_z.ptr, argv.ptr, envp);
     // execve only returns on error. Returning the error runs the errdefer
     // blocks above, which free the argument strings, argv and cmd. Freeing
     // them here as well would free them twice.
@@ -1447,14 +1438,22 @@ test "shell namespace exposes sysfs read-only without host submounts" {
         if (!std.mem.eql(u8, mount_info.source, "/sys")) continue;
         try std.testing.expectEqualStrings("sys", mount_info.target);
         try std.testing.expect(mount_info.options.read_only);
-        try std.testing.expectEqual(@as(c_ulong, MS_BIND), mount_info.options.bindFlags());
+        try std.testing.expectEqual(@as(u32, MS.BIND), mount_info.options.bindFlags());
         try std.testing.expectEqual(
-            @as(c_ulong, MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC),
+            @as(u32, MS.BIND | MS.REMOUNT | MS.RDONLY | MS.NOSUID | MS.NODEV | MS.NOEXEC),
             mount_info.options.readOnlyFlags(),
         );
         return;
     }
     return error.TestUnexpectedResult;
+}
+
+test "makedev encodes device numbers as the kernel decodes them" {
+    try std.testing.expectEqual(@as(linux.dev_t, 0x103), makedev(1, 3));
+    try std.testing.expectEqual(@as(linux.dev_t, 0x500), makedev(5, 0));
+    // Majors above 255 and minors above 255 use the split encoding:
+    // minor bits 8-19 move to bits 20-31.
+    try std.testing.expectEqual(@as(linux.dev_t, 0x0121_0345), makedev(0x103, 0x1245));
 }
 
 test "shell sysfs bind rejects writes and excludes nested mounts" {
@@ -1475,50 +1474,56 @@ test "shell sysfs bind rejects writes and excludes nested mounts" {
         fn enter(ctx: *Context, _: EnvMode, opts: EnvOptions) EnvError!void {
             // All mounts are confined to this forked child's private namespace.
             // The fixture contains no real sysfs knobs or host device state.
-            const uid = c.getuid();
-            const gid = c.getgid();
-            if (c.unshare(c.CLONE_NEWUSER) != 0) {
-                const errno = std.c._errno().*;
-                if (errno == c.EPERM or errno == c.EACCES) c._exit(77);
-                return reportUnshareFailure(ctx, "test user namespace", @fromBackingInt(@intCast(errno)));
+            const uid = linux.getuid();
+            const gid = linux.getgid();
+            switch (linux.errno(linux.unshare(linux.CLONE.NEWUSER))) {
+                .SUCCESS => {},
+                .PERM, .ACCES => linux.exit_group(77),
+                else => |errno| return reportUnshareFailure(ctx, "test user namespace", errno),
             }
             try writeIdMappings(ctx, uid, gid, .{ .uid = uid, .gid = gid });
             try createMountNamespace(ctx);
             try makeMountsPrivate();
             var nested_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const nested = std.mem.printSentinel(&nested_buf, "{s}/nested", .{opts.workspace.?}, 0) catch c._exit(2);
+            const nested = std.mem.printSentinel(&nested_buf, "{s}/nested", .{opts.workspace.?}, 0) catch linux.exit_group(2);
             try mountTmpfs(nested, "size=64k,mode=755");
             var sentinel_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const sentinel = std.mem.printSentinel(&sentinel_buf, "{s}/sentinel", .{nested}, 0) catch c._exit(3);
-            const fd = c.open(sentinel, c.O_WRONLY | c.O_CREAT | c.O_EXCL, @as(c_uint, 0o600));
-            if (fd < 0) c._exit(4);
-            _ = c.close(fd);
+            const sentinel = std.mem.printSentinel(&sentinel_buf, "{s}/sentinel", .{nested}, 0) catch linux.exit_group(3);
+            const fd = linux.open(sentinel, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
+            if (linux.errno(fd) != .SUCCESS) linux.exit_group(4);
+            _ = linux.close(@intCast(fd));
 
             for (shell_bind_mounts) |mount_info| {
                 if (!std.mem.eql(u8, mount_info.source, "/sys")) continue;
                 try mountBindWithOptions(opts.workspace.?, opts.profile_root, mount_info.options);
                 var marker_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const marker = std.mem.printSentinel(&marker_buf, "{s}/marker", .{opts.profile_root}, 0) catch c._exit(5);
-                const readable = c.open(marker, c.O_RDONLY);
-                if (readable < 0) c._exit(6);
-                _ = c.close(readable);
-                const writable = c.open(marker, c.O_WRONLY);
-                if (writable >= 0) {
-                    _ = c.close(writable);
-                    c._exit(7);
+                const marker = std.mem.printSentinel(&marker_buf, "{s}/marker", .{opts.profile_root}, 0) catch linux.exit_group(5);
+                const readable = linux.open(marker, .{ .ACCMODE = .RDONLY }, 0);
+                if (linux.errno(readable) != .SUCCESS) linux.exit_group(6);
+                _ = linux.close(@intCast(readable));
+                const writable = linux.open(marker, .{ .ACCMODE = .WRONLY }, 0);
+                switch (linux.errno(writable)) {
+                    .SUCCESS => {
+                        _ = linux.close(@intCast(writable));
+                        linux.exit_group(7);
+                    },
+                    .ROFS => {},
+                    else => linux.exit_group(8),
                 }
-                if (std.c._errno().* != c.EROFS) c._exit(8);
                 var hidden_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const hidden = std.mem.printSentinel(&hidden_buf, "{s}/nested/sentinel", .{opts.profile_root}, 0) catch c._exit(9);
-                const child = c.open(hidden, c.O_RDONLY);
-                if (child >= 0) {
-                    _ = c.close(child);
-                    c._exit(10);
+                const hidden = std.mem.printSentinel(&hidden_buf, "{s}/nested/sentinel", .{opts.profile_root}, 0) catch linux.exit_group(9);
+                const child = linux.open(hidden, .{ .ACCMODE = .RDONLY }, 0);
+                switch (linux.errno(child)) {
+                    .SUCCESS => {
+                        _ = linux.close(@intCast(child));
+                        linux.exit_group(10);
+                    },
+                    .NOENT => {},
+                    else => linux.exit_group(11),
                 }
-                if (std.c._errno().* != c.ENOENT) c._exit(11);
                 return;
             }
-            c._exit(12);
+            linux.exit_group(12);
         }
     };
     var ctx = Context.init(std.testing.allocator, "/test");
@@ -1539,7 +1544,7 @@ test "shell namespace keeps existing writable recursive bind mounts" {
             if (!std.mem.eql(u8, source, mount_info.source)) continue;
             found = true;
             try std.testing.expect(!mount_info.options.read_only);
-            try std.testing.expectEqual(@as(c_ulong, MS_BIND | MS_REC), mount_info.options.bindFlags());
+            try std.testing.expectEqual(@as(u32, MS.BIND | MS.REC), mount_info.options.bindFlags());
         }
         try std.testing.expect(found);
     }
@@ -1553,20 +1558,20 @@ test "EnvMode enum values" {
 
 test "insideIdentity preserves user identity for build mode by default" {
     const identity = insideIdentity(.build, false, 1000, 1000);
-    try std.testing.expectEqual(@as(c_uint, 1000), identity.uid);
-    try std.testing.expectEqual(@as(c_uint, 1000), identity.gid);
+    try std.testing.expectEqual(@as(linux.uid_t, 1000), identity.uid);
+    try std.testing.expectEqual(@as(linux.uid_t, 1000), identity.gid);
 }
 
 test "insideIdentity maps build mode to root when explicitly requested" {
     const identity = insideIdentity(.build, true, 1000, 1000);
-    try std.testing.expectEqual(@as(c_uint, 0), identity.uid);
-    try std.testing.expectEqual(@as(c_uint, 0), identity.gid);
+    try std.testing.expectEqual(@as(linux.uid_t, 0), identity.uid);
+    try std.testing.expectEqual(@as(linux.uid_t, 0), identity.gid);
 }
 
 test "insideIdentity preserves user identity for shell mode" {
     const identity = insideIdentity(.shell, true, 1001, 1002);
-    try std.testing.expectEqual(@as(c_uint, 1001), identity.uid);
-    try std.testing.expectEqual(@as(c_uint, 1002), identity.gid);
+    try std.testing.expectEqual(@as(linux.uid_t, 1001), identity.uid);
+    try std.testing.expectEqual(@as(linux.uid_t, 1002), identity.gid);
 }
 
 test "validateInputs returns ProfileNotFound for nonexistent profile" {
@@ -1963,7 +1968,7 @@ test "buildEnvBasePath falls back to /tmp when XDG runtime dir is missing" {
 
     // uid-scoped so the fallback in world-writable /tmp cannot be claimed by
     // whichever user happens to run mere first.
-    const expected = try allocator.print("/tmp/mere-env-{d}", .{c.geteuid()});
+    const expected = try allocator.print("/tmp/mere-env-{d}", .{linux.geteuid()});
     defer allocator.free(expected);
     try std.testing.expectEqualStrings(expected, path);
 }
