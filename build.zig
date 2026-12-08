@@ -288,6 +288,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "packaging", .path = "src/packaging.zig" },
         .{ .name = "describe", .path = "src/cli/describe.zig" },
         .{ .name = "parser", .path = "src/cli/parser.zig" },
+        .{ .name = "suggest", .path = "src/cli/suggest.zig" },
         .{ .name = "path", .path = "src/path.zig" },
         .{ .name = "pin", .path = "src/pin.zig" },
         .{ .name = "publish", .path = "src/publish.zig" },

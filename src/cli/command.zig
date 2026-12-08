@@ -110,27 +110,24 @@ pub const Command = struct {
         };
     }
 
-    /// Validate that required arguments are present
-    pub fn validateArgs(self: *const Command, args: *const types.ParsedArgs) MereError!void {
-        var required_count: usize = 0;
+    /// The first required positional argument the invocation did not supply,
+    /// so a usage error can name it.
+    pub fn firstMissingArg(self: *const Command, args: *const types.ParsedArgs) ?types.Arg {
+        var required_index: usize = 0;
         for (self.meta.args) |arg| {
-            if (arg.required) {
-                required_count += 1;
-            }
+            if (!arg.required) continue;
+            if (required_index >= args.positional.len) return arg;
+            required_index += 1;
         }
-
-        if (args.positional.len < required_count) {
-            return MereError.MissingArgument;
-        }
+        return null;
     }
 
-    /// Validate that required flags are present
-    pub fn validateFlags(self: *const Command, args: *const types.ParsedArgs) MereError!void {
+    /// The first required flag the invocation did not supply.
+    pub fn firstMissingFlag(self: *const Command, args: *const types.ParsedArgs) ?types.Flag {
         for (self.meta.flags) |flag| {
-            if (flag.required and args.getFlag(flag.name) == null) {
-                return MereError.MissingArgument;
-            }
+            if (flag.required and args.getFlag(flag.name) == null) return flag;
         }
+        return null;
     }
 };
 
