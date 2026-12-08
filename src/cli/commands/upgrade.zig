@@ -61,15 +61,15 @@ pub fn handleUpgrade(ctx: *mere.Context, args: *const types.ParsedArgs) MereErro
     ));
 
     _ = ctx.getConfig() catch |err| return try command.errorResult(ctx, err, null);
-    var curl_client = download.CurlTransferClient.init(ctx, command.user_agent) catch |err| {
+    var http_client = download.HttpTransferClient.init(ctx, command.user_agent) catch |err| {
         return try command.errorResult(ctx, err, null);
     };
-    defer download.CurlTransferClient.cleanupFn(ctx, curl_client);
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
 
     _ = mere.install.upgradePackagesFromConfig(
         ctx,
         package_names,
-        curl_client.client(),
+        http_client.client(),
         verify_store,
         sync_policy,
         profile_name,

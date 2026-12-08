@@ -1005,9 +1005,9 @@ test "RepoCache.sync downloads and verifies DB and signature" {
     try std.testing.expectEqualStrings(remote_dir, repocache.cacheDir());
 
     // Run sync (for local repos, this verifies the signature in-place)
-    var curl_client = try download.CurlTransferClient.init(ctx, "mere");
-    defer download.CurlTransferClient.cleanupFn(ctx, curl_client);
-    const client = curl_client.client();
+    var http_client = try download.HttpTransferClient.init(ctx, "mere");
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
     var loaded_keys = try sign.loadAllKeys(ctx);
     defer {
         for (loaded_keys.items) |*key| key.deinit(ctx.allocator);
@@ -1083,9 +1083,9 @@ test "RepoCache.sync rejects a local repo signed with an untrusted key" {
     defer repocache.deinit();
     try std.testing.expect(repocache.is_local);
 
-    var curl_client = try download.CurlTransferClient.init(ctx, "mere");
-    defer download.CurlTransferClient.cleanupFn(ctx, curl_client);
-    const client = curl_client.client();
+    var http_client = try download.HttpTransferClient.init(ctx, "mere");
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
     var loaded_keys = try sign.loadAllKeys(ctx);
     defer {
         for (loaded_keys.items) |*key| key.deinit(ctx.allocator);
@@ -1282,9 +1282,9 @@ test "sync falls back to usable cached metadata when the sync lock cannot be tak
     // The lock exists but this user cannot open it at all.
     try writeLockFile(cache_dir, 0o000);
 
-    var curl_client = try download.CurlTransferClient.init(ctx, "mere");
-    defer download.CurlTransferClient.cleanupFn(ctx, curl_client);
-    const client = curl_client.client();
+    var http_client = try download.HttpTransferClient.init(ctx, "mere");
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
     var loaded_keys = try sign.loadAllKeys(ctx);
     defer {
         for (loaded_keys.items) |*key| key.deinit(ctx.allocator);
@@ -1311,9 +1311,9 @@ test "sync still fails when the lock cannot be taken and there is no usable cach
     try path.ensureDirExists(cache.cacheDir());
     try writeLockFile(cache.cacheDir(), 0o000);
 
-    var curl_client = try download.CurlTransferClient.init(ctx, "mere");
-    defer download.CurlTransferClient.cleanupFn(ctx, curl_client);
-    const client = curl_client.client();
+    var http_client = try download.HttpTransferClient.init(ctx, "mere");
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
     var loaded_keys = try sign.loadAllKeys(ctx);
     defer {
         for (loaded_keys.items) |*key| key.deinit(ctx.allocator);

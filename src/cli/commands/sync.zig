@@ -36,12 +36,12 @@ fn handleSync(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types
         loaded_keys.deinit(ctx.allocator);
     }
 
-    var curl_client = mere.download.CurlTransferClient.init(ctx, command.user_agent) catch |err| {
+    var http_client = mere.download.HttpTransferClient.init(ctx, command.user_agent) catch |err| {
         return try command.errorResult(ctx, err, null);
     };
-    defer mere.download.CurlTransferClient.cleanupFn(ctx, curl_client);
+    defer mere.download.HttpTransferClient.cleanupFn(ctx, http_client);
 
-    var sync_result = mere.repo_sync.synchronize(ctx, caches.items, curl_client.client(), .{
+    var sync_result = mere.repo_sync.synchronize(ctx, caches.items, http_client.client(), .{
         .policy = .force,
         .repositories = args.positional,
         .strict = true,

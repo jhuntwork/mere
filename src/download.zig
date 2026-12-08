@@ -6,15 +6,10 @@ const hash_mod = @import("hash.zig");
 const errors = @import("errors.zig");
 const ui = mere.ui;
 const emit = mere.ui.emit;
-const c = @import("c_curl");
+const transport = @import("transfer.zig");
 
 const default_timeout: u32 = 30;
 const max_parallel_downloads: usize = 3;
-
-fn monotonicMillis() i64 {
-    const now = std.Io.Clock.awake.now(path.currentIo());
-    return @intCast(@divFloor(now.nanoseconds, std.time.ns_per_ms));
-}
 
 /// Download operations error set
 ///
@@ -63,46 +58,88 @@ pub const TransferClient = struct {
     }
 };
 
-/// A real client that uses libcurl
-/// Errors:
-///   - ResourceLimitReached: When memory allocation fails
-///   - SystemError: When curl initialization fails
-pub const CurlTransferClient = struct {
+/// Downloads over HTTP and HTTPS with `std.http.Client`, and copies `file://`
+/// URLs from the local filesystem.
+pub const HttpTransferClient = struct {
     ctx: *Context,
-    curl: ?*c.CURL,
-    error_buffer: [c.CURL_ERROR_SIZE]u8,
+    http: std.http.Client,
+    /// Owns the proxy settings, user agent and `no_proxy` value.
+    arena: std.heap.ArenaAllocator,
+    shared: transport.Shared,
+    ca_loaded: bool = false,
 
-    pub fn init(ctx: *Context, user_agent: [*:0]const u8) !*CurlTransferClient {
-        const curl = c.curl_easy_init() orelse {
-            return error.FileSystem;
-        };
-        _ = c.curl_easy_setopt(curl, c.CURLOPT_USERAGENT, user_agent);
-
-        const http_client = try ctx.allocator.create(CurlTransferClient);
-        http_client.* = CurlTransferClient{
+    pub fn init(ctx: *Context, user_agent: [*:0]const u8) !*HttpTransferClient {
+        const self = try ctx.allocator.create(HttpTransferClient);
+        errdefer ctx.allocator.destroy(self);
+        self.* = .{
             .ctx = ctx,
-            .curl = curl,
-            // Zeroed, not undefined: libcurl only writes CURLOPT_ERRORBUFFER
-            // when it has a message, so reading it after a failure that
-            // produced none would surface uninitialized memory as the error
-            // text. Documented as the caller's responsibility to clear.
-            .error_buffer = @splat(0),
+            // See withLibcResolver for why host names do not go through std.
+            .http = .{ .allocator = ctx.allocator, .io = transport.withLibcResolver(path.currentIo()) },
+            .arena = .init(ctx.allocator),
+            .shared = undefined,
         };
+        errdefer {
+            self.http.deinit();
+            self.arena.deinit();
+        }
+        const arena = self.arena.allocator();
 
-        // No pushCleanup in Context; cleanup must be handled manually by the caller.
-        return http_client;
+        // Proxies come from the environment, as libcurl took them:
+        // http_proxy, https_proxy and all_proxy, and no_proxy for exceptions.
+        var environ_map = std.process.Environ.Map.init(ctx.allocator);
+        defer environ_map.deinit();
+        var i: usize = 0;
+        while (std.c.environ[i]) |entry| : (i += 1) {
+            const kv = std.mem.span(entry);
+            const sep = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+            try environ_map.put(kv[0..sep], kv[sep + 1 ..]);
+        }
+        self.http.initDefaultProxies(arena, &environ_map) catch |err| switch (err) {
+            error.OutOfMemory => |e| return e,
+            else => return ctx.fail(error.InvalidInput, "proxy", "invalid proxy URL in http_proxy, https_proxy or all_proxy"),
+        };
+        const no_proxy = environ_map.get("no_proxy") orelse environ_map.get("NO_PROXY");
+        self.shared = .{
+            .http = &self.http,
+            .user_agent = try arena.dupe(u8, std.mem.span(user_agent)),
+            .no_proxy = if (no_proxy) |value| try arena.dupe(u8, value) else null,
+        };
+        return self;
     }
 
-    /// Free all resources associated with the client
-    /// This is called by MereContext during cleanup
+    /// Free all resources associated with the client.
     pub fn cleanupFn(_: *Context, data: *anyopaque) void {
-        const self = @as(*CurlTransferClient, @ptrCast(@alignCast(data)));
-
-        if (self.curl) |curl| {
-            c.curl_easy_cleanup(curl);
-            self.curl = null;
-        }
+        const self = @as(*HttpTransferClient, @ptrCast(@alignCast(data)));
+        self.http.deinit();
+        self.arena.deinit();
         self.ctx.allocator.destroy(self);
+    }
+
+    /// Load the system CA certificates before any network transfer.
+    ///
+    /// std 0.17's client loads them only when its first request is HTTPS, and
+    /// crashes (null `now`) when an HTTP URL redirects to HTTPS on a client
+    /// that has not loaded them yet. Loading them here, before any request,
+    /// avoids that. Remove once std loads them on the redirect path too.
+    fn ensureCaCertificates(self: *HttpTransferClient) !void {
+        if (self.ca_loaded) return;
+        const io = path.currentIo();
+        const now = std.Io.Clock.real.now(io);
+        self.http.ca_bundle.rescan(self.http.allocator, io, now) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => return error.CertificateBundleLoadFailure,
+        };
+        self.http.now = now;
+        self.ca_loaded = true;
+    }
+
+    fn transferOptions(options: DownloadOptions) transport.Options {
+        return .{
+            .stall_seconds = options.timeout,
+            .total_seconds = options.total_timeout_seconds,
+            .max_bytes = options.max_bytes,
+            .https_only = options.https_only,
+        };
     }
 
     fn downloadFileFn(
@@ -114,7 +151,7 @@ pub const CurlTransferClient = struct {
         download_id: u64,
         subject: ui.Subject,
     ) anyerror!u64 {
-        const self: *CurlTransferClient = @ptrCast(@alignCast(ptr));
+        const self: *HttpTransferClient = @ptrCast(@alignCast(ptr));
 
         ctx.setDiagnosticContext(url, null);
 
@@ -233,16 +270,7 @@ pub const CurlTransferClient = struct {
             };
         }
 
-        _ = try downloadFileWithCurl(
-            self,
-            ctx,
-            file,
-            url,
-            options,
-            initial_size,
-            download_id,
-            subject,
-        );
+        try self.runTransfer(ctx, file, url, options, initial_size, download_id, subject);
         const final_stat = file.stat(path.currentIo()) catch {
             return ctx.fail(error.FileSystem, temp_path, "failed to determine downloaded size");
         };
@@ -284,7 +312,35 @@ pub const CurlTransferClient = struct {
         return final_bytes_total;
     }
 
-    pub fn client(self: *CurlTransferClient) TransferClient {
+    fn runTransfer(
+        self: *HttpTransferClient,
+        ctx: *Context,
+        file: std.Io.File,
+        url: [:0]const u8,
+        options: DownloadOptions,
+        initial_size: u64,
+        download_id: u64,
+        subject: ui.Subject,
+    ) !void {
+        if (!std.mem.startsWith(u8, url, "file://")) {
+            self.ensureCaCertificates() catch |err| return ctx.fail(error.Network, url, transport.describeError(err));
+        }
+        var t: transport.Transfer = .{
+            .shared = &self.shared,
+            .url = url,
+            .file = file,
+            .initial_size = initial_size,
+            .options = transferOptions(options),
+        };
+        var transfers = [_]*transport.Transfer{&t};
+        var observer: SingleObserver = .{ .ctx = ctx, .download_id = download_id, .subject = subject };
+        transport.supervise(path.currentIo(), &transfers, 1, &observer) catch |err| {
+            return ctx.fail(err, url, "download canceled");
+        };
+        if (transferFailure(ctx, url, &t, options.max_bytes)) |err| return err;
+    }
+
+    pub fn client(self: *HttpTransferClient) TransferClient {
         return .{
             .ptr = self,
             .vtable = &.{
@@ -315,169 +371,60 @@ pub const BatchDownloadRequest = struct {
     options: DownloadOptions = .{},
 };
 
-const CurlDownloadSession = struct {
-    file: std.Io.File,
+/// Record the diagnostics for a finished transfer and return its error, or
+/// null if it succeeded.
+fn transferFailure(ctx: *Context, subject: []const u8, t: *const transport.Transfer, max_bytes: ?u64) ?DownloadError {
+    switch (t.failure) {
+        .none => return null,
+        .timeout => {
+            ctx.setDiagnosticContext(subject, "connection timeout or stalled transfer");
+            return error.ConnectionTimeout;
+        },
+        .too_large => {
+            ctx.setDiagnosticContextFmt(subject, "download exceeds the {d}-byte limit", .{max_bytes orelse 0});
+            return error.DownloadTooLarge;
+        },
+        .http_status => {
+            ctx.setDiagnosticContextFmt(subject, "HTTP {d}", .{t.status});
+            return error.Network;
+        },
+        .other => {
+            ctx.setDiagnosticContext(subject, t.detail());
+            return error.Network;
+        },
+    }
+}
+
+/// Progress events for one download. Called by `transport.supervise`.
+const SingleObserver = struct {
     ctx: *Context,
     download_id: u64,
     subject: ui.Subject,
-    initial_size: u64,
-    max_bytes: ?u64,
-    bytes_written: u64,
-    exceeded_max_bytes: bool = false,
-    last_emit_ms: i64 = 0,
-    last_emit_current: u64 = 0,
-    saw_progress: bool = false,
+    last_emitted: u64 = 0,
+
+    pub fn progress(o: *SingleObserver, _: usize, t: *transport.Transfer) void {
+        const current = t.bytes_now.load(.monotonic);
+        if (current == o.last_emitted) return;
+        o.last_emitted = current;
+        const total = t.bytes_total.load(.monotonic);
+        emit.downloadProgress(o.ctx, o.download_id, o.subject, current, if (total > 0) total else null);
+    }
+
+    pub fn finished(_: *SingleObserver, _: usize, _: *transport.Transfer) void {}
 };
 
-fn curlWriteToFileCallback(ptr: [*]u8, size: usize, nmemb: usize, userdata: *anyopaque) callconv(.c) usize {
-    const real_size = size * nmemb;
-    const session: *CurlDownloadSession = @ptrCast(@alignCast(userdata));
-    const chunk_size: u64 = @intCast(real_size);
-    if (session.max_bytes) |limit| {
-        if (session.bytes_written > limit or chunk_size > limit - session.bytes_written) {
-            session.exceeded_max_bytes = true;
-            return 0;
-        }
-    }
-    session.file.writeStreamingAll(path.currentIo(), ptr[0..real_size]) catch return 0;
-    session.bytes_written += chunk_size;
-    return real_size;
-}
-
-fn curlXferInfoCallback(
-    userdata: *anyopaque,
-    dltotal: c.curl_off_t,
-    dlnow: c.curl_off_t,
-    _: c.curl_off_t,
-    _: c.curl_off_t,
-) callconv(.c) c_int {
-    const session: *CurlDownloadSession = @ptrCast(@alignCast(userdata));
-    const total_now: ?u64 = if (dltotal > 0) session.initial_size + @as(u64, @intCast(dltotal)) else null;
-    const current_now: u64 = session.initial_size + (if (dlnow > 0) @as(u64, @intCast(dlnow)) else 0);
-    const now_ms = monotonicMillis();
-
-    // Emit at most ~20fps unless this is a meaningful byte advance.
-    if (now_ms - session.last_emit_ms < 50 and current_now <= session.last_emit_current + 64 * 1024) {
-        return 0;
-    }
-
-    session.last_emit_ms = now_ms;
-    session.last_emit_current = current_now;
-    session.saw_progress = true;
-
-    emit.downloadProgress(session.ctx, session.download_id, session.subject, current_now, total_now);
-    return 0;
-}
-
-fn downloadFileWithCurl(
-    client: *CurlTransferClient,
-    ctx: *Context,
-    file: std.Io.File,
-    url: [:0]const u8,
-    options: DownloadOptions,
-    initial_size: u64,
-    download_id: u64,
-    subject: ui.Subject,
-) !?u64 {
-    if (client.curl == null) {
-        return ctx.fail(error.FileSystem, url, "curl client not initialized");
-    }
-
-    var session = CurlDownloadSession{
-        .file = file,
-        .ctx = ctx,
-        .download_id = download_id,
-        .subject = subject,
-        .initial_size = initial_size,
-        .max_bytes = options.max_bytes,
-        .bytes_written = initial_size,
-    };
-
-    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_URL, url.ptr);
-    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_WRITEFUNCTION, curlWriteToFileCallback);
-    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_WRITEDATA, &session);
-    // Cleared per transfer so a message left over from an earlier request is
-    // never attributed to this one.
-    @memset(&client.error_buffer, 0);
-    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_ERRORBUFFER, &client.error_buffer);
-    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_FOLLOWLOCATION, @as(c_long, 1));
-    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_MAXREDIRS, @as(c_long, 10));
-    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_CONNECTTIMEOUT, @as(c_long, @intCast(options.timeout)));
-    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_LOW_SPEED_LIMIT, @as(c_long, 1));
-    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_LOW_SPEED_TIME, @as(c_long, @intCast(options.timeout)));
-    // Reinitialize these per transfer because the easy handle is reused.
-    const timeout = c.curl_easy_setopt(client.curl, c.CURLOPT_TIMEOUT, @as(c_long, @intCast(options.total_timeout_seconds orelse 0)));
-    if (timeout != c.CURLE_OK) return ctx.fail(error.Network, url, "failed to set the total download timeout");
-    const initial_protocols: [:0]const u8 = if (options.https_only) "https" else "all";
-    // Keep ordinary redirects on curl's historical network-only defaults;
-    // never let an HTTP(S) response redirect a package download to file://.
-    const redirect_protocols: c_long = if (options.https_only)
-        @as(c_long, c.CURLPROTO_HTTPS)
-    else
-        @as(c_long, c.CURLPROTO_HTTP | c.CURLPROTO_HTTPS | c.CURLPROTO_FTP | c.CURLPROTO_FTPS);
-    const protocol_result = c.curl_easy_setopt(client.curl, c.CURLOPT_PROTOCOLS_STR, initial_protocols.ptr);
-    if (protocol_result != c.CURLE_OK) return ctx.fail(error.Network, url, "failed to set allowed download protocols");
-    const redirect_result = c.curl_easy_setopt(client.curl, c.CURLOPT_REDIR_PROTOCOLS, redirect_protocols);
-    if (redirect_result != c.CURLE_OK) return ctx.fail(error.Network, url, "failed to set allowed redirect protocols");
-    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_NOPROGRESS, @as(c_long, 0));
-    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_XFERINFOFUNCTION, curlXferInfoCallback);
-    _ = c.curl_easy_setopt(client.curl, c.CURLOPT_XFERINFODATA, &session);
-
-    if (initial_size > 0) {
-        _ = c.curl_easy_setopt(client.curl, c.CURLOPT_RESUME_FROM_LARGE, @as(c.curl_off_t, @intCast(initial_size)));
-    } else {
-        _ = c.curl_easy_setopt(client.curl, c.CURLOPT_RESUME_FROM_LARGE, @as(c.curl_off_t, 0));
-    }
-
-    const res = c.curl_easy_perform(client.curl);
-    var status_code: c_long = 0;
-    _ = c.curl_easy_getinfo(client.curl, c.CURLINFO_RESPONSE_CODE, &status_code);
-    if (session.exceeded_max_bytes) {
-        if (status_code >= 400) return ctx.failFmt(error.Network, url, "HTTP {d}", .{status_code});
-        return ctx.failFmt(error.DownloadTooLarge, url, "download exceeds the {d}-byte limit", .{options.max_bytes.?});
-    }
-    if (res != c.CURLE_OK) {
-        if (res == c.CURLE_OPERATION_TIMEDOUT) {
-            return ctx.fail(error.ConnectionTimeout, url, "connection timeout or stalled transfer");
-        }
-        const error_msg = blk: {
-            const buf_msg = std.mem.sliceTo(&client.error_buffer, 0);
-            if (buf_msg.len > 0) break :blk buf_msg;
-            const c_str = c.curl_easy_strerror(res);
-            break :blk std.mem.sliceTo(c_str, 0);
-        };
-        return ctx.fail(error.Network, url, error_msg);
-    }
-
-    if (!(status_code == 200 or (std.mem.startsWith(u8, url, "file://") and status_code == 0) or status_code == 206 or (status_code == 416 and initial_size > 0))) {
-        return ctx.failFmt(error.Network, url, "HTTP {d}", .{status_code});
-    }
-
-    var cl_download: c.curl_off_t = -1;
-    _ = c.curl_easy_getinfo(client.curl, c.CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &cl_download);
-    const total: ?u64 = if (cl_download > 0) initial_size + @as(u64, @intCast(cl_download)) else null;
-    return total;
-}
-
 const MultiDownloadSession = struct {
-    ctx: *Context,
     download_id: u64,
     subject: ui.Subject,
     file: std.Io.File,
     temp_path: []u8,
     dest_abs: []u8,
     dest_exists: bool,
-    initial_size: u64,
     expected_hash: ?[]const u8,
     expected_bytes: [std.crypto.hash.Blake3.digest_length]u8 = undefined,
     force: bool,
-    // See CurlTransferClient.error_buffer: cleared, never undefined.
-    error_buffer: [c.CURL_ERROR_SIZE]u8 = @splat(0),
-    easy: ?*c.CURL = null,
     file_open: bool = true,
-    last_emit_ms: i64 = 0,
-    last_emit_current: u64 = 0,
-    final_bytes_total: u64 = 0,
+    xfer: transport.Transfer,
 };
 
 fn finalizeTempIntoDestination(ctx: *Context, temp_path: []const u8, dest_abs: []const u8, dest_exists: bool, force: bool) !void {
@@ -495,42 +442,6 @@ fn finalizeTempIntoDestination(ctx: *Context, temp_path: []const u8, dest_abs: [
     }
 }
 
-fn multiWriteToFileCallback(ptr: [*]u8, size: usize, nmemb: usize, userdata: *anyopaque) callconv(.c) usize {
-    const real_size = size * nmemb;
-    const session: *MultiDownloadSession = @ptrCast(@alignCast(userdata));
-    session.file.writeStreamingAll(path.currentIo(), ptr[0..real_size]) catch return 0;
-    return real_size;
-}
-
-fn multiXferInfoCallback(
-    userdata: *anyopaque,
-    dltotal: c.curl_off_t,
-    dlnow: c.curl_off_t,
-    _: c.curl_off_t,
-    _: c.curl_off_t,
-) callconv(.c) c_int {
-    const session: *MultiDownloadSession = @ptrCast(@alignCast(userdata));
-    const total_now: ?u64 = if (dltotal > 0) session.initial_size + @as(u64, @intCast(dltotal)) else null;
-    const current_now: u64 = session.initial_size + (if (dlnow > 0) @as(u64, @intCast(dlnow)) else 0);
-    const now_ms = monotonicMillis();
-
-    if (now_ms - session.last_emit_ms < 50 and current_now <= session.last_emit_current + 64 * 1024) {
-        return 0;
-    }
-
-    session.last_emit_ms = now_ms;
-    session.last_emit_current = current_now;
-    emit.downloadProgress(session.ctx, session.download_id, session.subject, current_now, total_now);
-    return 0;
-}
-
-fn findSessionByEasy(sessions: []MultiDownloadSession, easy: *c.CURL) ?*MultiDownloadSession {
-    for (sessions) |*session| {
-        if (session.easy == easy) return session;
-    }
-    return null;
-}
-
 pub fn downloadBatch(
     client: TransferClient,
     ctx: *Context,
@@ -544,17 +455,13 @@ pub fn downloadBatch(
             break;
         }
     }
-    if (requests.len == 1 or has_constrained_transfer or client.vtable.download_file != CurlTransferClient.downloadFileFn) {
+    if (requests.len == 1 or has_constrained_transfer or client.vtable.download_file != HttpTransferClient.downloadFileFn) {
         for (requests) |req| {
             try downloadFile(client, ctx, req.url, req.dest_path, req.options);
         }
         return;
     }
-
-    const curl_multi = c.curl_multi_init() orelse {
-        return ctx.fail(error.FileSystem, "curl_multi_init", "failed to initialize curl multi handle");
-    };
-    defer _ = c.curl_multi_cleanup(curl_multi);
+    const http_client: *HttpTransferClient = @ptrCast(@alignCast(client.ptr));
 
     var sessions = try ctx.allocator.alloc(MultiDownloadSession, requests.len);
     defer ctx.allocator.free(sessions);
@@ -562,11 +469,6 @@ pub fn downloadBatch(
 
     defer {
         for (sessions[0..session_count]) |*session| {
-            if (session.easy) |easy| {
-                _ = c.curl_multi_remove_handle(curl_multi, easy);
-                c.curl_easy_cleanup(easy);
-                session.easy = null;
-            }
             if (session.file_open) {
                 session.file.close(path.currentIo());
                 session.file_open = false;
@@ -676,249 +578,52 @@ pub fn downloadBatch(
             };
         }
 
-        const easy = c.curl_easy_init() orelse {
-            return ctx.fail(error.FileSystem, req.url, "failed to initialize curl easy handle");
-        };
-        errdefer c.curl_easy_cleanup(easy);
-
         sessions[session_count] = .{
-            .ctx = ctx,
             .download_id = download_id,
             .subject = subject,
             .file = file,
             .temp_path = temp_path,
             .dest_abs = dest_abs,
             .dest_exists = dest_exists,
-            .initial_size = initial_size,
             .expected_hash = req.options.expected_hash,
             .force = req.options.force,
-            .easy = easy,
+            .xfer = .{
+                .shared = &http_client.shared,
+                .url = req.url,
+                .file = file,
+                .initial_size = initial_size,
+                .options = HttpTransferClient.transferOptions(req.options),
+            },
         };
         if (req.options.expected_hash != null) {
             sessions[session_count].expected_bytes = expected_bytes;
-        }
-
-        const session = &sessions[session_count];
-        _ = c.curl_easy_setopt(easy, c.CURLOPT_URL, req.url.ptr);
-        _ = c.curl_easy_setopt(easy, c.CURLOPT_WRITEFUNCTION, multiWriteToFileCallback);
-        _ = c.curl_easy_setopt(easy, c.CURLOPT_WRITEDATA, session);
-        @memset(&session.error_buffer, 0);
-        _ = c.curl_easy_setopt(easy, c.CURLOPT_ERRORBUFFER, &session.error_buffer);
-        _ = c.curl_easy_setopt(easy, c.CURLOPT_FOLLOWLOCATION, @as(c_long, 1));
-        _ = c.curl_easy_setopt(easy, c.CURLOPT_MAXREDIRS, @as(c_long, 10));
-        _ = c.curl_easy_setopt(easy, c.CURLOPT_CONNECTTIMEOUT, @as(c_long, @intCast(req.options.timeout)));
-        _ = c.curl_easy_setopt(easy, c.CURLOPT_LOW_SPEED_LIMIT, @as(c_long, 1));
-        _ = c.curl_easy_setopt(easy, c.CURLOPT_LOW_SPEED_TIME, @as(c_long, @intCast(req.options.timeout)));
-        _ = c.curl_easy_setopt(easy, c.CURLOPT_NOPROGRESS, @as(c_long, 0));
-        _ = c.curl_easy_setopt(easy, c.CURLOPT_XFERINFOFUNCTION, multiXferInfoCallback);
-        _ = c.curl_easy_setopt(easy, c.CURLOPT_XFERINFODATA, session);
-        if (initial_size > 0) {
-            _ = c.curl_easy_setopt(easy, c.CURLOPT_RESUME_FROM_LARGE, @as(c.curl_off_t, @intCast(initial_size)));
-        } else {
-            _ = c.curl_easy_setopt(easy, c.CURLOPT_RESUME_FROM_LARGE, @as(c.curl_off_t, 0));
         }
         session_count += 1;
     }
 
     if (session_count == 0) return;
 
-    var next_to_start: usize = 0;
-    var active: usize = 0;
-    while (active < max_parallel_downloads and next_to_start < session_count) {
-        const session = &sessions[next_to_start];
-        const easy = session.easy orelse {
-            return ctx.fail(error.FileSystem, "curl", "missing easy handle for pending transfer");
-        };
-        if (c.curl_multi_add_handle(curl_multi, easy) != c.CURLM_OK) {
-            return ctx.fail(error.FileSystem, session.subject.url orelse "download", "failed to add curl handle to multi session");
-        }
-        next_to_start += 1;
-        active += 1;
+    const transfers = try ctx.allocator.alloc(*transport.Transfer, session_count);
+    defer ctx.allocator.free(transfers);
+    var needs_ca = false;
+    for (sessions[0..session_count], transfers) |*session, *t| {
+        t.* = &session.xfer;
+        if (!std.mem.startsWith(u8, session.xfer.url, "file://")) needs_ca = true;
+    }
+    if (needs_ca) {
+        http_client.ensureCaCertificates() catch |err| return ctx.fail(error.Network, "download batch", transport.describeError(err));
     }
 
-    var running: c_int = 0;
-    _ = c.curl_multi_perform(curl_multi, &running);
-    var finished: usize = 0;
-    var first_error: ?anyerror = null;
-    var failed_labels: std.ArrayList([]u8) = .empty;
-    var failed_details: std.ArrayList([]u8) = .empty;
-    defer {
-        for (failed_labels.items) |label| ctx.allocator.free(label);
-        failed_labels.deinit(ctx.allocator);
-        for (failed_details.items) |detail| ctx.allocator.free(detail);
-        failed_details.deinit(ctx.allocator);
-    }
-    while (finished < session_count) {
-        _ = c.curl_multi_wait(curl_multi, null, 0, 1000, null);
-        _ = c.curl_multi_perform(curl_multi, &running);
+    var observer: BatchObserver = .{ .ctx = ctx, .sessions = sessions[0..session_count] };
+    defer observer.deinit();
+    transport.supervise(path.currentIo(), transfers, max_parallel_downloads, &observer) catch |err| {
+        return ctx.fail(err, "download batch", "downloads canceled");
+    };
 
-        while (true) {
-            var msgs_left: c_int = 0;
-            const msg = c.curl_multi_info_read(curl_multi, &msgs_left) orelse break;
-            if (msg.*.msg != c.CURLMSG_DONE) continue;
-
-            const easy = msg.*.easy_handle orelse {
-                return ctx.fail(error.FileSystem, "curl", "completed transfer missing easy handle");
-            };
-            const session = findSessionByEasy(sessions[0..session_count], easy) orelse {
-                return ctx.fail(error.FileSystem, "curl", "unknown completed curl handle");
-            };
-            const session_url = session.subject.url orelse "download";
-            var session_failed = false;
-            var fail_reason: []const u8 = "transfer error";
-            var mismatch_expected: ?[]const u8 = null;
-            var mismatch_actual: [std.crypto.hash.Blake3.digest_length * 2]u8 = undefined;
-            var mismatch_actual_set = false;
-
-            if (session.file_open) {
-                session.file.close(path.currentIo());
-                session.file_open = false;
-            }
-
-            if (msg.*.data.result != c.CURLE_OK) {
-                if (msg.*.data.result == c.CURLE_OPERATION_TIMEDOUT) {
-                    if (first_error == null) {
-                        ctx.setDiagnosticContext(session_url, "connection timeout or stalled transfer");
-                        first_error = error.ConnectionTimeout;
-                    }
-                    fail_reason = "timeout";
-                    session_failed = true;
-                } else {
-                    const error_msg = blk: {
-                        const buf_msg = std.mem.sliceTo(&session.error_buffer, 0);
-                        if (buf_msg.len > 0) break :blk buf_msg;
-                        break :blk std.mem.sliceTo(c.curl_easy_strerror(msg.*.data.result), 0);
-                    };
-                    if (first_error == null) {
-                        ctx.setDiagnosticContext(session_url, error_msg);
-                        first_error = error.Network;
-                    }
-                    fail_reason = "network error";
-                    session_failed = true;
-                }
-            }
-
-            if (!session_failed) {
-                var status_code: c_long = 0;
-                _ = c.curl_easy_getinfo(easy, c.CURLINFO_RESPONSE_CODE, &status_code);
-                if (!(status_code == 200 or status_code == 206 or (std.mem.startsWith(u8, session_url, "file://") and status_code == 0) or (status_code == 416 and session.initial_size > 0))) {
-                    if (first_error == null) {
-                        ctx.setDiagnosticContextFmt(session_url, "HTTP {d}", .{status_code});
-                        first_error = error.Network;
-                    }
-                    fail_reason = "http error";
-                    session_failed = true;
-                }
-            }
-
-            _ = c.curl_multi_remove_handle(curl_multi, easy);
-            c.curl_easy_cleanup(easy);
-            session.easy = null;
-            if (active > 0) active -= 1;
-
-            if (!session_failed) {
-                session.final_bytes_total = blk: {
-                    const temp_file = std.Io.Dir.openFileAbsolute(path.currentIo(), session.temp_path, .{}) catch break :blk 0;
-                    defer temp_file.close(path.currentIo());
-                    break :blk (temp_file.stat(path.currentIo()) catch break :blk 0).size;
-                };
-
-                if (session.expected_hash != null) {
-                    var actual_hex_alloc_opt: ?[]const u8 = null;
-                    actual_hex_alloc_opt = hash_mod.calculateFileHash(ctx, session.temp_path) catch blk: {
-                        if (first_error == null) {
-                            ctx.setDiagnosticContext(session.temp_path, "failed to hash downloaded file");
-                            first_error = error.FileSystem;
-                        }
-                        session_failed = true;
-                        break :blk null;
-                    };
-                    if (actual_hex_alloc_opt) |actual_hex_alloc| {
-                        defer ctx.allocator.free(actual_hex_alloc);
-
-                        var hash_result: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
-                        if (std.fmt.hexToBytes(&hash_result, actual_hex_alloc)) |_| {
-                            if (!std.mem.eql(u8, &hash_result, &session.expected_bytes)) {
-                                const actual_hex = std.fmt.bytesToHex(hash_result, .lower);
-                                const expected_hex = session.expected_hash.?;
-                                if (first_error == null) {
-                                    ctx.setDiagnosticContextFmt(
-                                        session_url,
-                                        "blake3 mismatch; expected={s} actual={s}",
-                                        .{ expected_hex, actual_hex },
-                                    );
-                                    first_error = error.SignatureVerificationFailed;
-                                }
-                                fail_reason = "hash mismatch";
-                                mismatch_expected = expected_hex;
-                                mismatch_actual = actual_hex;
-                                mismatch_actual_set = true;
-                                session_failed = true;
-                            }
-                        } else |_| {
-                            if (first_error == null) {
-                                ctx.setDiagnosticContext(session.temp_path, "failed to parse downloaded hash");
-                                first_error = error.SignatureVerificationFailed;
-                            }
-                            fail_reason = "hash parse error";
-                            session_failed = true;
-                        }
-                    }
-                }
-            }
-
-            if (!session_failed) {
-                finalizeTempIntoDestination(ctx, session.temp_path, session.dest_abs, session.dest_exists, session.force) catch {
-                    if (first_error == null) {
-                        ctx.setDiagnosticContext(session.dest_abs, "failed to move download into destination");
-                        first_error = error.FileSystem;
-                    }
-                    fail_reason = "finalize error";
-                    session_failed = true;
-                };
-            }
-
-            if (session_failed) {
-                const base = std.fs.path.basename(session.dest_abs);
-                const owned = ctx.allocator.print("{s} ({s})", .{ base, fail_reason }) catch null;
-                if (owned) |label| {
-                    failed_labels.append(ctx.allocator, label) catch {
-                        ctx.allocator.free(label);
-                    };
-                }
-                const detail = if (std.mem.eql(u8, fail_reason, "hash mismatch") and mismatch_expected != null and mismatch_actual_set)
-                    ctx.allocator.print("{s}: blake3 mismatch; expected={s} actual={s}", .{ base, mismatch_expected.?, &mismatch_actual }) catch null
-                else
-                    ctx.allocator.print("{s}: {s}", .{ base, fail_reason }) catch null;
-                if (detail) |line| {
-                    failed_details.append(ctx.allocator, line) catch {
-                        ctx.allocator.free(line);
-                    };
-                }
-                emit.downloadError(ctx, session.download_id, session.subject);
-            } else {
-                emit.downloadComplete(ctx, session.download_id, session.subject, session.final_bytes_total);
-            }
-            finished += 1;
-        }
-
-        while (active < max_parallel_downloads and next_to_start < session_count) {
-            const session = &sessions[next_to_start];
-            const easy = session.easy orelse {
-                return ctx.fail(error.FileSystem, "curl", "missing easy handle for pending transfer");
-            };
-            if (c.curl_multi_add_handle(curl_multi, easy) != c.CURLM_OK) {
-                return ctx.fail(error.FileSystem, session.subject.url orelse "download", "failed to add curl handle to multi session");
-            }
-            next_to_start += 1;
-            active += 1;
-        }
-    }
-
-    if (failed_details.items.len > 0) {
+    if (observer.failed_details.items.len > 0) {
         var diag: std.ArrayList(u8) = .empty;
         defer diag.deinit(ctx.allocator);
-        for (failed_details.items, 0..) |line, i| {
+        for (observer.failed_details.items, 0..) |line, i| {
             if (i > 0) try diag.appendSlice(ctx.allocator, "; ");
             try diag.appendSlice(ctx.allocator, line);
         }
@@ -927,28 +632,170 @@ pub fn downloadBatch(
         ctx.setDiagnosticContext(subject, diag.items);
     }
 
-    if (failed_labels.items.len > 0) {
+    if (observer.failed_labels.items.len > 0) {
         var summary: std.ArrayList(u8) = .empty;
         defer summary.deinit(ctx.allocator);
         var out_buf: std.Io.Writer.Allocating = .fromArrayList(ctx.allocator, &summary);
         const out = &out_buf.writer;
 
-        const shown = @min(failed_labels.items.len, 5);
-        out.print("download failures ({d}): ", .{failed_labels.items.len}) catch return error.OutOfMemory;
+        const shown = @min(observer.failed_labels.items.len, 5);
+        out.print("download failures ({d}): ", .{observer.failed_labels.items.len}) catch return error.OutOfMemory;
         var i: usize = 0;
         while (i < shown) : (i += 1) {
             if (i > 0) out.writeAll(", ") catch return error.OutOfMemory;
-            out.writeAll(failed_labels.items[i]) catch return error.OutOfMemory;
+            out.writeAll(observer.failed_labels.items[i]) catch return error.OutOfMemory;
         }
-        if (failed_labels.items.len > shown) {
-            out.print(", +{d} more", .{failed_labels.items.len - shown}) catch return error.OutOfMemory;
+        if (observer.failed_labels.items.len > shown) {
+            out.print(", +{d} more", .{observer.failed_labels.items.len - shown}) catch return error.OutOfMemory;
         }
         summary = out_buf.toArrayList();
         ctx.debug("{s}", .{summary.items});
     }
 
-    if (first_error) |err| return err;
+    if (observer.first_error) |err| return err;
 }
+
+/// Progress events and per-download completion for `downloadBatch`. Called
+/// by `transport.supervise` on the calling thread.
+const BatchObserver = struct {
+    ctx: *Context,
+    sessions: []MultiDownloadSession,
+    first_error: ?anyerror = null,
+    failed_labels: std.ArrayList([]u8) = .empty,
+    failed_details: std.ArrayList([]u8) = .empty,
+    last_emitted: [max_parallel_downloads]struct { index: usize, bytes: u64 } = @splat(.{ .index = std.math.maxInt(usize), .bytes = 0 }),
+
+    fn deinit(o: *BatchObserver) void {
+        for (o.failed_labels.items) |label| o.ctx.allocator.free(label);
+        o.failed_labels.deinit(o.ctx.allocator);
+        for (o.failed_details.items) |detail| o.ctx.allocator.free(detail);
+        o.failed_details.deinit(o.ctx.allocator);
+    }
+
+    pub fn progress(o: *BatchObserver, index: usize, t: *transport.Transfer) void {
+        const current = t.bytes_now.load(.monotonic);
+        const slot = &o.last_emitted[index % max_parallel_downloads];
+        if (slot.index == index and slot.bytes == current) return;
+        slot.* = .{ .index = index, .bytes = current };
+        const total = t.bytes_total.load(.monotonic);
+        const session = &o.sessions[index];
+        emit.downloadProgress(o.ctx, session.download_id, session.subject, current, if (total > 0) total else null);
+    }
+
+    pub fn finished(o: *BatchObserver, index: usize, t: *transport.Transfer) void {
+        const ctx = o.ctx;
+        const session = &o.sessions[index];
+        const session_url = session.subject.url orelse "download";
+        var session_failed = false;
+        var fail_reason: []const u8 = "transfer error";
+        var mismatch_expected: ?[]const u8 = null;
+        var mismatch_actual: [std.crypto.hash.Blake3.digest_length * 2]u8 = undefined;
+        var mismatch_actual_set = false;
+
+        if (session.file_open) {
+            session.file.close(path.currentIo());
+            session.file_open = false;
+        }
+
+        if (t.failure != .none) {
+            fail_reason = switch (t.failure) {
+                .timeout => "timeout",
+                .too_large => "too large",
+                .http_status => "http error",
+                .none, .other => "network error",
+            };
+            if (o.first_error == null) {
+                o.first_error = transferFailure(ctx, session_url, t, t.options.max_bytes);
+            }
+            session_failed = true;
+        }
+
+        var final_bytes_total: u64 = 0;
+        if (!session_failed) {
+            final_bytes_total = blk: {
+                const temp_file = std.Io.Dir.openFileAbsolute(path.currentIo(), session.temp_path, .{}) catch break :blk 0;
+                defer temp_file.close(path.currentIo());
+                break :blk (temp_file.stat(path.currentIo()) catch break :blk 0).size;
+            };
+
+            if (session.expected_hash != null) {
+                var actual_hex_alloc_opt: ?[]const u8 = null;
+                actual_hex_alloc_opt = hash_mod.calculateFileHash(ctx, session.temp_path) catch blk: {
+                    if (o.first_error == null) {
+                        ctx.setDiagnosticContext(session.temp_path, "failed to hash downloaded file");
+                        o.first_error = error.FileSystem;
+                    }
+                    session_failed = true;
+                    break :blk null;
+                };
+                if (actual_hex_alloc_opt) |actual_hex_alloc| {
+                    defer ctx.allocator.free(actual_hex_alloc);
+
+                    var hash_result: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
+                    if (std.fmt.hexToBytes(&hash_result, actual_hex_alloc)) |_| {
+                        if (!std.mem.eql(u8, &hash_result, &session.expected_bytes)) {
+                            const actual_hex = std.fmt.bytesToHex(hash_result, .lower);
+                            const expected_hex = session.expected_hash.?;
+                            if (o.first_error == null) {
+                                ctx.setDiagnosticContextFmt(
+                                    session_url,
+                                    "blake3 mismatch; expected={s} actual={s}",
+                                    .{ expected_hex, actual_hex },
+                                );
+                                o.first_error = error.SignatureVerificationFailed;
+                            }
+                            fail_reason = "hash mismatch";
+                            mismatch_expected = expected_hex;
+                            mismatch_actual = actual_hex;
+                            mismatch_actual_set = true;
+                            session_failed = true;
+                        }
+                    } else |_| {
+                        if (o.first_error == null) {
+                            ctx.setDiagnosticContext(session.temp_path, "failed to parse downloaded hash");
+                            o.first_error = error.SignatureVerificationFailed;
+                        }
+                        fail_reason = "hash parse error";
+                        session_failed = true;
+                    }
+                }
+            }
+        }
+
+        if (!session_failed) {
+            finalizeTempIntoDestination(ctx, session.temp_path, session.dest_abs, session.dest_exists, session.force) catch {
+                if (o.first_error == null) {
+                    ctx.setDiagnosticContext(session.dest_abs, "failed to move download into destination");
+                    o.first_error = error.FileSystem;
+                }
+                fail_reason = "finalize error";
+                session_failed = true;
+            };
+        }
+
+        if (session_failed) {
+            const base = std.fs.path.basename(session.dest_abs);
+            const owned = ctx.allocator.print("{s} ({s})", .{ base, fail_reason }) catch null;
+            if (owned) |label| {
+                o.failed_labels.append(ctx.allocator, label) catch {
+                    ctx.allocator.free(label);
+                };
+            }
+            const detail = if (std.mem.eql(u8, fail_reason, "hash mismatch") and mismatch_expected != null and mismatch_actual_set)
+                ctx.allocator.print("{s}: blake3 mismatch; expected={s} actual={s}", .{ base, mismatch_expected.?, &mismatch_actual }) catch null
+            else
+                ctx.allocator.print("{s}: {s}", .{ base, fail_reason }) catch null;
+            if (detail) |line| {
+                o.failed_details.append(ctx.allocator, line) catch {
+                    ctx.allocator.free(line);
+                };
+            }
+            emit.downloadError(ctx, session.download_id, session.subject);
+        } else {
+            emit.downloadComplete(ctx, session.download_id, session.subject, final_bytes_total);
+        }
+    }
+};
 
 /// Download a file from a URL to a local path
 /// Errors:
@@ -988,23 +835,13 @@ pub fn downloadFile(
     emit.downloadComplete(ctx, download_id, subject, final_bytes_total);
 }
 pub fn isValidUrl(url: []const u8) bool {
-    // Empty URLs are invalid
     if (url.len == 0) return false;
-
-    // Allocate a null-terminated copy of the URL for libcurl using the C allocator
-    const url_z = std.mem.concatWithSentinel(std.heap.c_allocator, u8, &.{url}, 0) catch return false;
-    defer std.heap.c_allocator.free(url_z);
-
-    // Use libcurl's URL API for proper URL validation
-    const curl_url = c.curl_url() orelse return false;
-    defer c.curl_url_cleanup(curl_url);
-
-    // Try to parse the URL - this will validate the URL format
-    // CURLU_NON_SUPPORT_SCHEME allows URLs with schemes that curl doesn't support for transfers
-    const result = c.curl_url_set(curl_url, c.CURLUPART_URL, url_z, c.CURLU_NON_SUPPORT_SCHEME);
-
-    // CURLUE_OK (0) means the URL was successfully parsed
-    return result == c.CURLUE_OK;
+    // Spaces and control bytes must be percent-encoded.
+    for (url) |byte| if (byte <= ' ' or byte == 0x7f) return false;
+    const uri = std.Uri.parse(url) catch return false;
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "file")) return true;
+    const host = uri.host orelse return false;
+    return !host.isEmpty();
 }
 
 test "downloadFile returns error for empty destination path" {
@@ -1195,7 +1032,7 @@ test "downloadFile hash verification success and failure" {
     std.Io.Dir.deleteFileAbsolute(path.currentIo(), dest_path) catch {};
 }
 
-test "downloadFile works with file:// scheme using CurlTransferClient" {
+test "downloadFile works with file:// scheme using HttpTransferClient" {
     const helpers = @import("test_helpers.zig");
     var test_env = try helpers.createTestEnv();
     defer {
@@ -1224,9 +1061,9 @@ test "downloadFile works with file:// scheme using CurlTransferClient" {
     const url_buf = try ctx.allocator.printSentinel("file://{s}", .{src_file_path}, 0);
     defer ctx.allocator.free(url_buf);
 
-    // Use CurlTransferClient to download
-    var curl_client = try CurlTransferClient.init(ctx, "mere");
-    const client = curl_client.client();
+    // Use HttpTransferClient to download
+    var http_client = try HttpTransferClient.init(ctx, "mere");
+    const client = http_client.client();
     try downloadFile(client, ctx, url_buf[0.. :0], dest_file_path, DownloadOptions{});
 
     // Verify destination file contents
@@ -1234,8 +1071,8 @@ test "downloadFile works with file:// scheme using CurlTransferClient" {
     defer ctx.allocator.free(downloaded);
     try std.testing.expectEqualStrings(src_content, downloaded);
 
-    // Cleanup CurlTransferClient to avoid memory leak
-    CurlTransferClient.cleanupFn(ctx, curl_client);
+    // Cleanup HttpTransferClient to avoid memory leak
+    HttpTransferClient.cleanupFn(ctx, http_client);
 }
 
 test "ensurePackageArchiveCached downloads and caches, then hits cache" {
@@ -1352,12 +1189,267 @@ test "downloadFile enforces max_bytes while streaming" {
 
     const url_buf = try ctx.allocator.printSentinel("file://{s}", .{src_path}, 0);
     defer ctx.allocator.free(url_buf);
-    const curl_client = try CurlTransferClient.init(ctx, "mere");
-    defer CurlTransferClient.cleanupFn(ctx, curl_client);
+    const http_client = try HttpTransferClient.init(ctx, "mere");
+    defer HttpTransferClient.cleanupFn(ctx, http_client);
 
     try std.testing.expectError(
         error.DownloadTooLarge,
-        downloadFile(curl_client.client(), ctx, url_buf[0.. :0], dst_path, .{ .max_bytes = source_bytes.len - 1 }),
+        downloadFile(http_client.client(), ctx, url_buf[0.. :0], dst_path, .{ .max_bytes = source_bytes.len - 1 }),
     );
     try std.testing.expect(!path.fileExists(dst_path));
+}
+
+/// A local HTTP/1.1 server for transfer tests, one connection at a time.
+///
+/// - `/data`: `test_body`, honoring `Range: bytes=N-` with 206 (or 416 at the end)
+/// - `/ignores-range`: `test_body` with 200, whatever the range
+/// - `/redirect`: 302 to `/data`; `/loop`: 302 to itself
+/// - `/stall`: promises `test_body.len` bytes, sends 3, then goes silent
+/// - anything else: 404
+const TestHttpServer = struct {
+    server: std.Io.net.Server,
+    future: std.Io.Future(void),
+    port: u16,
+    requests: std.atomic.Value(usize) = .init(0),
+
+    const test_body = "0123456789abcdefghij";
+
+    fn start(ts: *TestHttpServer) !void {
+        const io = path.currentIo();
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        ts.server = try address.listen(io, .{ .reuse_address = true });
+        ts.port = ts.server.socket.address.getPort();
+        ts.future = io.concurrent(serve, .{ ts, io }) catch {
+            ts.server.deinit(io);
+            return error.SkipZigTest;
+        };
+    }
+
+    fn stop(ts: *TestHttpServer) void {
+        const io = path.currentIo();
+        ts.future.cancel(io);
+        ts.server.deinit(io);
+    }
+
+    fn url(ts: *TestHttpServer, buf: []u8, route: []const u8) ![:0]const u8 {
+        return std.mem.printSentinel(buf, "http://127.0.0.1:{d}{s}", .{ ts.port, route }, 0);
+    }
+
+    fn serve(ts: *TestHttpServer, io: std.Io) void {
+        while (true) {
+            const stream = ts.server.accept(io) catch return;
+            defer stream.close(io);
+            ts.handle(io, stream) catch |err| switch (err) {
+                error.Canceled => return,
+                else => {},
+            };
+        }
+    }
+
+    fn handle(ts: *TestHttpServer, io: std.Io, stream: std.Io.net.Stream) !void {
+        var read_buf: [4096]u8 = undefined;
+        var write_buf: [4096]u8 = undefined;
+        var reader = stream.reader(io, &read_buf);
+        var writer = stream.writer(io, &write_buf);
+        const w = &writer.interface;
+
+        const request_line = try reader.interface.takeDelimiterInclusive('\n');
+        var parts = std.mem.tokenizeScalar(u8, request_line, ' ');
+        _ = parts.next();
+        var route_buf: [256]u8 = undefined;
+        const route_raw = parts.next() orelse return;
+        const route = route_buf[0..route_raw.len];
+        @memcpy(route, route_raw);
+        var range_start: ?usize = null;
+        while (true) {
+            const line = std.mem.trimEnd(u8, try reader.interface.takeDelimiterInclusive('\n'), "\r\n");
+            if (line.len == 0) break;
+            if (std.ascii.startsWithIgnoreCase(line, "range: bytes=")) {
+                const value = line["range: bytes=".len..];
+                const dash = std.mem.indexOfScalar(u8, value, '-') orelse continue;
+                range_start = std.fmt.parseInt(usize, value[0..dash], 10) catch null;
+            }
+        }
+        _ = ts.requests.fetchAdd(1, .monotonic);
+
+        const body = test_body;
+        if (std.mem.eql(u8, route, "/data")) {
+            if (range_start) |offset| {
+                if (offset >= body.len) {
+                    try w.print("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{d}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{body.len});
+                } else {
+                    try w.print("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {d}-{d}/{d}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ offset, body.len - 1, body.len, body.len - offset, body[offset..] });
+                }
+            } else {
+                try w.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+            }
+        } else if (std.mem.eql(u8, route, "/ignores-range")) {
+            try w.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+        } else if (std.mem.eql(u8, route, "/redirect")) {
+            try w.writeAll("HTTP/1.1 302 Found\r\nLocation: /data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        } else if (std.mem.eql(u8, route, "/loop")) {
+            try w.writeAll("HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        } else if (std.mem.eql(u8, route, "/stall")) {
+            try w.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body[0..3] });
+            try w.flush();
+            try io.sleep(.fromSeconds(30), .awake);
+        } else {
+            try w.writeAll("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+        try w.flush();
+    }
+};
+
+fn readTestFile(allocator: std.mem.Allocator, file_path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(path.currentIo(), file_path, allocator, .limited(1 << 20));
+}
+
+test "HTTP downloads: full, resumed, range ignored, already complete" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    var server: TestHttpServer = undefined;
+    try server.start();
+    defer server.stop();
+    const http_client = try HttpTransferClient.init(ctx, "mere-test");
+    defer HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
+    var url_buf: [128]u8 = undefined;
+    const body = TestHttpServer.test_body;
+
+    const cases = [_]struct { route: []const u8, partial: []const u8 }{
+        .{ .route = "/data", .partial = "" },
+        .{ .route = "/data", .partial = body[0..7] },
+        .{ .route = "/ignores-range", .partial = "stale!" },
+        .{ .route = "/data", .partial = body },
+        .{ .route = "/redirect", .partial = "" },
+    };
+    for (cases, 0..) |case, i| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.mem.print(&name_buf, "http-{d}", .{i});
+        const dest = try std.fs.path.join(ctx.allocator, &.{ test_env.path, name });
+        defer ctx.allocator.free(dest);
+        if (case.partial.len > 0) {
+            const part = try ctx.allocator.print("{s}.part", .{dest});
+            defer ctx.allocator.free(part);
+            const f = try path.makePathAndOpenFile(part);
+            defer f.close(path.currentIo());
+            try f.writeStreamingAll(path.currentIo(), case.partial);
+        }
+        try downloadFile(client, ctx, try server.url(&url_buf, case.route), dest, .{});
+        const content = try readTestFile(ctx.allocator, dest);
+        defer ctx.allocator.free(content);
+        try std.testing.expectEqualStrings(body, content);
+    }
+}
+
+test "HTTP downloads report status, redirect loops, size limits and stalls" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    var server: TestHttpServer = undefined;
+    try server.start();
+    defer server.stop();
+    const http_client = try HttpTransferClient.init(ctx, "mere-test");
+    defer HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
+    var url_buf: [128]u8 = undefined;
+    const dest = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "out" });
+    defer ctx.allocator.free(dest);
+
+    try std.testing.expectError(error.Network, downloadFile(client, ctx, try server.url(&url_buf, "/missing"), dest, .{ .allow_resume = false }));
+    try std.testing.expectEqualStrings("HTTP 404", ctx.getDiagnosticContext().details.?);
+
+    try std.testing.expectError(error.Network, downloadFile(client, ctx, try server.url(&url_buf, "/loop"), dest, .{ .allow_resume = false }));
+    try std.testing.expectEqualStrings("more than 10 redirects", ctx.getDiagnosticContext().details.?);
+
+    try std.testing.expectError(error.DownloadTooLarge, downloadFile(client, ctx, try server.url(&url_buf, "/data"), dest, .{ .allow_resume = false, .max_bytes = 5 }));
+
+    const start = transport.monotonicMillis(path.currentIo());
+    try std.testing.expectError(error.ConnectionTimeout, downloadFile(client, ctx, try server.url(&url_buf, "/stall"), dest, .{ .allow_resume = false, .timeout = 1 }));
+    const elapsed = transport.monotonicMillis(path.currentIo()) - start;
+    try std.testing.expect(elapsed >= 1000 and elapsed < 5000);
+    try std.testing.expect(!path.fileExists(dest));
+}
+
+test "downloadBatch fetches several URLs concurrently" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    var server: TestHttpServer = undefined;
+    try server.start();
+    defer server.stop();
+    const http_client = try HttpTransferClient.init(ctx, "mere-test");
+    defer HttpTransferClient.cleanupFn(ctx, http_client);
+
+    var digest: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
+    std.crypto.hash.Blake3.hash(TestHttpServer.test_body, &digest, .{});
+    const good_hash = std.fmt.bytesToHex(digest, .lower);
+    const bad_hash: [64]u8 = @splat('0');
+
+    var url_bufs: [5][128]u8 = undefined;
+    var dests: [5][]u8 = undefined;
+    var requests: [5]BatchDownloadRequest = undefined;
+    for (&requests, 0..) |*req, i| {
+        dests[i] = try ctx.allocator.print("{s}/batch-{d}", .{ test_env.path, i });
+        req.* = .{
+            .url = try server.url(&url_bufs[i], if (i % 2 == 0) "/data" else "/redirect"),
+            .dest_path = dests[i],
+            .options = .{ .expected_hash = &good_hash },
+        };
+    }
+    defer for (dests) |d| ctx.allocator.free(d);
+
+    try downloadBatch(http_client.client(), ctx, &requests);
+    for (dests) |d| {
+        const content = try readTestFile(ctx.allocator, d);
+        defer ctx.allocator.free(content);
+        try std.testing.expectEqualStrings(TestHttpServer.test_body, content);
+    }
+
+    // One mismatched hash fails the batch; the others still complete.
+    for (&requests, 0..) |*req, i| {
+        ctx.allocator.free(dests[i]);
+        dests[i] = try ctx.allocator.print("{s}/second-{d}", .{ test_env.path, i });
+        req.dest_path = dests[i];
+        if (i == 3) req.options.expected_hash = &bad_hash;
+    }
+    try std.testing.expectError(error.SignatureVerificationFailed, downloadBatch(http_client.client(), ctx, &requests));
+    for (dests, 0..) |d, i| try std.testing.expectEqual(i != 3, path.fileExists(d));
+}
+
+test "transfer refuses non-HTTPS URLs when HTTPS is required" {
+    var shared: transport.Shared = .{ .http = undefined, .user_agent = "mere-test" };
+    var t: transport.Transfer = .{
+        .shared = &shared,
+        .url = "http://127.0.0.1:1/file",
+        .file = undefined,
+        .initial_size = 0,
+        .options = .{ .stall_seconds = 1, .https_only = true },
+    };
+    t.run(path.currentIo());
+    try std.testing.expectEqual(transport.Failure.other, t.failure);
+    try std.testing.expectEqualStrings("unsupported URL scheme 'http'", t.detail());
+}
+
+test "isValidUrl accepts http, https and file URLs only when well formed" {
+    try std.testing.expect(isValidUrl("https://example.com/a.tar.gz"));
+    try std.testing.expect(isValidUrl("http://127.0.0.1:8080/x"));
+    try std.testing.expect(isValidUrl("file:///tmp/x"));
+    try std.testing.expect(!isValidUrl(""));
+    try std.testing.expect(!isValidUrl("example.com/x"));
+    try std.testing.expect(!isValidUrl("https:///nohost"));
+    try std.testing.expect(!isValidUrl("https://example.com/a b"));
 }

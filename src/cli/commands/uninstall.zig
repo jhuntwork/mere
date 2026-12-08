@@ -99,9 +99,9 @@ fn performUninstall(
 ) !?[]const u8 {
     _ = try ctx.getConfig();
 
-    var curl_client = try download.CurlTransferClient.init(ctx, command.user_agent);
-    defer download.CurlTransferClient.cleanupFn(ctx, curl_client);
-    const client = curl_client.client();
+    var http_client = try download.HttpTransferClient.init(ctx, command.user_agent);
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
 
     return try mere.install.uninstallPackagesFromConfig(
         ctx,

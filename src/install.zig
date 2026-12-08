@@ -3225,9 +3225,9 @@ test "multi-repository install uses priority and resolves dependencies across re
     // Create RepoCache objects from the repo configs
     var repocache1 = try RepoCache.fromConfig(ctx, &ctx.configuration.?.repos.items[0]);
     defer repocache1.deinit();
-    var curl_client = try download.CurlTransferClient.init(ctx, "mere");
-    defer download.CurlTransferClient.cleanupFn(ctx, curl_client);
-    const client = curl_client.client();
+    var http_client = try download.HttpTransferClient.init(ctx, "mere");
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
     var loaded_keys = try sign.loadAllKeys(ctx);
     defer {
         for (loaded_keys.items) |*key| key.deinit(ctx.allocator);
@@ -3717,9 +3717,9 @@ test "integration: full install pipeline publishes named profile root" {
     // Create RepoCache and sync
     var repocache = try RepoCache.fromConfig(ctx, &ctx.configuration.?.repos.items[0]);
     defer repocache.deinit();
-    var curl_client = try download.CurlTransferClient.init(ctx, "mere");
-    defer download.CurlTransferClient.cleanupFn(ctx, curl_client);
-    const client = curl_client.client();
+    var http_client = try download.HttpTransferClient.init(ctx, "mere");
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
     var loaded_keys = try sign.loadAllKeys(ctx);
     defer {
         for (loaded_keys.items) |*key| key.deinit(ctx.allocator);
@@ -4011,9 +4011,9 @@ test "integration: named profile lifecycle replaces root atomically and additive
     // Create RepoCache and sync
     var repocache = try RepoCache.fromConfig(ctx, &ctx.configuration.?.repos.items[0]);
     defer repocache.deinit();
-    var curl_client = try download.CurlTransferClient.init(ctx, "mere");
-    defer download.CurlTransferClient.cleanupFn(ctx, curl_client);
-    const client = curl_client.client();
+    var http_client = try download.HttpTransferClient.init(ctx, "mere");
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
     var loaded_keys = try sign.loadAllKeys(ctx);
     defer {
         for (loaded_keys.items) |*key| key.deinit(ctx.allocator);
@@ -4331,9 +4331,9 @@ test "integration: symlink tree conflict detection" {
 
     var repocache = try RepoCache.fromConfig(ctx, &ctx.configuration.?.repos.items[0]);
     defer repocache.deinit();
-    var curl_client = try download.CurlTransferClient.init(ctx, "mere");
-    defer download.CurlTransferClient.cleanupFn(ctx, curl_client);
-    const client = curl_client.client();
+    var http_client = try download.HttpTransferClient.init(ctx, "mere");
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
     var loaded_keys = try sign.loadAllKeys(ctx);
     defer {
         for (loaded_keys.items) |*key| key.deinit(ctx.allocator);
@@ -4612,9 +4612,9 @@ test "integration: multi-repository priority selection" {
     var repocache_low = try RepoCache.fromConfig(ctx, &ctx.configuration.?.repos.items[1]);
     defer repocache_low.deinit();
 
-    var curl_client = try download.CurlTransferClient.init(ctx, "mere");
-    defer download.CurlTransferClient.cleanupFn(ctx, curl_client);
-    const client = curl_client.client();
+    var http_client = try download.HttpTransferClient.init(ctx, "mere");
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
 
     var loaded_keys = try sign.loadAllKeys(ctx);
     defer {
@@ -4837,9 +4837,9 @@ test "integration: garbage collection removes unreferenced store paths" {
 
     var repocache = try RepoCache.fromConfig(ctx, &ctx.configuration.?.repos.items[0]);
     defer repocache.deinit();
-    var curl_client = try download.CurlTransferClient.init(ctx, "mere");
-    defer download.CurlTransferClient.cleanupFn(ctx, curl_client);
-    const client = curl_client.client();
+    var http_client = try download.HttpTransferClient.init(ctx, "mere");
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
     var loaded_keys = try sign.loadAllKeys(ctx);
     defer {
         for (loaded_keys.items) |*key| key.deinit(ctx.allocator);
@@ -5827,9 +5827,9 @@ test "uninstallPackagesFromConfig cascade handles multiple independently-require
         .trusted_fingerprints = fps,
     });
 
-    var curl_client = try download.CurlTransferClient.init(ctx, "mere");
-    defer download.CurlTransferClient.cleanupFn(ctx, curl_client);
-    const client = curl_client.client();
+    var http_client = try download.HttpTransferClient.init(ctx, "mere");
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
 
     // Install all four as roots of a named profile.
     _ = try installPackagesFromConfig(ctx, &.{ "A", "C", "E", "F" }, client, "testprofile", .{});
@@ -6268,7 +6268,7 @@ test "admitExistingStoreObject verifies an unprivileged existing object once" {
 const DryRunTestEnv = struct {
     test_env: *@import("test_helpers.zig").TestEnv,
     repo: test_support.Repo,
-    curl_client: *download.CurlTransferClient,
+    http_client: *download.HttpTransferClient,
     capture: test_support.CaptureEmitter,
 
     fn init() !*DryRunTestEnv {
@@ -6283,7 +6283,7 @@ const DryRunTestEnv = struct {
         const ctx = &self.test_env.ctx;
         self.repo = try test_support.Repo.init(ctx);
         errdefer self.repo.deinit();
-        self.curl_client = try download.CurlTransferClient.init(ctx, "mere");
+        self.http_client = try download.HttpTransferClient.init(ctx, "mere");
         self.capture = test_support.CaptureEmitter.init(ctx.allocator);
         ctx.custom_emitter = &self.capture.emitter;
         return self;
@@ -6293,7 +6293,7 @@ const DryRunTestEnv = struct {
         const ctx = &self.test_env.ctx;
         ctx.custom_emitter = null;
         self.capture.deinit();
-        download.CurlTransferClient.cleanupFn(ctx, self.curl_client);
+        download.HttpTransferClient.cleanupFn(ctx, self.http_client);
         self.repo.deinit();
         self.test_env.cleanup();
         std.testing.allocator.destroy(self.test_env);
@@ -6305,7 +6305,7 @@ const DryRunTestEnv = struct {
     }
 
     fn client(self: *DryRunTestEnv) download.TransferClient {
-        return self.curl_client.client();
+        return self.http_client.client();
     }
 
     fn snapshot(self: *DryRunTestEnv) !test_support.StateSnapshot {

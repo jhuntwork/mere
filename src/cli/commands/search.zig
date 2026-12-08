@@ -42,9 +42,9 @@ fn handleSearch(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
     ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(term));
     const sync_policy = sync_options.repositorySyncPolicy(args) catch return MereError.InvalidInput;
 
-    var curl_client = try mere.download.CurlTransferClient.init(ctx, command.user_agent);
-    defer mere.download.CurlTransferClient.cleanupFn(ctx, curl_client);
-    const client = curl_client.client();
+    var http_client = try mere.download.HttpTransferClient.init(ctx, command.user_agent);
+    defer mere.download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
 
     var results = mere.search.searchPackagesWithPolicy(ctx, term, client, sync_policy) catch |err| {
         return try command.errorResult(ctx, err, null);
