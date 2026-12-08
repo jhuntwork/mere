@@ -28,6 +28,7 @@ fn handleSync(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types
         }
         caches.deinit(ctx.allocator);
     }
+    mere.repo_sources.requireRepositories(ctx, caches.items) catch |err| return try command.errorResult(ctx, err, null);
 
     var loaded_keys = mere.sign.loadAllKeys(ctx) catch |err| return try command.errorResult(ctx, err, null);
     defer {

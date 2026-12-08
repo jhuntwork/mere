@@ -46,6 +46,90 @@ pub fn createCaches(ctx: *Context, cfg: *const Config) !std.ArrayList(*RepoCache
     return repocaches;
 }
 
+/// Explain an empty repository set before it surfaces later as a missing
+/// package: either the root was never initialized, or its configuration names
+/// no enabled repository. The details end with what to do about it.
+pub fn requireRepositories(ctx: *Context, caches: []const *RepoCache) error{NoRepositories}!void {
+    if (caches.len > 0) return;
+
+    const fallback = "no repository is configured or discovered";
+    const config_path = config.getSystemConfigPath(ctx) catch return ctx.fail(error.NoRepositories, "repositories", fallback);
+    defer ctx.allocator.free(config_path);
+    if (entryExists(config_path)) {
+        return ctx.fail(error.NoRepositories, config_path, "this configuration names no enabled repository; add one to it");
+    }
+
+    var init_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
+    const init_command = storeInitCommand(&init_buf, ctx.root_path);
+    const store_path = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store" }) catch return ctx.fail(error.NoRepositories, config_path, fallback);
+    defer ctx.allocator.free(store_path);
+    if (!entryExists(store_path)) {
+        return ctx.failFmt(error.NoRepositories, ctx.root_path, "this root has not been initialized; run '{s}'", .{init_command});
+    }
+    return ctx.failFmt(error.NoRepositories, config_path, "this root has no repository configuration; run '{s}' to add the official repository", .{init_command});
+}
+
+/// True when something exists at `path`. An entry that cannot be checked
+/// counts as present, so the caller does not claim it is missing.
+fn entryExists(path: []const u8) bool {
+    std.Io.Dir.accessAbsolute(path_mod.currentIo(), path, .{}) catch |err| return err != error.FileNotFound;
+    return true;
+}
+
+/// The command that initializes `root`, as a user would type it: no --root
+/// for the default root, and the path quoted when the shell would split it.
+fn storeInitCommand(buf: []u8, root: []const u8) []const u8 {
+    if (std.mem.eql(u8, root, "/")) return "mere store init";
+    const plain = for (root) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "/._-+,:@", c) != null)) break false;
+    } else true;
+    if (plain) return std.fmt.bufPrint(buf, "mere --root {s} store init", .{root}) catch "mere --root <PATH> store init";
+    if (std.mem.indexOfScalar(u8, root, '\'') != null) return "mere --root <PATH> store init";
+    return std.fmt.bufPrint(buf, "mere --root '{s}' store init", .{root}) catch "mere --root <PATH> store init";
+}
+
+test "storeInitCommand names the root only when it is not the default" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("mere store init", storeInitCommand(&buf, "/"));
+    try std.testing.expectEqualStrings("mere --root /tmp/r store init", storeInitCommand(&buf, "/tmp/r"));
+    try std.testing.expectEqualStrings("mere --root '/tmp/my root' store init", storeInitCommand(&buf, "/tmp/my root"));
+    try std.testing.expectEqualStrings("mere --root <PATH> store init", storeInitCommand(&buf, "/tmp/it's"));
+}
+
+test "requireRepositories explains an uninitialized root, a missing config and an empty one" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(path_mod.currentIo(), &root_buf);
+    const root = root_buf[0..root_len];
+    var ctx = Context.init(testing.allocator, root);
+    defer ctx.deinit();
+    const none = [_]*RepoCache{};
+
+    try testing.expectError(error.NoRepositories, requireRepositories(&ctx, &none));
+    var diag = ctx.getDiagnosticContext();
+    try testing.expectEqualStrings(root, diag.subject.?);
+    try testing.expect(std.mem.indexOf(u8, diag.details.?, "has not been initialized") != null);
+    try testing.expect(std.mem.indexOf(u8, diag.details.?, "store init") != null);
+
+    const store_path = try std.fs.path.join(testing.allocator, &.{ root, "mere", "store" });
+    defer testing.allocator.free(store_path);
+    try path_mod.ensureDirExists(store_path);
+    try testing.expectError(error.NoRepositories, requireRepositories(&ctx, &none));
+    diag = ctx.getDiagnosticContext();
+    try testing.expect(std.mem.endsWith(u8, diag.subject.?, "config.kdl"));
+    try testing.expect(std.mem.indexOf(u8, diag.details.?, "no repository configuration") != null);
+
+    const config_path = try std.fs.path.join(testing.allocator, &.{ root, "mere", "config.kdl" });
+    defer testing.allocator.free(config_path);
+    try tmp.dir.writeFile(path_mod.currentIo(), .{ .sub_path = "mere/config.kdl", .data = "" });
+    try testing.expectError(error.NoRepositories, requireRepositories(&ctx, &none));
+    diag = ctx.getDiagnosticContext();
+    try testing.expectEqualStrings(config_path, diag.subject.?);
+    try testing.expect(std.mem.indexOf(u8, diag.details.?, "names no enabled repository") != null);
+}
+
 fn resolveUserTrustedKdlPath(
     allocator: std.mem.Allocator,
     home_dir: ?[]const u8,

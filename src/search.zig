@@ -17,6 +17,7 @@ const Repository = @import("repository.zig").Repository;
 const Std = errors.StandardErrors;
 pub const SearchError = Std.OutOfMemory || Std.FileSystem || Std.CorruptData || error{
     PackageNotFound,
+    NoRepositories,
 };
 
 pub const SearchResult = struct {
@@ -71,6 +72,7 @@ pub fn searchPackagesWithPolicy(
         }
         repocaches.deinit(ctx.allocator);
     }
+    try repo_sources.requireRepositories(ctx, repocaches.items);
 
     var loaded_keys = sign.loadAllKeys(ctx) catch {
         return ctx.fail(SearchError.FileSystem, term, "failed to load trusted keys");

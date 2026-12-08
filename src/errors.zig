@@ -114,6 +114,9 @@ pub const ErrorMapping = struct {
             error.ArchiveHashMismatch,
             error.SignatureVerificationFailed,
             => MereError.CorruptData,
+            // Not set up yet rather than a wrong invocation: the same command
+            // succeeds once the root is initialized or configured.
+            error.NoRepositories => MereError.FileSystem,
             error.NoSpaceLeft => MereError.OutOfDisk,
             error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => MereError.TooManyFiles,
             else => MereError.Internal,
@@ -263,6 +266,7 @@ pub fn getUserFriendlyMessage(err: anyerror) []const u8 {
         // Install module errors
         error.MissingDependency => "dependency not found in any repository",
         error.PackageNotFound => "package not found in any repository",
+        error.NoRepositories => "no repositories are available",
         error.ConflictingProvision => "multiple packages provide the same file path",
         error.SymlinkEscapesBoundary => "package contains symlink that escapes installation boundary",
 

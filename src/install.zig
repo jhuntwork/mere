@@ -438,6 +438,7 @@ pub fn installPackagesFromConfig(
         }
         repocaches.deinit(ctx.allocator);
     }
+    try repo_sources.requireRepositories(ctx, repocaches.items);
 
     // Build resolver requirements from requested roots
     var input_requirements = try parseInstallRootRequirements(ctx.allocator, pkg_names);
@@ -596,6 +597,7 @@ pub fn installPackageSpecsFromConfig(
         }
         repocaches.deinit(ctx.allocator);
     }
+    try repo_sources.requireRepositories(ctx, repocaches.items);
 
     // Convert specs to install root requirements with constraints
     var input_requirements = try specsToInstallRequirements(ctx.allocator, specs);
@@ -682,6 +684,7 @@ pub fn upgradePackagesFromConfig(
         }
         repocaches.deinit(ctx.allocator);
     }
+    try repo_sources.requireRepositories(ctx, repocaches.items);
 
     var requested_state = try loadRequestedRootsState(ctx, profile_name);
     defer requested_state.deinit(ctx.allocator);
