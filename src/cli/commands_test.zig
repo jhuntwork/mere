@@ -519,9 +519,9 @@ test "install, upgrade, and uninstall --dry-run leave the store, profiles, and G
     try expectDryRunCommandUnchanged(&ctx, &capture, install_cmd.handleInstall, &.{"A"}, "work");
     try expectDryRunCommandUnchanged(&ctx, &capture, install_cmd.handleInstall, &.{"A"}, null);
 
-    var curl_client = try mere.download.CurlTransferClient.init(&ctx, "mere");
-    defer mere.download.CurlTransferClient.cleanupFn(&ctx, curl_client);
-    _ = try mere.install.installPackagesFromConfig(&ctx, &.{ "A", "C" }, curl_client.client(), "work", .{});
+    var http_client = try mere.download.HttpTransferClient.init(&ctx, "mere");
+    defer mere.download.HttpTransferClient.cleanupFn(&ctx, http_client);
+    _ = try mere.install.installPackagesFromConfig(&ctx, &.{ "A", "C" }, http_client.client(), "work", .{});
     try repo.addPackage("A", "2.0.0", &.{});
     try repo.publish();
 

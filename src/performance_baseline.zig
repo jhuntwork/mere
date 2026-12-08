@@ -187,9 +187,9 @@ test "install and activation performance baseline" {
         ctx.configuration = null;
     }
 
-    var curl_client = try download.CurlTransferClient.init(ctx, "mere-performance-baseline");
-    defer download.CurlTransferClient.cleanupFn(ctx, curl_client);
-    const client = curl_client.client();
+    var http_client = try download.HttpTransferClient.init(ctx, "mere-performance-baseline");
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
 
     var cold_times: [cold_install_samples]u64 = undefined;
     for (&cold_times) |*sample| {

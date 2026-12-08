@@ -623,12 +623,12 @@ fn stageBootstrap(
     if (plan.needsConfig()) prepared.config_path = try std.fs.path.join(ctx.allocator, &.{ staging_root, "config.kdl" });
     if (plan.needsKey()) prepared.key_path = try std.fs.path.join(ctx.allocator, &.{ staging_root, "mere.pub" });
 
-    var owned_client: ?*download_mod.CurlTransferClient = null;
-    defer if (owned_client) |client| download_mod.CurlTransferClient.cleanupFn(ctx, client);
+    var owned_client: ?*download_mod.HttpTransferClient = null;
+    defer if (owned_client) |client| download_mod.HttpTransferClient.cleanupFn(ctx, client);
     const client = supplied_client orelse blk: {
-        const curl_client = download_mod.CurlTransferClient.init(ctx, "mere") catch |err| return err;
-        owned_client = curl_client;
-        break :blk curl_client.client();
+        const http_client = download_mod.HttpTransferClient.init(ctx, "mere") catch |err| return err;
+        owned_client = http_client;
+        break :blk http_client.client();
     };
 
     if (prepared.config_path) |file_path| {

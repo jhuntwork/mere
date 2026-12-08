@@ -93,9 +93,9 @@ fn performInstallation(
     _ = try ctx.getConfig();
 
     // Create curl-backed TransferClient (no logging - errors propagate)
-    var curl_client = try download.CurlTransferClient.init(ctx, command.user_agent);
-    defer download.CurlTransferClient.cleanupFn(ctx, curl_client);
-    const client = curl_client.client();
+    var http_client = try download.HttpTransferClient.init(ctx, command.user_agent);
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
 
     // Perform installation (no logging - errors propagate)
     const outcome = try mere.install.installPackagesFromConfig(ctx, package_names, client, profile_name, .{

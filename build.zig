@@ -3,26 +3,21 @@ const Translator = @import("translate_c").Translator;
 
 const VendorDep = enum {
     zlib,
-    mbedtls,
     zstd,
     lzma,
     bzip2,
     libarchive,
-    curl,
     sqlite,
     ckdl,
 
     /// Name of the corresponding entry in build.zig.zon's .dependencies.
-    /// mbedtls has no entry: see bootstrapMbedTls for why.
     fn zonName(self: VendorDep) []const u8 {
         return switch (self) {
             .zlib => "zlib_ng",
-            .mbedtls => unreachable,
             .zstd => "zstd",
             .lzma => "xz",
             .bzip2 => "bzip2",
             .libarchive => "libarchive",
-            .curl => "curl",
             .sqlite => "sqlite",
             .ckdl => "ckdl",
         };
@@ -30,9 +25,8 @@ const VendorDep = enum {
 };
 
 /// Source tree for a vendored C dependency, fetched and verified by Zig's
-/// package manager (see build.zig.zon) rather than a hand-rolled
-/// curl+sha256sum shell script. This participates in Zig's global package
-/// cache and `--fetch` offline-build support.
+/// package manager (see build.zig.zon). This participates in Zig's global
+/// package cache and `--fetch` offline-build support.
 fn vendorSourceDir(b: *std.Build, dep: VendorDep) std.Build.LazyPath {
     return b.dependency(dep.zonName(), .{}).path("");
 }
@@ -132,12 +126,10 @@ const AutotoolsBootstrap = struct {
 
 const VendoredDeps = struct {
     zlib: BootstrappedPrefix,
-    mbedtls: BootstrappedPrefix,
     zstd: BootstrappedPrefix,
     lzma: BootstrappedPrefix,
     bzip2: BootstrappedPrefix,
     libarchive: BootstrappedPrefix,
-    curl: BootstrappedPrefix,
     sqlite: SourceTree,
     ckdl: SourceTree,
 };
@@ -179,18 +171,15 @@ pub fn build(b: *std.Build) void {
     const cross = detectCrossToolchain(b, target);
     const deps = VendoredDeps{
         .zlib = bootstrapZlib(b, cross),
-        .mbedtls = bootstrapMbedTls(b, cross),
         .zstd = bootstrapZstd(b, cross),
         .lzma = bootstrapLzma(b, cross),
         .bzip2 = bootstrapBzip2(b, cross),
         .libarchive = undefined,
-        .curl = undefined,
         .sqlite = .{ .root = vendorSourceDir(b, .sqlite) },
         .ckdl = .{ .root = vendorSourceDir(b, .ckdl) },
     };
     var vendored = deps;
     vendored.libarchive = bootstrapLibarchive(b, vendored.zlib, vendored.bzip2, vendored.zstd, vendored.lzma, cross);
-    vendored.curl = bootstrapCurl(b, vendored.zlib, vendored.mbedtls, vendored.zstd, cross);
 
     // Create mere module (Zig code only - no C sources here)
     const mere_module = b.addModule("mere", .{
@@ -402,7 +391,6 @@ fn createTestStep(
 /// translation gets the same define and include paths the module had.
 const CModules = struct {
     sqlite: *std.Build.Module,
-    curl: *std.Build.Module,
     archive: *std.Build.Module,
     zstd: *std.Build.Module,
 };
@@ -416,7 +404,6 @@ fn translateCHeaders(
     const dep = b.dependency("translate_c", .{});
     return .{
         .sqlite = translateCHeader(b, dep, target, optimize, deps, "c_sqlite", &.{"sqlite3.h"}),
-        .curl = translateCHeader(b, dep, target, optimize, deps, "c_curl", &.{"curl/curl.h"}),
         .archive = translateCHeader(b, dep, target, optimize, deps, "c_archive", &.{ "archive.h", "archive_entry.h" }),
         .zstd = translateCHeader(b, dep, target, optimize, deps, "c_zstd", &.{"zstd.h"}),
     };
@@ -443,7 +430,6 @@ fn translateCHeader(
         .optimize = optimize,
     });
     translator.addIncludePath(deps.zlib.include_dir);
-    translator.addIncludePath(deps.curl.include_dir);
     translator.addIncludePath(deps.zstd.include_dir);
     translator.addIncludePath(deps.lzma.include_dir);
     translator.addIncludePath(deps.bzip2.include_dir);
@@ -454,14 +440,12 @@ fn translateCHeader(
 
 fn addCImports(mod: *std.Build.Module, c_modules: CModules) void {
     mod.addImport("c_sqlite", c_modules.sqlite);
-    mod.addImport("c_curl", c_modules.curl);
     mod.addImport("c_archive", c_modules.archive);
     mod.addImport("c_zstd", c_modules.zstd);
 }
 
 fn addVendoredIncludePaths(target: *std.Build.Module, b: *std.Build, deps: VendoredDeps) void {
     target.addIncludePath(deps.zlib.include_dir);
-    target.addIncludePath(deps.curl.include_dir);
     target.addIncludePath(deps.zstd.include_dir);
     target.addIncludePath(deps.lzma.include_dir);
     target.addIncludePath(deps.bzip2.include_dir);
@@ -476,13 +460,9 @@ fn addVendoredObjectFiles(
     b: *std.Build,
     deps: VendoredDeps,
 ) void {
-    artifact.addObjectFile(deps.mbedtls.staticLib(b, "mbedcrypto"));
-    artifact.addObjectFile(deps.mbedtls.staticLib(b, "mbedx509"));
-    artifact.addObjectFile(deps.mbedtls.staticLib(b, "mbedtls"));
     artifact.addObjectFile(deps.zlib.staticLib(b, "z"));
     artifact.addObjectFile(deps.zstd.staticLib(b, "zstd"));
     artifact.addObjectFile(deps.lzma.staticLib(b, "lzma"));
-    artifact.addObjectFile(deps.curl.staticLib(b, "curl"));
     artifact.addObjectFile(deps.libarchive.staticLib(b, "archive"));
     artifact.addObjectFile(deps.bzip2.prefix.path(b, "lib/libbz2.a"));
 }
@@ -728,134 +708,6 @@ fn bootstrapZlib(b: *std.Build, cross: ?CrossToolchain) BootstrappedPrefix {
     });
 }
 
-/// mbedtls is the other vendored dependency NOT fetched via build.zig.zon:
-/// its CMakeLists.txt requires a git submodule (framework/) that a plain
-/// GitHub tag-archive tarball never includes (git archives never contain
-/// submodule content); only its official release asset bundles it, and
-/// that host sends Content-Type/Content-Disposition headers Zig's fetcher
-/// rejects. So this keeps the old curl+sha256sum fetch, inlined here
-/// rather than as a shared helper since it's a one-off.
-fn bootstrapMbedTls(b: *std.Build, cross: ?CrossToolchain) BootstrappedPrefix {
-    const url = "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.5/mbedtls-3.6.5.tar.bz2";
-    const sha256 = "4a11f1777bb95bf4ad96721cac945a26e04bf19f57d905f241fe77ebeddf46d8";
-    const source_dirname = "mbedtls-3.6.5";
-
-    const download = b.addSystemCommand(&.{
-        "sh",
-        "-ceu",
-        \\url="$1"
-        \\expected="$2"
-        \\out="$3"
-        \\log="$out.log"
-        \\
-        \\: > "$log"
-        \\curl -fsSL --retry 3 -o "$out" "$url" 2>>"$log" || {
-        \\  status="$?"
-        \\  echo "vendor fetch failed, see $log" >&2
-        \\  tail -n 50 "$log" >&2 || true
-        \\  exit "$status"
-        \\}
-        \\
-        \\checksum_line="$(sha256sum "$out" 2>>"$log")" || {
-        \\  status="$?"
-        \\  echo "vendor fetch failed, see $log" >&2
-        \\  tail -n 50 "$log" >&2 || true
-        \\  exit "$status"
-        \\}
-        \\set -- $checksum_line
-        \\actual="$1"
-        \\if [ "$actual" != "$expected" ]; then
-        \\  {
-        \\    echo "sha256 mismatch for $out"
-        \\    echo "expected: $expected"
-        \\    echo "actual:   $actual"
-        \\  } >>"$log"
-        \\  echo "vendor fetch failed, see $log" >&2
-        \\  tail -n 50 "$log" >&2 || true
-        \\  rm -f "$out"
-        \\  exit 1
-        \\fi
-        ,
-        "vendor-fetch-mbedtls",
-    });
-    download.addArg(url);
-    download.addArg(sha256);
-    const tarball = download.addOutputFileArg("mbedtls-3.6.5.tar.bz2");
-
-    const cross_env_setup = if (cross) |c|
-        b.fmt(
-            \\cross_dir="$(realpath "$3")"
-            \\cross_flags="-DCMAKE_SYSTEM_NAME={s} -DCMAKE_SYSTEM_PROCESSOR={s}"
-            \\cross_flags="$cross_flags -DCMAKE_C_COMPILER=$cross_dir/zig-cc"
-            \\cross_flags="$cross_flags -DCMAKE_CXX_COMPILER=$cross_dir/zig-c++"
-            \\cross_flags="$cross_flags -DCMAKE_ASM_COMPILER=$cross_dir/zig-cc"
-            \\cross_flags="$cross_flags -DCMAKE_AR=$cross_dir/zig-ar"
-            \\cross_flags="$cross_flags -DCMAKE_RANLIB=$cross_dir/zig-ranlib"
-            \\cross_flags="$cross_flags -DCMAKE_CROSSCOMPILING=ON"
-            \\
-        , .{ c.cmake_system_name, c.cmake_system_processor })
-    else
-        "cross_flags=\n";
-    const cmake_flags = appendCMakeFlags(b, &.{
-        "-DCMAKE_BUILD_TYPE=Release",
-        "-DCMAKE_INSTALL_LIBDIR=lib",
-        "-DBUILD_SHARED_LIBS=OFF",
-        "-DENABLE_PROGRAMS=OFF",
-        "-DENABLE_TESTING=OFF",
-        "-DUSE_STATIC_MBEDTLS_LIBRARY=ON",
-        "-DUSE_SHARED_MBEDTLS_LIBRARY=OFF",
-    });
-    const bootstrap_script = b.fmt(
-        \\tarball="$(realpath "$1")"
-        \\mkdir -p "$2"
-        \\prefix="$(realpath "$2")"
-        \\{s}
-        \\tmpdir="$(mktemp -d)"
-        \\cleanup() {{
-        \\  rm -rf "$tmpdir"
-        \\}}
-        \\trap cleanup EXIT INT TERM
-        \\mkdir -p "$prefix"
-        \\log="$prefix/.mere-build.log"
-        \\: > "$log"
-        \\run_logged() {{
-        \\  "$@" >>"$log" 2>&1 || {{
-        \\    status="$?"
-        \\    echo "vendor bootstrap failed, see $log" >&2
-        \\    tail -n 50 "$log" >&2 || true
-        \\    exit "$status"
-        \\  }}
-        \\}}
-        \\
-        \\run_logged tar -xjf "$tarball" -C "$tmpdir"
-        \\src="$tmpdir/{s}"
-        \\build="$tmpdir/build"
-        \\
-        \\# shellcheck disable=SC2086
-        \\run_logged cmake -Wno-dev -S "$src" -B "$build" $cross_flags{s}
-        \\run_logged cmake --build "$build"
-        \\run_logged cmake --install "$build" --prefix "$prefix"
-    ,
-        .{
-            cross_env_setup,
-            source_dirname,
-            cmake_flags,
-        },
-    );
-    const bootstrap = b.addSystemCommand(&.{ "sh", "-ceu", bootstrap_script, "vendor-bootstrap-mbedtls" });
-    bootstrap.addFileArg(tarball);
-    const prefix = bootstrap.addOutputDirectoryArg("mbedtls");
-    if (cross) |c| {
-        bootstrap.step.dependOn(c.cmake_setup_step);
-        bootstrap.addDirectoryArg(c.cmake_wrapper_dir);
-    }
-
-    return .{
-        .prefix = prefix,
-        .include_dir = prefix.path(b, "include"),
-    };
-}
-
 fn bootstrapZstd(b: *std.Build, cross: ?CrossToolchain) BootstrappedPrefix {
     return bootstrapCMakePrefix(b, .{
         .step_name = "vendor-bootstrap-zstd",
@@ -1049,124 +901,6 @@ fn bootstrapLibarchive(
     bootstrap.addDirectoryArg(bzip2.prefix);
     bootstrap.addDirectoryArg(zstd.prefix);
     bootstrap.addDirectoryArg(lzma.prefix);
-
-    return .{
-        .prefix = prefix,
-        .include_dir = prefix.path(b, "include"),
-    };
-}
-
-fn bootstrapCurl(
-    b: *std.Build,
-    zlib: BootstrappedPrefix,
-    mbedtls: BootstrappedPrefix,
-    zstd: BootstrappedPrefix,
-    cross: ?CrossToolchain,
-) BootstrappedPrefix {
-    const source_dir = vendorSourceDir(b, .curl);
-    const cross_env = if (cross) |c|
-        b.fmt(
-            \\export CC="{s}"
-            \\export AR="{s}"
-            \\export RANLIB="{s}"
-            \\
-        , .{ c.cc, c.ar, c.ranlib })
-    else
-        "";
-    const cross_host = if (cross) |c|
-        b.fmt(" --host={s}", .{c.triple})
-    else
-        "";
-    const bootstrap_script = b.fmt(
-        \\srcdir="$(realpath "$1")"
-        \\mkdir -p "$2"
-        \\prefix="$(realpath "$2")"
-        \\zlib_prefix="$(realpath "$3")"
-        \\mbedtls_prefix="$(realpath "$4")"
-        \\zstd_prefix="$(realpath "$5")"
-        \\tmpdir="$(mktemp -d)"
-        \\cleanup() {{
-        \\  rm -rf "$tmpdir"
-        \\}}
-        \\trap cleanup EXIT INT TERM
-        \\mkdir -p "$prefix"
-        \\log="$prefix/.mere-build.log"
-        \\: > "$log"
-        \\run_logged() {{
-        \\  "$@" >>"$log" 2>&1 || {{
-        \\    status="$?"
-        \\    echo "vendor bootstrap failed, see $log" >&2
-        \\    tail -n 50 "$log" >&2 || true
-        \\    exit "$status"
-        \\  }}
-        \\}}
-        \\{s}
-        \\mkdir -p "$tmpdir/src"
-        \\run_logged cp -Rp "$srcdir/." "$tmpdir/src"
-        \\run_logged find "$tmpdir/src" -exec touch -r "$tmpdir/src" {{}} +
-        \\src="$tmpdir/src"
-        \\build="$tmpdir/build"
-        \\mkdir -p "$build"
-        \\cd "$build"
-        \\
-        \\set -- "$src/configure" \
-        \\  --prefix="$prefix" \
-        \\  --libdir="$prefix/lib"{s} \
-        \\  --disable-shared \
-        \\  --enable-static \
-        \\  --disable-ftp \
-        \\  --disable-ipfs \
-        \\  --disable-rtsp \
-        \\  --disable-alt-svc \
-        \\  --disable-hsts \
-        \\  --disable-ntlm \
-        \\  --disable-netrc \
-        \\  --disable-unix-sockets \
-        \\  --disable-websockets \
-        \\  --disable-cookies \
-        \\  --disable-dateparse \
-        \\  --disable-doh \
-        \\  --disable-dict \
-        \\  --disable-telnet \
-        \\  --disable-tftp \
-        \\  --disable-pop3 \
-        \\  --disable-imap \
-        \\  --disable-smb \
-        \\  --disable-smtp \
-        \\  --disable-gopher \
-        \\  --disable-mqtt \
-        \\  --disable-manual \
-        \\  --disable-docs \
-        \\  --without-libpsl \
-        \\  --without-nghttp2 \
-        \\  --without-nghttp3 \
-        \\  --without-ngtcp2 \
-        \\  --without-brotli \
-        \\  --without-libidn2 \
-        \\  --without-librtmp \
-        \\  --disable-ldap \
-        \\  --disable-ldaps \
-        \\  --with-mbedtls="$mbedtls_prefix" \
-        \\  --with-zlib="$zlib_prefix" \
-        \\  --with-zstd="$zstd_prefix" \
-        \\  CFLAGS=-Os\ -fPIC \
-        \\  CPPFLAGS=-D_GNU_SOURCE\ -I"$zlib_prefix/include"\ -I"$mbedtls_prefix/include"\ -I"$zstd_prefix/include" \
-        \\  LDFLAGS=-L"$zlib_prefix/lib"\ -L"$mbedtls_prefix/lib"\ -L"$zstd_prefix/lib"
-        \\run_logged "$@"
-        \\run_logged make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
-        \\run_logged make install
-    ,
-        .{
-            cross_env,
-            cross_host,
-        },
-    );
-    const bootstrap = b.addSystemCommand(&.{ "sh", "-ceu", bootstrap_script, "vendor-bootstrap-curl" });
-    bootstrap.addDirectoryArg(source_dir);
-    const prefix = bootstrap.addOutputDirectoryArg("curl");
-    bootstrap.addDirectoryArg(zlib.prefix);
-    bootstrap.addDirectoryArg(mbedtls.prefix);
-    bootstrap.addDirectoryArg(zstd.prefix);
 
     return .{
         .prefix = prefix,

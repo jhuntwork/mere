@@ -11,15 +11,7 @@
     },
     .dependencies = .{
         // Vendored C dependencies, fetched and verified by Zig's package
-        // manager instead of a hand-rolled curl+sha256sum shell script.
-        //
-        // mbedtls is deliberately NOT listed here and keeps the old
-        // curl+sha256sum fetch (see bootstrapMbedTls in build.zig): its
-        // CMakeLists.txt requires a git submodule (framework/) that a plain
-        // GitHub tag-archive tarball never includes (git archives never
-        // include submodule content); only its official release asset
-        // bundles it, and that host sends Content-Type/Content-Disposition
-        // headers Zig's fetcher rejects.
+        // manager.
         .zlib_ng = .{
             .url = "https://github.com/zlib-ng/zlib-ng/archive/refs/tags/2.2.5.tar.gz",
             .hash = "N-V-__8AAM_abQARVOuSWYyopJIgTFhIR_mCG1ZS6XAVi2lO",
@@ -39,10 +31,6 @@
         .libarchive = .{
             .url = "https://github.com/libarchive/libarchive/releases/download/v3.8.2/libarchive-3.8.2.tar.xz",
             .hash = "N-V-__8AALc-bAEzm3IpQbUTxS7yL3BMvh1aUmSaGYnK-bv1",
-        },
-        .curl = .{
-            .url = "https://curl.se/download/curl-8.19.0.tar.xz",
-            .hash = "N-V-__8AAM-tPgFSsje3FI7iURLjDLSOquhtONinvYZp3AHh",
         },
         .sqlite = .{
             .url = "https://www.sqlite.org/2026/sqlite-autoconf-3510300.tar.gz",
