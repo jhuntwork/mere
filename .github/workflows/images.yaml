@@ -96,7 +96,7 @@ jobs:
           build --tag "$ci" -f ci.Dockerfile --build-arg "BASE_IMAGE=$base"
           docker run --rm -e VERSION "$ci" sh -ec '
             test "$(mere --version)" = "mere $VERSION"
-            test "$(zig version)" = "0.16.0"
+            test "$(zig version)" = "0.17.1"
             cmake --version
             curl --fail --silent --show-error --max-time 30 https://pkgs.merelinux.org/config.kdl >/dev/null
           '
