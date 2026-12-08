@@ -3,6 +3,7 @@ const Context = @import("mere.zig").Context;
 const generation = @import("generation.zig");
 const errors = @import("errors.zig");
 const path = @import("path.zig");
+const path_safety = @import("path_safety.zig");
 const version = @import("version.zig");
 
 /// Template handling error set
@@ -23,12 +24,17 @@ pub const TemplateEntry = struct {
     etc_path: []const u8,
     package_name: []const u8,
     state: TemplateState,
+    source_link: ?[]const u8,
+    live_kind: ?std.Io.File.Kind,
+    live_link: ?[]const u8,
 
     pub fn deinit(self: *TemplateEntry, allocator: std.mem.Allocator) void {
         allocator.free(self.relative_path);
         allocator.free(self.source_path);
         allocator.free(self.etc_path);
         allocator.free(self.package_name);
+        if (self.source_link) |target| allocator.free(target);
+        if (self.live_link) |target| allocator.free(target);
     }
 };
 
@@ -115,7 +121,7 @@ const TemplateSource = struct {
 fn mapStoreLockError(err: anyerror) EtcError {
     return switch (err) {
         error.OutOfMemory => EtcError.OutOfMemory,
-        error.PermissionDenied => EtcError.PermissionDenied,
+        error.PermissionDenied, error.AccessDenied => EtcError.PermissionDenied,
         else => EtcError.FileSystem,
     };
 }
@@ -140,7 +146,7 @@ fn processTemplatesLocked(
     const allocator = ctx.allocator;
     var result = TemplateResult.init(allocator);
     errdefer {
-        rollbackCreatedFilesLocked(ctx, &result) catch {};
+        rollbackCreatedFilesLocked(ctx, etc_dir, &result) catch {};
         result.deinit();
     }
 
@@ -150,18 +156,24 @@ fn processTemplatesLocked(
     for (status.entries.items) |entry| {
         switch (entry.state) {
             .missing => {
-                try copyTemplate(ctx, entry.source_path, entry.etc_path);
-                const created_copy = allocator.dupe(u8, entry.etc_path) catch return EtcError.OutOfMemory;
+                try result.created_paths.ensureUnusedCapacity(allocator, 1);
+                const created_copy = try allocator.dupe(u8, entry.relative_path);
                 errdefer allocator.free(created_copy);
-                result.created_paths.append(allocator, created_copy) catch return EtcError.OutOfMemory;
+                const created = try createMissingTemplate(ctx, etc_dir, entry);
+                if (created) {
+                    result.created_paths.appendAssumeCapacity(created_copy);
+                    result.copied += 1;
+                } else {
+                    allocator.free(created_copy);
+                    result.differing += 1;
+                }
             },
             .identical, .different => {},
         }
     }
 
-    result.copied = status.missing;
     result.skipped = status.identical;
-    result.differing = status.differing;
+    result.differing += status.differing;
 
     return result;
 }
@@ -247,23 +259,25 @@ pub fn lookupActiveTemplate(ctx: *Context, raw_path: []const u8) ActiveLookupErr
 
 /// Remove files created during template processing, in reverse order. The
 /// public operation owns the process-wide store lock.
-pub fn rollbackCreatedFiles(ctx: *Context, result: *const TemplateResult) EtcError!void {
+pub fn rollbackCreatedFiles(ctx: *Context, etc_dir: []const u8, result: *const TemplateResult) EtcError!void {
     ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
     defer ctx.releaseStoreLock();
-    return rollbackCreatedFilesLocked(ctx, result);
+    return rollbackCreatedFilesLocked(ctx, etc_dir, result);
 }
 
-fn rollbackCreatedFilesLocked(ctx: *Context, result: *const TemplateResult) EtcError!void {
+fn rollbackCreatedFilesLocked(ctx: *Context, etc_dir: []const u8, result: *const TemplateResult) EtcError!void {
     var idx = result.created_paths.items.len;
     while (idx > 0) {
         idx -= 1;
-        const created_path = result.created_paths.items[idx];
-        std.Io.Dir.deleteFileAbsolute(path.currentIo(), created_path) catch |err| {
-            switch (err) {
-                error.FileNotFound => {},
-                error.AccessDenied => return ctx.fail(EtcError.PermissionDenied, created_path, "permission denied cleaning up /etc activation file"),
-                else => return ctx.fail(EtcError.FileSystem, created_path, "failed cleaning up /etc activation file"),
-            }
+        const relative_path = result.created_paths.items[idx];
+        var parent = openEtcParent(etc_dir, relative_path, false) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.SymLinkLoop => continue,
+            else => return ctx.fail(mapStoreLockError(err), relative_path, "failed to open /etc activation parent for cleanup"),
+        };
+        defer parent.close(path.currentIo());
+        parent.deleteFile(path.currentIo(), std.fs.path.basename(relative_path)) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return ctx.fail(mapStoreLockError(err), relative_path, "failed cleaning up /etc activation entry"),
         };
     }
 }
@@ -343,11 +357,9 @@ fn walkTemplates(
             };
             defer subdir.close(path.currentIo());
             try walkTemplates(ctx, subdir, template_root, entry_rel_path, package_name, etc_dir, seen_paths, status);
-        } else if (e.kind == .file) {
-            // Process this template file
-            try processTemplateFile(ctx, template_root, entry_rel_path, package_name, etc_dir, seen_paths, status);
+        } else if (e.kind == .file or e.kind == .sym_link) {
+            try processTemplateFile(ctx, template_root, entry_rel_path, e.kind, package_name, etc_dir, seen_paths, status);
         }
-        // Skip symlinks and other types in templates
     }
 }
 
@@ -356,6 +368,7 @@ fn processTemplateFile(
     ctx: *Context,
     template_root: []const u8,
     relative_path: []const u8,
+    kind: std.Io.File.Kind,
     package_name: []const u8,
     etc_dir: []const u8,
     seen_paths: *std.StringHashMap(TemplateSource),
@@ -386,26 +399,22 @@ fn processTemplateFile(
     const src_path = std.fs.path.join(allocator, &.{ template_root, relative_path }) catch {
         return EtcError.OutOfMemory;
     };
-    defer allocator.free(src_path);
+    errdefer allocator.free(src_path);
 
     const dest_path = std.fs.path.join(allocator, &.{ etc_dir, relative_path }) catch {
         return EtcError.OutOfMemory;
     };
-    defer allocator.free(dest_path);
+    errdefer allocator.free(dest_path);
 
-    // Check if destination exists
-    const dest_exists = blk: {
-        std.Io.Dir.accessAbsolute(path.currentIo(), dest_path, .{}) catch |err| {
-            if (err == error.FileNotFound) break :blk false;
-            if (err == error.AccessDenied) return EtcError.PermissionDenied;
-            return EtcError.FileSystem;
-        };
-        break :blk true;
-    };
-
-    const state: TemplateState = if (!dest_exists)
+    const source_link = if (kind == .sym_link) try readTemplateLink(ctx, template_root, src_path) else null;
+    errdefer if (source_link) |target| allocator.free(target);
+    const live = try inspectLiveTemplate(ctx, etc_dir, relative_path);
+    errdefer if (live.link) |target| allocator.free(target);
+    const state: TemplateState = if (live.kind == null)
         .missing
-    else if (try filesIdentical(ctx, src_path, dest_path))
+    else if (source_link) |target|
+        (if (live.link != null and std.mem.eql(u8, target, live.link.?)) .identical else .different)
+    else if (live.kind.? == .file and try filesIdentical(ctx, src_path, dest_path))
         .identical
     else
         .different;
@@ -416,41 +425,57 @@ fn processTemplateFile(
         .different => status.differing += 1,
     }
 
-    status.entries.append(allocator, .{
-        .relative_path = allocator.dupe(u8, relative_path) catch return EtcError.OutOfMemory,
-        .source_path = allocator.dupe(u8, src_path) catch return EtcError.OutOfMemory,
-        .etc_path = allocator.dupe(u8, dest_path) catch return EtcError.OutOfMemory,
-        .package_name = allocator.dupe(u8, package_name) catch return EtcError.OutOfMemory,
+    const owned_relative = try allocator.dupe(u8, relative_path);
+    errdefer allocator.free(owned_relative);
+    const owned_package = try allocator.dupe(u8, package_name);
+    errdefer allocator.free(owned_package);
+    try status.entries.append(allocator, .{
+        .relative_path = owned_relative,
+        .source_path = src_path,
+        .etc_path = dest_path,
+        .package_name = owned_package,
         .state = state,
-    }) catch return EtcError.OutOfMemory;
+        .source_link = source_link,
+        .live_kind = live.kind,
+        .live_link = live.link,
+    });
 }
 
 /// Apply one active template. The public operation owns the process-wide
 /// store lock.
-pub fn applyTemplate(ctx: *Context, source_path: []const u8, dest_path: []const u8) EtcError!void {
+pub fn applyTemplate(ctx: *Context, entry: *const TemplateEntry) EtcError!void {
     ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
     defer ctx.releaseStoreLock();
-    return applyTemplateLocked(ctx, source_path, dest_path);
+    const etc_dir = try std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "etc" });
+    defer ctx.allocator.free(etc_dir);
+    return applyTemplateLocked(ctx, etc_dir, entry.relative_path, entry.source_path, entry.source_link);
 }
 
-fn applyTemplateLocked(ctx: *Context, source_path: []const u8, dest_path: []const u8) EtcError!void {
-    const allocator = ctx.allocator;
-    const old_path = std.fmt.allocPrint(allocator, "{s}.old", .{dest_path}) catch {
-        return EtcError.OutOfMemory;
+fn applyTemplateLocked(ctx: *Context, etc_dir: []const u8, relative_path: []const u8, source_path: []const u8, source_link: ?[]const u8) EtcError!void {
+    const io = path.currentIo();
+    var parent = openEtcParent(etc_dir, relative_path, true) catch |err|
+        return ctx.fail(mapStoreLockError(err), relative_path, "failed to open /etc parent directory");
+    defer parent.close(io);
+    const name = std.fs.path.basename(relative_path);
+    const old_name = try std.fmt.allocPrint(ctx.allocator, "{s}.old", .{name});
+    defer ctx.allocator.free(old_name);
+
+    const live_stat: ?std.Io.File.Stat = parent.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return ctx.fail(mapStoreLockError(err), relative_path, "failed to inspect /etc entry"),
     };
-    defer allocator.free(old_path);
-
-    if (std.Io.Dir.accessAbsolute(path.currentIo(), dest_path, .{})) |_| {
-        std.Io.Dir.renameAbsolute(dest_path, old_path, path.currentIo()) catch |err| {
-            ctx.setDiagnosticContext(dest_path, "failed to back up existing /etc file");
-            return switch (err) {
-                error.AccessDenied => EtcError.PermissionDenied,
-                else => EtcError.FileSystem,
-            };
-        };
-    } else |_| {}
-
-    try copyTemplate(ctx, source_path, dest_path);
+    if (live_stat) |stat| {
+        if (stat.kind != .file and stat.kind != .sym_link) {
+            return ctx.fail(EtcError.FileSystem, relative_path, "refusing to replace a non-file /etc entry");
+        }
+        parent.rename(name, parent, old_name, io) catch |err|
+            return ctx.fail(mapStoreLockError(err), relative_path, "failed to back up existing /etc entry");
+    }
+    errdefer if (live_stat != null) {
+        parent.renamePreserve(old_name, parent, name, io) catch {};
+    };
+    installTemplate(parent, name, source_path, source_link) catch |err|
+        return ctx.fail(mapStoreLockError(err), relative_path, "failed to install active /etc default");
 }
 
 fn buildSortedPackageOrder(
@@ -550,29 +575,97 @@ fn lessThanTemplateEntry(_: void, a: TemplateEntry, b: TemplateEntry) bool {
     return std.mem.lessThan(u8, a.etc_path, b.etc_path);
 }
 
-/// Copy a template file to destination, creating parent directories as needed.
-fn copyTemplate(ctx: *Context, src_path: []const u8, dest_path: []const u8) EtcError!void {
-    // Ensure parent directory exists
-    if (std.fs.path.dirnamePosix(dest_path)) |parent| {
-        var dir = path.makePathAndOpenDir(parent) catch |err| {
-            ctx.setDiagnosticContext(parent, "failed to create /etc parent directory");
-            return switch (err) {
-                error.AccessDenied => EtcError.PermissionDenied,
-                else => EtcError.FileSystem,
-            };
+/// Do not traverse an administrator symlink in a destination parent, even
+/// when operating on an alternate root. Return a handle for leaf operations.
+fn openEtcParent(etc_dir: []const u8, relative_path: []const u8, create: bool) !std.Io.Dir {
+    const io = path.currentIo();
+    const opts: std.Io.Dir.OpenOptions = .{ .follow_symlinks = false };
+    var current = std.Io.Dir.openDirAbsolute(io, etc_dir, opts) catch |err| blk: {
+        if (!create or err != error.FileNotFound) return err;
+        std.Io.Dir.createDirAbsolute(io, etc_dir, .default_dir) catch |mk_err| {
+            if (mk_err != error.PathAlreadyExists) return mk_err;
         };
-        dir.close(path.currentIo());
-    }
-
-    // Copy the file
-    path.copyFile(src_path, dest_path) catch |err| {
-        ctx.setDiagnosticContext(dest_path, "failed to copy /etc template");
-        return switch (err) {
-            error.FileNotFound => EtcError.FileSystem,
-            error.AccessDenied => EtcError.PermissionDenied,
-            else => EtcError.FileSystem,
-        };
+        break :blk try std.Io.Dir.openDirAbsolute(io, etc_dir, opts);
     };
+    errdefer current.close(io);
+    var components = std.mem.tokenizeScalar(u8, std.fs.path.dirname(relative_path) orelse "", '/');
+    while (components.next()) |component| {
+        if (std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return error.InvalidInput;
+        const next = current.openDir(io, component, opts) catch |err| blk: {
+            if (!create or err != error.FileNotFound) return err;
+            current.createDir(io, component, .default_dir) catch |mk_err| {
+                if (mk_err != error.PathAlreadyExists) return mk_err;
+            };
+            break :blk try current.openDir(io, component, opts);
+        };
+        current.close(io);
+        current = next;
+    }
+    return current;
+}
+
+const LiveTemplate = struct {
+    kind: ?std.Io.File.Kind = null,
+    link: ?[]const u8 = null,
+};
+
+fn inspectLiveTemplate(ctx: *Context, etc_dir: []const u8, relative_path: []const u8) EtcError!LiveTemplate {
+    const io = path.currentIo();
+    var parent = openEtcParent(etc_dir, relative_path, false) catch |err| switch (err) {
+        error.FileNotFound => return .{},
+        error.SymLinkLoop, error.NotDir => return .{ .kind = .unknown },
+        else => return ctx.fail(mapStoreLockError(err), relative_path, "failed to open /etc parent directory"),
+    };
+    defer parent.close(io);
+    const name = std.fs.path.basename(relative_path);
+    const stat = parent.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return .{},
+        else => return ctx.fail(mapStoreLockError(err), relative_path, "failed to inspect /etc entry"),
+    };
+    if (stat.kind != .sym_link) return .{ .kind = stat.kind };
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = parent.readLink(io, name, &buf) catch |err|
+        return ctx.fail(mapStoreLockError(err), relative_path, "failed to read /etc symlink");
+    return .{ .kind = .sym_link, .link = try ctx.allocator.dupe(u8, buf[0..len]) };
+}
+
+fn readTemplateLink(ctx: *Context, template_root: []const u8, source: []const u8) EtcError![]const u8 {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = std.Io.Dir.readLinkAbsolute(path.currentIo(), source, &buf) catch |err|
+        return ctx.fail(mapStoreLockError(err), source, "failed to read template symlink");
+    const target = buf[0..len];
+    if (std.fs.path.isAbsolute(target)) {
+        return ctx.fail(EtcError.FileSystem, source, "template symlink target must be relative");
+    }
+    // etc-defaults is at the same depth in the package as /etc is in the
+    // system root. A package-contained relative target can be copied verbatim.
+    const store_root = std.fs.path.dirname(template_root) orelse return EtcError.FileSystem;
+    const resolved = path_safety.resolveWithinBoundary(ctx.allocator, source, store_root) catch |err|
+        return ctx.fail(mapStoreLockError(err), source, "template symlink must stay within the package");
+    ctx.allocator.free(resolved.path);
+    return ctx.allocator.dupe(u8, target);
+}
+
+fn installTemplate(parent: std.Io.Dir, name: []const u8, source: []const u8, link: ?[]const u8) !void {
+    const io = path.currentIo();
+    if (link) |target| {
+        try parent.symLink(io, target, name, .{});
+    } else {
+        try std.Io.Dir.cwd().copyFile(source, parent, name, io, .{ .replace = false });
+    }
+}
+
+fn createMissingTemplate(ctx: *Context, etc_dir: []const u8, entry: TemplateEntry) EtcError!bool {
+    var parent = openEtcParent(etc_dir, entry.relative_path, true) catch |err| switch (err) {
+        error.SymLinkLoop, error.NotDir => return false,
+        else => return ctx.fail(mapStoreLockError(err), entry.etc_path, "failed to open /etc parent directory"),
+    };
+    defer parent.close(path.currentIo());
+    installTemplate(parent, std.fs.path.basename(entry.relative_path), entry.source_path, entry.source_link) catch |err| switch (err) {
+        error.PathAlreadyExists => return false,
+        else => return ctx.fail(mapStoreLockError(err), entry.etc_path, "failed to install /etc default"),
+    };
+    return true;
 }
 
 /// Check if two files have identical contents.
@@ -879,6 +972,102 @@ test "processTemplates detects duplicate template paths" {
     // Process templates should fail with DuplicateTemplate
     const result = processTemplates(&test_env.ctx, &manifest, etc_dir);
     try std.testing.expectError(EtcError.DuplicateTemplate, result);
+
+    try std.Io.Dir.deleteFileAbsolute(path.currentIo(), template_file2);
+    try std.Io.Dir.cwd().symLink(path.currentIo(), "other.conf", template_file2, .{});
+    try std.testing.expectError(EtcError.DuplicateTemplate, processTemplates(&test_env.ctx, &manifest, etc_dir));
+}
+
+test "system activation seeds symlink defaults without taking ownership of /etc" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const allocator = env.ctx.allocator;
+    const io = path.currentIo();
+    var root = try path.openExistingDir(env.path);
+    defer root.close(io);
+    try root.createDirPath(io, "package/etc-defaults/ssl");
+    try root.createDirPath(io, "package/usr/share");
+    try root.createDirPath(io, "usr/share");
+    try root.createDirPath(io, "etc/ssl");
+    const target = "../../usr/share/bundle.pem";
+    try root.symLink(io, target, "package/etc-defaults/ssl/cert.pem", .{});
+    try root.symLink(io, target, "package/etc-defaults/ssl/occupied.pem", .{});
+    try root.writeFile(io, .{ .sub_path = "package/etc-defaults/ssl/regular.pem", .data = "default" });
+    try root.writeFile(io, .{ .sub_path = "package/usr/share/bundle.pem", .data = "packaged" });
+    try root.writeFile(io, .{ .sub_path = "usr/share/bundle.pem", .data = "projected" });
+    try root.writeFile(io, .{ .sub_path = "etc/ssl/occupied.pem", .data = "custom" });
+    try root.symLink(io, "missing.pem", "etc/ssl/regular.pem", .{});
+
+    const store = try std.fs.path.join(allocator, &.{ env.path, "package" });
+    defer allocator.free(store);
+    const etc_dir = try std.fs.path.join(allocator, &.{ env.path, "etc" });
+    defer allocator.free(etc_dir);
+    var manifest = generation.GenerationManifest.init(allocator, 1);
+    defer manifest.deinit();
+    try manifest.addPackage("sample", "1", 1, "x86_64", store, "unused");
+
+    var initial = try processTemplates(&env.ctx, &manifest, etc_dir);
+    defer initial.deinit();
+    try std.testing.expectEqual(@as(usize, 1), initial.copied);
+    try std.testing.expectEqual(@as(usize, 2), initial.differing);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(target, buf[0..try root.readLink(io, "etc/ssl/cert.pem", &buf)]);
+    const content = try root.readFileAlloc(io, "etc/ssl/cert.pem", allocator, .limited(1024));
+    defer allocator.free(content);
+    try std.testing.expectEqualStrings("projected", content);
+    try std.testing.expectEqualStrings("missing.pem", buf[0..try root.readLink(io, "etc/ssl/regular.pem", &buf)]);
+    const custom = try root.readFileAlloc(io, "etc/ssl/occupied.pem", allocator, .limited(1024));
+    defer allocator.free(custom);
+    try std.testing.expectEqualStrings("custom", custom);
+
+    // Roll back a failed activation's newly created link, then retry.
+    try rollbackCreatedFiles(&env.ctx, etc_dir, &initial);
+    try std.testing.expectError(error.FileNotFound, root.readLink(io, "etc/ssl/cert.pem", &buf));
+    var retry = try processTemplates(&env.ctx, &manifest, etc_dir);
+    defer retry.deinit();
+    try std.testing.expectEqual(@as(usize, 1), retry.copied);
+    var unchanged = try processTemplates(&env.ctx, &manifest, etc_dir);
+    defer unchanged.deinit();
+    try std.testing.expectEqual(@as(usize, 1), unchanged.skipped);
+
+    try root.deleteFile(io, "etc/ssl/cert.pem");
+    try root.symLink(io, "admin-missing.pem", "etc/ssl/cert.pem", .{});
+    var overridden = try processTemplates(&env.ctx, &manifest, etc_dir);
+    defer overridden.deinit();
+    try std.testing.expectEqual(@as(usize, 0), overridden.copied);
+    try std.testing.expectEqualStrings("admin-missing.pem", buf[0..try root.readLink(io, "etc/ssl/cert.pem", &buf)]);
+    try applyTemplateLocked(&env.ctx, etc_dir, "ssl/cert.pem", "", target);
+    try std.testing.expectEqualStrings("admin-missing.pem", buf[0..try root.readLink(io, "etc/ssl/cert.pem.old", &buf)]);
+    try std.testing.expectEqualStrings(target, buf[0..try root.readLink(io, "etc/ssl/cert.pem", &buf)]);
+
+    // A removed link is recreated only when its owning package is active.
+    try root.deleteFile(io, "etc/ssl/cert.pem");
+    var empty_manifest = generation.GenerationManifest.init(allocator, 2);
+    defer empty_manifest.deinit();
+    var uninstalled = try processTemplates(&env.ctx, &empty_manifest, etc_dir);
+    defer uninstalled.deinit();
+    try std.testing.expectEqual(@as(usize, 0), uninstalled.copied);
+    try std.testing.expectError(error.FileNotFound, root.readLink(io, "etc/ssl/cert.pem", &buf));
+    var restored = try processTemplates(&env.ctx, &manifest, etc_dir);
+    defer restored.deinit();
+    try std.testing.expectEqual(@as(usize, 1), restored.copied);
+
+    // Do not create links or files through a symlink in a live parent.
+    try root.rename("etc/ssl", root, "etc/original-ssl", io);
+    try root.createDir(io, "outside", .default_dir);
+    try root.symLink(io, "../outside", "etc/ssl", .{});
+    var blocked = try processTemplates(&env.ctx, &manifest, etc_dir);
+    defer blocked.deinit();
+    try std.testing.expectEqual(@as(usize, 0), blocked.copied);
+    try std.testing.expectEqual(@as(usize, 3), blocked.differing);
+    try std.testing.expectError(error.FileNotFound, root.statFile(io, "outside/cert.pem", .{ .follow_symlinks = false }));
+
+    try root.symLink(io, "../../../outside", "package/etc-defaults/ssl/bad.pem", .{});
+    try std.testing.expectError(error.FileSystem, processTemplates(&env.ctx, &manifest, etc_dir));
 }
 
 test "applyTemplate backs up and replaces" {
@@ -905,7 +1094,7 @@ test "applyTemplate backs up and replaces" {
     fn_.close(path.currentIo());
 
     // Apply
-    try applyTemplate(&test_env.ctx, new_file, original);
+    try applyTemplateLocked(&test_env.ctx, test_env.path, "config.conf", new_file, null);
 
     // Verify original now has new content
     const content = try std.Io.Dir.readFileAlloc(std.Io.Dir.cwd(), path.currentIo(), original, allocator, .limited(1024));
