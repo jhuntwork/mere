@@ -1,4 +1,5 @@
 const std = @import("std");
+const Translator = @import("translate_c").Translator;
 
 const VendorDep = enum {
     zlib,
@@ -204,6 +205,8 @@ pub fn build(b: *std.Build) void {
     });
     addVendoredIncludePaths(mere_module, b, vendored);
     mere_module.addCMacro("_GNU_SOURCE", "1");
+    const c_modules = translateCHeaders(b, target, optimize, vendored);
+    addCImports(mere_module, c_modules);
 
     const sqlite_lib = createSqliteLibrary(b, target, optimize, vendored.sqlite);
     const ckdl_lib = createCkdlLibrary(b, target, optimize, vendored.ckdl);
@@ -215,9 +218,9 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/cli/main.zig"),
             .target = target,
             .optimize = optimize,
-            .omit_frame_pointer = if (optimize != .Debug) true else null,
-            .unwind_tables = if (optimize != .Debug) .none else null,
-            .strip = if (optimize != .Debug) true else null,
+            .omit_frame_pointer = if (optimize != .debug) true else null,
+            .unwind_tables = if (optimize != .debug) .none else null,
+            .strip = if (optimize != .debug) true else null,
         }),
     });
     linkSystemLibraries(mere);
@@ -318,14 +321,14 @@ pub fn build(b: *std.Build) void {
 
     // Main test step uses all_tests.zig to run each test exactly once
     const test_step = b.step("test", "Run all tests");
-    const all_tests_run = createTestStep(b, .{ .name = "all", .path = "src/all_tests.zig" }, target, optimize, sqlite_lib, ckdl_lib, vendored, mere_module, zon_module);
+    const all_tests_run = createTestStep(b, .{ .name = "all", .path = "src/all_tests.zig" }, target, optimize, sqlite_lib, ckdl_lib, vendored, c_modules, mere_module, zon_module);
     test_step.dependOn(&all_tests_run.step);
 
     // Individual test steps for running specific module tests. Files under
     // src/cli/ import the library as the "mere" module, so all_tests.zig
     // cannot reach them; the main step runs those roots separately.
     for (test_modules) |test_module| {
-        const run_test = createTestStep(b, test_module, target, optimize, sqlite_lib, ckdl_lib, vendored, mere_module, zon_module);
+        const run_test = createTestStep(b, test_module, target, optimize, sqlite_lib, ckdl_lib, vendored, c_modules, mere_module, zon_module);
         if (std.mem.startsWith(u8, test_module.path, "src/cli/")) {
             test_step.dependOn(&run_test.step);
         }
@@ -346,10 +349,11 @@ fn createTestStep(
     b: *std.Build,
     test_module: TestModule,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     sqlite_lib: *std.Build.Step.Compile,
     ckdl_lib: *std.Build.Step.Compile,
     deps: VendoredDeps,
+    c_modules: CModules,
     mere_module: *std.Build.Module,
     zon_module: *std.Build.Module,
 ) *std.Build.Step.Run {
@@ -371,6 +375,7 @@ fn createTestStep(
             // "../types.zig").
             mod.addImport("mere", mere_module);
             mod.addImport("build_zon", zon_module);
+            addCImports(mod, c_modules);
             break :blk mod;
         },
         .filters = test_module.filters,
@@ -394,6 +399,83 @@ fn createTestStep(
     test_step.dependOn(&run_test.step);
 
     return run_test;
+}
+
+/// C headers translated to Zig modules, one per library. Zig 0.17 removed
+/// `@cImport`; each source file now imports its module by name, and the
+/// translation gets the same define and include paths the module had.
+const CModules = struct {
+    sqlite: *std.Build.Module,
+    curl: *std.Build.Module,
+    archive: *std.Build.Module,
+    zstd: *std.Build.Module,
+    sodium: *std.Build.Module,
+    fnmatch: *std.Build.Module,
+    linux: *std.Build.Module,
+};
+
+fn translateCHeaders(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    deps: VendoredDeps,
+) CModules {
+    const dep = b.dependency("translate_c", .{});
+    return .{
+        .sqlite = translateCHeader(b, dep, target, optimize, deps, "c_sqlite", &.{"sqlite3.h"}),
+        .curl = translateCHeader(b, dep, target, optimize, deps, "c_curl", &.{"curl/curl.h"}),
+        .archive = translateCHeader(b, dep, target, optimize, deps, "c_archive", &.{ "archive.h", "archive_entry.h" }),
+        .zstd = translateCHeader(b, dep, target, optimize, deps, "c_zstd", &.{"zstd.h"}),
+        .sodium = translateCHeader(b, dep, target, optimize, deps, "c_sodium", &.{"sodium.h"}),
+        .fnmatch = translateCHeader(b, dep, target, optimize, deps, "c_fnmatch", &.{"fnmatch.h"}),
+        .linux = translateCHeader(b, dep, target, optimize, deps, "c_linux", &.{
+            "sched.h",         "fcntl.h",    "unistd.h",    "poll.h",
+            "sys/mount.h",     "sys/stat.h", "sys/types.h", "sys/wait.h",
+            "errno.h",         "string.h",   "stddef.h",    "stdlib.h",
+            "sys/sysmacros.h",
+        }),
+    };
+}
+
+fn translateCHeader(
+    b: *std.Build,
+    dep: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    deps: VendoredDeps,
+    name: []const u8,
+    headers: []const []const u8,
+) *std.Build.Module {
+    var source: std.ArrayList(u8) = .empty;
+    source.appendSlice(b.allocator, "#define _GNU_SOURCE 1\n") catch @panic("OOM");
+    for (headers) |header| {
+        source.print(b.allocator, "#include <{s}>\n", .{header}) catch @panic("OOM");
+    }
+    const translator: Translator = .init(dep, .{
+        .name = name,
+        .c_source_file = b.addWriteFiles().add(b.fmt("{s}.h", .{name}), source.items),
+        .target = target,
+        .optimize = optimize,
+    });
+    translator.addIncludePath(deps.zlib.include_dir);
+    translator.addIncludePath(deps.curl.include_dir);
+    translator.addIncludePath(deps.libsodium.include_dir);
+    translator.addIncludePath(deps.zstd.include_dir);
+    translator.addIncludePath(deps.lzma.include_dir);
+    translator.addIncludePath(deps.bzip2.include_dir);
+    translator.addIncludePath(deps.libarchive.include_dir);
+    translator.addIncludePath(deps.sqlite.root);
+    return translator.mod;
+}
+
+fn addCImports(mod: *std.Build.Module, c_modules: CModules) void {
+    mod.addImport("c_sqlite", c_modules.sqlite);
+    mod.addImport("c_curl", c_modules.curl);
+    mod.addImport("c_archive", c_modules.archive);
+    mod.addImport("c_zstd", c_modules.zstd);
+    mod.addImport("c_sodium", c_modules.sodium);
+    mod.addImport("c_fnmatch", c_modules.fnmatch);
+    mod.addImport("c_linux", c_modules.linux);
 }
 
 fn addVendoredIncludePaths(target: *std.Build.Module, b: *std.Build, deps: VendoredDeps) void {
@@ -429,7 +511,7 @@ fn addVendoredObjectFiles(
 fn createSqliteLibrary(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     sqlite: SourceTree,
 ) *std.Build.Step.Compile {
     const sqlite_module = b.createModule(.{
@@ -454,7 +536,7 @@ fn createSqliteLibrary(
 fn createCkdlLibrary(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     ckdl: SourceTree,
 ) *std.Build.Step.Compile {
     const ckdl_module = b.createModule(.{
@@ -532,8 +614,9 @@ fn bootstrapCMakePrefix(b: *std.Build, spec: CMakeBootstrap) BootstrappedPrefix 
     else
         b.fmt("/{s}", .{source_subdir});
     const bootstrap_script = b.fmt(
-        \\srcdir="$1"
-        \\prefix="$2"
+        \\srcdir="$(realpath "$1")"
+        \\mkdir -p "$2"
+        \\prefix="$(realpath "$2")"
         \\{s}
         \\tmpdir="$(mktemp -d)"
         \\cleanup() {{
@@ -600,8 +683,9 @@ fn bootstrapAutotoolsPrefix(b: *std.Build, spec: AutotoolsBootstrap) Bootstrappe
     else
         "";
     const bootstrap_script = b.fmt(
-        \\srcdir="$1"
-        \\prefix="$2"
+        \\srcdir="$(realpath "$1")"
+        \\mkdir -p "$2"
+        \\prefix="$(realpath "$2")"
         \\tmpdir="$(mktemp -d)"
         \\cleanup() {{
         \\  rm -rf "$tmpdir"
@@ -743,8 +827,9 @@ fn bootstrapMbedTls(b: *std.Build, cross: ?CrossToolchain) BootstrappedPrefix {
         "-DUSE_SHARED_MBEDTLS_LIBRARY=OFF",
     });
     const bootstrap_script = b.fmt(
-        \\tarball="$1"
-        \\prefix="$2"
+        \\tarball="$(realpath "$1")"
+        \\mkdir -p "$2"
+        \\prefix="$(realpath "$2")"
         \\{s}
         \\tmpdir="$(mktemp -d)"
         \\cleanup() {{
@@ -865,8 +950,9 @@ fn bootstrapLibsodium(b: *std.Build, cross: ?CrossToolchain) BootstrappedPrefix 
     else
         "";
     const bootstrap_script = b.fmt(
-        \\tarball="$1"
-        \\prefix="$2"
+        \\tarball="$(realpath "$1")"
+        \\mkdir -p "$2"
+        \\prefix="$(realpath "$2")"
         \\tmpdir="$(mktemp -d)"
         \\cleanup() {{
         \\  rm -rf "$tmpdir"
@@ -956,8 +1042,9 @@ fn bootstrapBzip2(b: *std.Build, cross: ?CrossToolchain) BootstrappedPrefix {
     const ar = if (cross) |c| c.ar else "ar";
     const ranlib = if (cross) |c| c.ranlib else "ranlib";
     const bootstrap_script = b.fmt(
-        \\srcdir="$1"
-        \\prefix="$2"
+        \\srcdir="$(realpath "$1")"
+        \\mkdir -p "$2"
+        \\prefix="$(realpath "$2")"
         \\tmpdir="$(mktemp -d)"
         \\cleanup() {{
         \\  rm -rf "$tmpdir"
@@ -1030,8 +1117,9 @@ fn bootstrapLibarchive(
     else
         "";
     const bootstrap_script = b.fmt(
-        \\srcdir="$1"
-        \\prefix="$2"
+        \\srcdir="$(realpath "$1")"
+        \\mkdir -p "$2"
+        \\prefix="$(realpath "$2")"
         \\zlib_prefix="$(realpath "$3")"
         \\bzip2_prefix="$(realpath "$4")"
         \\zstd_prefix="$(realpath "$5")"
@@ -1132,8 +1220,9 @@ fn bootstrapCurl(
     else
         "";
     const bootstrap_script = b.fmt(
-        \\srcdir="$1"
-        \\prefix="$2"
+        \\srcdir="$(realpath "$1")"
+        \\mkdir -p "$2"
+        \\prefix="$(realpath "$2")"
         \\zlib_prefix="$(realpath "$3")"
         \\mbedtls_prefix="$(realpath "$4")"
         \\zstd_prefix="$(realpath "$5")"

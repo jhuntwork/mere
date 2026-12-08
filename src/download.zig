@@ -6,9 +6,7 @@ const hash_mod = @import("hash.zig");
 const errors = @import("errors.zig");
 const ui = mere.ui;
 const emit = mere.ui.emit;
-const c = @cImport({
-    @cInclude("curl/curl.h");
-});
+const c = @import("c_curl");
 
 const default_timeout: u32 = 30;
 const max_parallel_downloads: usize = 3;

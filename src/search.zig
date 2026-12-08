@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const builtin = @import("builtin");
 const mere = @import("mere.zig");
 const repo_sources = @import("repo_sources.zig");
@@ -139,7 +140,7 @@ fn insertSearchTestPackage(ctx: *mere.Context, repo: *Repository, name: []const 
     pkg.arch = try ctx.allocator.dupe(u8, arch);
     pkg.signature = try ctx.allocator.dupe(u8, "sig");
     pkg.content_hash = try std.fmt.allocPrint(ctx.allocator, "hash-{s}-{s}", .{ name, arch });
-    pkg.archive_hash = try ctx.allocator.dupe(u8, "a" ** 64);
+    pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("a", 64));
     _ = try repo.db.insertPackageTransaction(&pkg, null);
 }
 

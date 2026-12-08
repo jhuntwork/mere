@@ -1,25 +1,12 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const errors = @import("errors.zig");
 const path_mod = @import("path.zig");
 const scratch = @import("scratch.zig");
 const Context = @import("mere.zig").Context;
 const posix = std.posix;
 
-const c = @cImport({
-    @cInclude("sched.h");
-    @cInclude("fcntl.h");
-    @cInclude("unistd.h");
-    @cInclude("poll.h");
-    @cInclude("sys/mount.h");
-    @cInclude("sys/stat.h");
-    @cInclude("sys/types.h");
-    @cInclude("sys/wait.h");
-    @cInclude("errno.h");
-    @cInclude("string.h");
-    @cInclude("stddef.h");
-    @cInclude("stdlib.h");
-    @cInclude("sys/sysmacros.h");
-});
+const c = @import("c_linux");
 
 const MS_RDONLY: c_ulong = 1;
 const MS_NOSUID: c_ulong = 2;
@@ -156,7 +143,7 @@ pub fn cloneHostEnvWithVar(
     while (it.next()) |entry| {
         const kv = try std.fmt.allocPrint(allocator, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* });
         defer allocator.free(kv);
-        const kv_z = try allocator.dupeZ(u8, kv);
+        const kv_z = try allocator.dupeSentinel(u8, kv, 0);
         result[result_index] = kv_z.ptr;
         result_index += 1;
     }
@@ -473,13 +460,13 @@ fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn:
     }
     if (error_len != 0) {
         const failure = decodeSetupFailure(error_buf[0..error_len]);
-        inline for (@typeInfo(EnvError).error_set.?) |field| {
-            if (std.mem.eql(u8, failure.name, field.name)) {
+        inline for (@typeInfo(EnvError).error_set.error_names.?) |error_name| {
+            if (std.mem.eql(u8, failure.name, error_name)) {
                 // The child's context did not survive the fork; restore what it reported.
                 if (failure.subject != null or failure.details != null) {
                     ctx.setDiagnosticContext(failure.subject orelse "namespace", failure.details);
                 }
-                return @field(EnvError, field.name);
+                return @field(EnvError, error_name);
             }
         }
         return EnvError.FileSystem;
@@ -564,7 +551,7 @@ fn reportUnshareFailure(ctx: *Context, name: []const u8, errno_value: std.posix.
 fn unshareNamespace(ctx: *Context, flags: c_int, name: []const u8) EnvError!void {
     if (c.unshare(flags) == 0) return;
     // Read errno before anything else can overwrite it.
-    return reportUnshareFailure(ctx, name, @enumFromInt(std.c._errno().*));
+    return reportUnshareFailure(ctx, name, @fromBackingInt(@intCast(std.c._errno().*)));
 }
 
 fn createUserNamespace(ctx: *Context) EnvError!void {
@@ -1302,7 +1289,7 @@ fn execCommand(allocator: std.mem.Allocator, command: ?[]const []const u8, env_o
     }
 
     for (cmd, 0..) |arg, i| {
-        argv[i] = (allocator.dupeZ(u8, arg) catch return EnvError.OutOfMemory).ptr;
+        argv[i] = (allocator.dupeSentinel(u8, arg, 0) catch return EnvError.OutOfMemory).ptr;
         allocated_argv += 1;
     }
 
@@ -1319,7 +1306,7 @@ fn execCommand(allocator: std.mem.Allocator, command: ?[]const []const u8, env_o
     const exec_path = try resolveExecutablePath(allocator, cmd[0], env_opt);
     defer allocator.free(exec_path);
 
-    const exec_path_z = allocator.dupeZ(u8, exec_path) catch return EnvError.OutOfMemory;
+    const exec_path_z = allocator.dupeSentinel(u8, exec_path, 0) catch return EnvError.OutOfMemory;
     defer allocator.free(exec_path_z);
 
     _ = c.execve(exec_path_z.ptr, @ptrCast(argv.ptr), @ptrCast(envp));
@@ -1493,16 +1480,16 @@ test "shell sysfs bind rejects writes and excludes nested mounts" {
             if (c.unshare(c.CLONE_NEWUSER) != 0) {
                 const errno = std.c._errno().*;
                 if (errno == c.EPERM or errno == c.EACCES) c._exit(77);
-                return reportUnshareFailure(ctx, "test user namespace", @enumFromInt(errno));
+                return reportUnshareFailure(ctx, "test user namespace", @fromBackingInt(@intCast(errno)));
             }
             try writeIdMappings(ctx, uid, gid, .{ .uid = uid, .gid = gid });
             try createMountNamespace(ctx);
             try makeMountsPrivate();
             var nested_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const nested = std.fmt.bufPrintZ(&nested_buf, "{s}/nested", .{opts.workspace.?}) catch c._exit(2);
+            const nested = std.fmt.bufPrintSentinel(&nested_buf, "{s}/nested", .{opts.workspace.?}, 0) catch c._exit(2);
             try mountTmpfs(nested, "size=64k,mode=755");
             var sentinel_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const sentinel = std.fmt.bufPrintZ(&sentinel_buf, "{s}/sentinel", .{nested}) catch c._exit(3);
+            const sentinel = std.fmt.bufPrintSentinel(&sentinel_buf, "{s}/sentinel", .{nested}, 0) catch c._exit(3);
             const fd = c.open(sentinel, c.O_WRONLY | c.O_CREAT | c.O_EXCL, @as(c_uint, 0o600));
             if (fd < 0) c._exit(4);
             _ = c.close(fd);
@@ -1511,7 +1498,7 @@ test "shell sysfs bind rejects writes and excludes nested mounts" {
                 if (!std.mem.eql(u8, mount_info.source, "/sys")) continue;
                 try mountBindWithOptions(opts.workspace.?, opts.profile_root, mount_info.options);
                 var marker_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const marker = std.fmt.bufPrintZ(&marker_buf, "{s}/marker", .{opts.profile_root}) catch c._exit(5);
+                const marker = std.fmt.bufPrintSentinel(&marker_buf, "{s}/marker", .{opts.profile_root}, 0) catch c._exit(5);
                 const readable = c.open(marker, c.O_RDONLY);
                 if (readable < 0) c._exit(6);
                 _ = c.close(readable);
@@ -1522,7 +1509,7 @@ test "shell sysfs bind rejects writes and excludes nested mounts" {
                 }
                 if (std.c._errno().* != c.EROFS) c._exit(8);
                 var hidden_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const hidden = std.fmt.bufPrintZ(&hidden_buf, "{s}/nested/sentinel", .{opts.profile_root}) catch c._exit(9);
+                const hidden = std.fmt.bufPrintSentinel(&hidden_buf, "{s}/nested/sentinel", .{opts.profile_root}, 0) catch c._exit(9);
                 const child = c.open(hidden, c.O_RDONLY);
                 if (child >= 0) {
                     _ = c.close(child);
@@ -1857,7 +1844,7 @@ test "setup failure report with no context is just the error name" {
 
 test "setup failure report keeps the error name when the text is too long" {
     var buf: [setup_report_max]u8 = undefined;
-    const long = "x" ** (setup_report_max * 2);
+    const long = repeat("x", (setup_report_max * 2));
     const report = encodeSetupFailure(&buf, "MountBindError", long, long);
     try std.testing.expect(report.len <= setup_report_max);
     const failure = decodeSetupFailure(report);
@@ -1913,10 +1900,10 @@ test "reportedDetails tells new details from the ones held before" {
 
 test "every EnvError has a friendly message" {
     // A user must never see "unknown error" for a namespace failure.
-    inline for (@typeInfo(EnvError).error_set.?) |field| {
-        const msg = errors.getUserFriendlyMessage(@field(EnvError, field.name));
+    inline for (@typeInfo(EnvError).error_set.error_names.?) |error_name| {
+        const msg = errors.getUserFriendlyMessage(@field(EnvError, error_name));
         std.testing.expect(!std.mem.eql(u8, msg, "unknown error")) catch |err| {
-            std.debug.print("EnvError.{s} has no friendly message\n", .{field.name});
+            std.debug.print("EnvError.{s} has no friendly message\n", .{error_name});
             return err;
         };
     }

@@ -1089,7 +1089,7 @@ test "scanDirectory skips foreign-target ELF runtime metadata" {
     var file = try std.Io.Dir.createFileAbsolute(p.currentIo(), foreign_path, .{});
     defer file.close(p.currentIo());
 
-    var header = [_]u8{0} ** 64;
+    var header: [64]u8 = @splat(0);
     header[0] = 0x7f;
     header[1] = 'E';
     header[2] = 'L';
@@ -1098,9 +1098,9 @@ test "scanDirectory skips foreign-target ELF runtime metadata" {
     header[std.elf.EI_DATA] = std.elf.ELFDATA2MSB;
     header[std.elf.EI_VERSION] = 1;
     header[16] = 0;
-    header[17] = @intCast(@intFromEnum(std.elf.ET.DYN));
+    header[17] = @intCast(@backingInt(std.elf.ET.DYN));
     header[18] = 0;
-    header[19] = @intCast(@intFromEnum(std.elf.EM.S390));
+    header[19] = @intCast(@backingInt(std.elf.EM.S390));
     try file.writeStreamingAll(p.currentIo(), &header);
 
     var pkg = Package.init(&test_env.ctx);

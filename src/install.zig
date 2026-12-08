@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const package = @import("package.zig");
 const mere = @import("mere.zig");
 const Context = mere.Context;
@@ -3281,7 +3282,7 @@ test "resolveInstallPlan batches multiple roots and deduplicates shared dependen
     pkg_a.arch = try ctx.allocator.dupe(u8, th.host_arch);
     pkg_a.signature = try ctx.allocator.dupe(u8, "sig-a");
     pkg_a.content_hash = try ctx.allocator.dupe(u8, "hash-a");
-    pkg_a.archive_hash = try ctx.allocator.dupe(u8, "a" ** 64);
+    pkg_a.archive_hash = try ctx.allocator.dupe(u8, repeat("a", 64));
     try pkg_a.addDependency("C", package.DependencyType.elf_needed);
     _ = try repocache.repository.?.db.insertPackageTransaction(&pkg_a, null);
 
@@ -3293,7 +3294,7 @@ test "resolveInstallPlan batches multiple roots and deduplicates shared dependen
     pkg_b.arch = try ctx.allocator.dupe(u8, th.host_arch);
     pkg_b.signature = try ctx.allocator.dupe(u8, "sig-b");
     pkg_b.content_hash = try ctx.allocator.dupe(u8, "hash-b");
-    pkg_b.archive_hash = try ctx.allocator.dupe(u8, "b" ** 64);
+    pkg_b.archive_hash = try ctx.allocator.dupe(u8, repeat("b", 64));
     try pkg_b.addDependency("C", package.DependencyType.elf_needed);
     _ = try repocache.repository.?.db.insertPackageTransaction(&pkg_b, null);
 
@@ -3305,7 +3306,7 @@ test "resolveInstallPlan batches multiple roots and deduplicates shared dependen
     pkg_c.arch = try ctx.allocator.dupe(u8, th.host_arch);
     pkg_c.signature = try ctx.allocator.dupe(u8, "sig-c");
     pkg_c.content_hash = try ctx.allocator.dupe(u8, "hash-c");
-    pkg_c.archive_hash = try ctx.allocator.dupe(u8, "c" ** 64);
+    pkg_c.archive_hash = try ctx.allocator.dupe(u8, repeat("c", 64));
     _ = try repocache.repository.?.db.insertPackageTransaction(&pkg_c, null);
 
     var repocaches = [_]*RepoCache{&repocache};
@@ -5054,7 +5055,7 @@ test "store admission uses atomic rename from staging directory to final store p
     }
 
     // Define the final content-addressed store path
-    const content_hash = "b" ** 64;
+    const content_hash = repeat("b", 64);
     const final_store_path = try std.fs.path.join(ctx.allocator, &.{ store_root, content_hash ++ "-hello-1.0.0" });
     defer ctx.allocator.free(final_store_path);
 
@@ -5122,7 +5123,7 @@ test "store admission publication failures retain the boundary and retries verif
     for (0..3) |case| {
         const staged = try std.fmt.allocPrint(ctx.allocator, "{s}/.incoming/case-{d}", .{ store_root, case });
         defer ctx.allocator.free(staged);
-        const final = try std.fmt.allocPrint(ctx.allocator, "{s}/{s}-case-{d}", .{ store_root, "a" ** 64, case });
+        const final = try std.fmt.allocPrint(ctx.allocator, "{s}/{s}-case-{d}", .{ store_root, repeat("a", 64), case });
         defer ctx.allocator.free(final);
         const expected_hash = try writeObject(ctx, staged, "original");
         defer ctx.allocator.free(expected_hash);
@@ -5148,7 +5149,7 @@ test "store admission publication failures retain the boundary and retries verif
     // An existing, unhardened target is not trusted just because it exists.
     const staged = try std.fs.path.join(ctx.allocator, &.{ store_root, ".incoming", "mismatch" });
     defer ctx.allocator.free(staged);
-    const final = try std.fs.path.join(ctx.allocator, &.{ store_root, ("b" ** 64) ++ "-mismatch" });
+    const final = try std.fs.path.join(ctx.allocator, &.{ store_root, repeat("b", 64) ++ "-mismatch" });
     defer ctx.allocator.free(final);
     const expected_hash = try writeObject(ctx, staged, "original");
     defer ctx.allocator.free(expected_hash);
@@ -5175,11 +5176,11 @@ test "enforceRepoMetadataBinding rejects content hash mismatch" {
     pkg.version = try ctx.allocator.dupe(u8, "1.0.0");
     pkg.release = 1;
     pkg.arch = try ctx.allocator.dupe(u8, th.host_arch);
-    pkg.content_hash = try ctx.allocator.dupe(u8, "a" ** 64);
-    pkg.archive_hash = try ctx.allocator.dupe(u8, "b" ** 64);
+    pkg.content_hash = try ctx.allocator.dupe(u8, repeat("a", 64));
+    pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("b", 64));
 
     var manifest_hash_bytes: [32]u8 = undefined;
-    _ = try std.fmt.hexToBytes(&manifest_hash_bytes, "b" ** 64);
+    _ = try std.fmt.hexToBytes(&manifest_hash_bytes, repeat("b", 64));
 
     var parsed = ParsedManifest{
         .data = try ctx.allocator.dupe(u8, "x"),
@@ -5198,9 +5199,9 @@ test "enforceRepoMetadataBinding rejects content hash mismatch" {
 
     var preverify = PreVerifyResult{
         .parsed = parsed,
-        .manifest_content_hash = try ctx.allocator.dupe(u8, "b" ** 64),
-        .archive_hash = try ctx.allocator.dupe(u8, "b" ** 64),
-        .verifying_fingerprint = try ctx.allocator.dupe(u8, "c" ** 64),
+        .manifest_content_hash = try ctx.allocator.dupe(u8, repeat("b", 64)),
+        .archive_hash = try ctx.allocator.dupe(u8, repeat("b", 64)),
+        .verifying_fingerprint = try ctx.allocator.dupe(u8, repeat("c", 64)),
     };
     defer preverify.deinit(ctx.allocator);
 
@@ -5223,11 +5224,11 @@ test "enforceRepoMetadataBinding rejects manifest identity mismatch" {
     pkg.version = try ctx.allocator.dupe(u8, "1.0.0");
     pkg.release = 1;
     pkg.arch = try ctx.allocator.dupe(u8, th.host_arch);
-    pkg.content_hash = try ctx.allocator.dupe(u8, "a" ** 64);
-    pkg.archive_hash = try ctx.allocator.dupe(u8, "b" ** 64);
+    pkg.content_hash = try ctx.allocator.dupe(u8, repeat("a", 64));
+    pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("b", 64));
 
     var hash_bytes: [32]u8 = undefined;
-    _ = try std.fmt.hexToBytes(&hash_bytes, "a" ** 64);
+    _ = try std.fmt.hexToBytes(&hash_bytes, repeat("a", 64));
 
     var parsed = ParsedManifest{
         .data = try ctx.allocator.dupe(u8, "x"),
@@ -5246,9 +5247,9 @@ test "enforceRepoMetadataBinding rejects manifest identity mismatch" {
 
     var preverify = PreVerifyResult{
         .parsed = parsed,
-        .manifest_content_hash = try ctx.allocator.dupe(u8, "a" ** 64),
-        .archive_hash = try ctx.allocator.dupe(u8, "b" ** 64),
-        .verifying_fingerprint = try ctx.allocator.dupe(u8, "c" ** 64),
+        .manifest_content_hash = try ctx.allocator.dupe(u8, repeat("a", 64)),
+        .archive_hash = try ctx.allocator.dupe(u8, repeat("b", 64)),
+        .verifying_fingerprint = try ctx.allocator.dupe(u8, repeat("c", 64)),
     };
     defer preverify.deinit(ctx.allocator);
 
@@ -5272,7 +5273,7 @@ test "preVerifyManifest fails when trusted fingerprints are missing" {
     pkg.release = 1;
     pkg.arch = try ctx.allocator.dupe(u8, th.host_arch);
     pkg.content_hash = try ctx.allocator.dupe(u8, "dummyhash");
-    pkg.archive_hash = try ctx.allocator.dupe(u8, "a" ** 64);
+    pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("a", 64));
 
     const setup = try th.setupTestImport(&ctx, &pkg, test_env, "sigtest.tar");
     defer ctx.allocator.free(setup.db_path);
@@ -6020,7 +6021,7 @@ test "finalizeAdmittedStoreObject makes unprivileged objects read-only" {
     }
     const ctx = &test_env.ctx;
 
-    const install_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", ("d" ** 64) ++ "-pkg-1.0.0" });
+    const install_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", repeat("d", 64) ++ "-pkg-1.0.0" });
     defer ctx.allocator.free(install_dir);
     try path.ensureDirExists(install_dir);
 
@@ -6150,7 +6151,7 @@ test "admitExistingStoreObject verifies content before admitting an existing obj
 
     // Tampered object: verification rejects it before admission hardens
     // anything, so it is left untouched and never acquires the trusted state.
-    const tampered_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", ("7" ** 64) ++ "-pkg-1.0.0" });
+    const tampered_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", repeat("7", 64) ++ "-pkg-1.0.0" });
     defer ctx.allocator.free(tampered_dir);
     const genuine_hash = try writeObject(ctx, tampered_dir, "original");
     defer ctx.allocator.free(genuine_hash);
@@ -6176,7 +6177,7 @@ test "admitExistingStoreObject verifies content before admitting an existing obj
     try std.testing.expectError(error.CorruptData, admitExistingStoreObject(ctx, tampered_dir, genuine_hash));
 
     // Genuine object: verified and admitted, and finalized read-only.
-    const genuine_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", ("6" ** 64) ++ "-pkg-1.0.0" });
+    const genuine_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", repeat("6", 64) ++ "-pkg-1.0.0" });
     defer ctx.allocator.free(genuine_dir);
     const admitted_hash = try writeObject(ctx, genuine_dir, "original");
     defer ctx.allocator.free(admitted_hash);
@@ -6201,7 +6202,7 @@ test "admitExistingStoreObject keeps an object whose verification after hardenin
     const ctx = &test_env.ctx;
     const io = path.currentIo();
 
-    const object_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", ("5" ** 64) ++ "-pkg-1.0.0" });
+    const object_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", repeat("5", 64) ++ "-pkg-1.0.0" });
     defer ctx.allocator.free(object_dir);
     const payload_path = try std.fs.path.join(ctx.allocator, &.{ object_dir, "payload" });
     defer ctx.allocator.free(payload_path);
@@ -6242,7 +6243,7 @@ test "admitExistingStoreObject verifies an unprivileged existing object once" {
     const ctx = &test_env.ctx;
     const io = path.currentIo();
 
-    const object_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", ("4" ** 64) ++ "-pkg-1.0.0" });
+    const object_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", repeat("4", 64) ++ "-pkg-1.0.0" });
     defer ctx.allocator.free(object_dir);
     const payload_path = try std.fs.path.join(ctx.allocator, &.{ object_dir, "payload" });
     defer ctx.allocator.free(payload_path);

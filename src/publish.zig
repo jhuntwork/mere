@@ -45,6 +45,7 @@
 //! relies on.
 
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const builtin = @import("builtin");
 const linux = std.os.linux;
 const path_mod = @import("path.zig");
@@ -979,7 +980,7 @@ test "temporary names stay within NAME_MAX for long destination names" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    const long_name = "n" ** name_max;
+    const long_name = repeat("n", name_max);
     _ = try replaceFile(tmp.dir, long_name, "x", .{});
     try expectFileContent(tmp.dir, long_name, "x");
 }

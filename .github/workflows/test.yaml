@@ -19,7 +19,7 @@ jobs:
             runs-on: ubuntu-24.04-arm
     runs-on: ${{ matrix.runs-on }}
     container:
-      image: mere/ci:v0.26.0@sha256:193bae9c933e87c874986b75ece962537cf71253239a1f72c642d7cdf0098669
+      image: mere/ci:v0.26.1@sha256:2a8770d16937e21d25499f1f9a446fa24e8c7ea33d7015b6c0dc09626bca44e3
     steps:
       - name: Git checkout
         run: |

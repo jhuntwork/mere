@@ -187,7 +187,7 @@ fn isRoot() bool {
 
 /// Get ownership information for a path
 fn getOwnership(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
 
     var statx = std.mem.zeroes(std.os.linux.Statx);
@@ -775,7 +775,7 @@ fn syncExistingKeyFile(ctx: *Context, pinned: *const PinnedDirs, plan: *const Bo
     }
     for (keys.items) |key| {
         if (!std.mem.eql(u8, key.fingerprint, policy.current_key_fingerprint)) continue;
-        const name_z = try ctx.allocator.dupeZ(u8, std.fs.path.basename(key.path));
+        const name_z = try ctx.allocator.dupeSentinel(u8, std.fs.path.basename(key.path), 0);
         defer ctx.allocator.free(name_z);
         const rc = linux.openat(pinned.keys.handle, name_z.ptr, .{
             .ACCMODE = .RDONLY,

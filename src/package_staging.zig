@@ -4,9 +4,7 @@ const mere = @import("mere.zig");
 const errors = @import("errors.zig");
 const path_mod = @import("path.zig");
 const path_safety = @import("path_safety.zig");
-const c = @cImport({
-    @cInclude("fnmatch.h");
-});
+const c = @import("c_fnmatch");
 
 /// Package staging error set
 ///
@@ -105,7 +103,7 @@ pub fn matchesPathPatterns(
 ) PackageStagingError!bool {
     try validatePathPatterns(patterns);
     if (rel_path.len == 0 or rel_path[0] == '/') return PackageStagingError.InvalidInput;
-    const rel_path_z = allocator.dupeZ(u8, rel_path) catch return PackageStagingError.OutOfMemory;
+    const rel_path_z = allocator.dupeSentinel(u8, rel_path, 0) catch return PackageStagingError.OutOfMemory;
     defer allocator.free(rel_path_z);
 
     var included = false;
@@ -116,7 +114,7 @@ pub fn matchesPathPatterns(
         const matched = if (isRecursiveDirPattern(raw_pattern))
             matchesRecursiveDirPattern(rel_path, raw_pattern)
         else blk: {
-            const pattern_z = allocator.dupeZ(u8, raw_pattern) catch return PackageStagingError.OutOfMemory;
+            const pattern_z = allocator.dupeSentinel(u8, raw_pattern, 0) catch return PackageStagingError.OutOfMemory;
             defer allocator.free(pattern_z);
             const code = c.fnmatch(pattern_z.ptr, rel_path_z.ptr, c.FNM_PATHNAME);
             if (code != 0 and code != c.FNM_NOMATCH) return PackageStagingError.InvalidInput;
@@ -233,7 +231,7 @@ fn analyzePackageMatches(ctx: *mere.Context, source_dir_path: []const u8, patter
         if (raw_pattern.len == 0) {
             return fail(ctx, pattern, "invalid empty pattern", PackageStagingError.InvalidInput);
         }
-        const pattern_z = allocator.dupeZ(u8, raw_pattern) catch {
+        const pattern_z = allocator.dupeSentinel(u8, raw_pattern, 0) catch {
             return fail(ctx, pattern, "failed to copy fnmatch pattern", PackageStagingError.OutOfMemory);
         };
         patterns_z.append(allocator, pattern_z) catch {

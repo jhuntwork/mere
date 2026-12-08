@@ -1,9 +1,8 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const errors = @import("errors.zig");
 
-const c = @cImport({
-    @cInclude("zstd.h");
-});
+const c = @import("c_zstd");
 
 /// Zstd compression operations error set
 ///
@@ -401,7 +400,7 @@ test "zstd: compressStream basic functionality" {
 
     const allocator = env.ctx.allocator;
     // Use a larger, repetitive string that will compress well
-    const original: []const u8 = "Hello, world! " ** 20 ++ "This is a test string for streaming compression that should compress nicely due to repetition.";
+    const original: []const u8 = repeat("Hello, world! ", 20) ++ "This is a test string for streaming compression that should compress nicely due to repetition.";
 
     // Create a reader from the original data
     var fixed_reader = std.Io.Reader.fixed(original);
@@ -477,7 +476,7 @@ test "zstd: ZstdReader.stream method" {
     }
 
     const allocator = env.ctx.allocator;
-    const original: []const u8 = "Stream test data! " ** 10; // Make it larger for streaming
+    const original: []const u8 = repeat("Stream test data! ", 10); // Make it larger for streaming
 
     // Compress the data first
     const compressed = try compressOneShot(allocator, original);
@@ -773,7 +772,7 @@ test "zstd: round-trip with compressStream" {
     }
 
     const allocator = env.ctx.allocator;
-    const original: []const u8 = "Round-trip test data for compressStream functionality! " ** 5;
+    const original: []const u8 = repeat("Round-trip test data for compressStream functionality! ", 5);
 
     // Create a reader from the original data
     var input_reader = std.Io.Reader.fixed(original);
@@ -1006,7 +1005,7 @@ test "zstd: binary data round-trip" {
 
     // Test with binary data containing null bytes and high values
     {
-        const null_heavy_data = [_]u8{ 0x00, 0xFF, 0x00, 0x80, 0x7F, 0x00, 0xFF, 0x00, 0x01, 0xFE } ** 20;
+        const null_heavy_data = repeat(&[_]u8{ 0x00, 0xFF, 0x00, 0x80, 0x7F, 0x00, 0xFF, 0x00, 0x01, 0xFE }, 20).*;
 
         const compressed = try compressOneShot(allocator, &null_heavy_data);
         defer allocator.free(compressed);
@@ -1038,7 +1037,7 @@ test "zstd: boundary condition reads" {
     }
 
     const allocator = env.ctx.allocator;
-    const original_data = "Boundary test: " ** 30; // ~450 bytes
+    const original_data = repeat("Boundary test: ", 30); // ~450 bytes
 
     const compressed = try compressOneShot(allocator, original_data);
     defer allocator.free(compressed);
@@ -1076,7 +1075,7 @@ test "zstd: compressStreamToWriter basic functionality" {
     }
 
     const allocator = env.ctx.allocator;
-    const original: []const u8 = "Streaming test data for compressStreamToWriter " ** 10;
+    const original: []const u8 = repeat("Streaming test data for compressStreamToWriter ", 10);
 
     // Create reader
     var reader = std.Io.Reader.fixed(original);

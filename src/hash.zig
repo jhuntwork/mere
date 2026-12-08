@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const mere = @import("mere.zig");
 const path = @import("path.zig");
 const errors = @import("errors.zig");
@@ -322,9 +323,9 @@ fn calculateTreeHashInternal(
         hasher.update(entry.entry_path);
 
         const type_tag: u8 = switch (entry.kind) {
-            .file => @intFromEnum(EntryType.file),
-            .directory => @intFromEnum(EntryType.directory),
-            .sym_link => @intFromEnum(EntryType.symlink),
+            .file => @backingInt(EntryType.file),
+            .directory => @backingInt(EntryType.directory),
+            .sym_link => @backingInt(EntryType.symlink),
             else => continue, // Skip other types (devices, sockets, etc.)
         };
         hasher.update(&[_]u8{type_tag});
@@ -1250,6 +1251,6 @@ test "verifyStoreContent applies the shared hash-compatibility policy" {
     try std.testing.expectEqual(ContentVerification.match_transitional, try verifyStoreContent(allocator, test_env.path, .v1, transitional, null));
     try std.testing.expectEqual(ContentVerification.mismatch, try verifyStoreContent(allocator, test_env.path, .v2, transitional, null));
 
-    try std.testing.expectEqual(ContentVerification.mismatch, try verifyStoreContent(allocator, test_env.path, .v1, "0" ** 64, null));
+    try std.testing.expectEqual(ContentVerification.mismatch, try verifyStoreContent(allocator, test_env.path, .v1, repeat("0", 64), null));
     try std.testing.expectEqual(ContentVerification.mismatch, try verifyStoreContent(allocator, test_env.path, .v4, v1, null));
 }

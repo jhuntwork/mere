@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const mere = @import("mere");
+const repeat = mere.repeat;
 const types = @import("types.zig");
 const pin_cmd = @import("commands/pin.zig");
 const profile_cmd = @import("commands/profile.zig");
@@ -286,7 +287,7 @@ test "pin add fails without ever touching gc-roots when the store lock can't be 
     // test discriminate the lock failure from a legitimate one.
     const store_dir = try std.fs.path.join(testing.allocator, &.{ root_path, "mere", "store" });
     defer testing.allocator.free(store_dir);
-    const store_path = try std.fs.path.join(testing.allocator, &.{ store_dir, ("a" ** 64) ++ "-demo-1.0.0" });
+    const store_path = try std.fs.path.join(testing.allocator, &.{ store_dir, repeat("a", 64) ++ "-demo-1.0.0" });
     defer testing.allocator.free(store_path);
     try std.Io.Dir.cwd().createDirPath(mere.path.currentIo(), store_path);
 
@@ -333,9 +334,9 @@ fn writeProfileManifest(
     defer manifest.deinit();
 
     for (packages) |pkg| {
-        const store_path = try std.fmt.allocPrint(ctx.allocator, "/mere/store/{s}-{s}-{s}", .{ "a" ** 64, pkg.name, pkg.version });
+        const store_path = try std.fmt.allocPrint(ctx.allocator, "/mere/store/{s}-{s}-{s}", .{ repeat("a", 64), pkg.name, pkg.version });
         defer ctx.allocator.free(store_path);
-        try manifest.addPackage(pkg.name, pkg.version, pkg.release, "x86_64", store_path, "a" ** 64);
+        try manifest.addPackage(pkg.name, pkg.version, pkg.release, "x86_64", store_path, repeat("a", 64));
     }
     try mere.generation.writeManifest(ctx, profile_path, &manifest);
 }

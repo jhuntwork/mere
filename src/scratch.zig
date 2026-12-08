@@ -48,7 +48,7 @@ pub const Claim = struct {
 /// process - what namespace sessions need, since the session stays in use for
 /// as long as the shell or build command runs.
 pub fn claim(allocator: std.mem.Allocator, dir_path: []const u8, inheritable: bool) ScratchError!Claim {
-    const dir_path_z = allocator.dupeZ(u8, dir_path) catch return ScratchError.OutOfMemory;
+    const dir_path_z = allocator.dupeSentinel(u8, dir_path, 0) catch return ScratchError.OutOfMemory;
     defer allocator.free(dir_path_z);
 
     // NOFOLLOW so a symlink standing in for the directory is refused rather
@@ -99,7 +99,7 @@ const Meta = struct {
 /// not part of std.Io.File.Stat. AT_SYMLINK_NOFOLLOW so a symlink planted in a
 /// scratch base is never mistaken for the directory it points at.
 fn lstatMeta(allocator: std.mem.Allocator, abs_path: []const u8) ?Meta {
-    const path_z = allocator.dupeZ(u8, abs_path) catch return null;
+    const path_z = allocator.dupeSentinel(u8, abs_path, 0) catch return null;
     defer allocator.free(path_z);
 
     var stx: std.os.linux.Statx = undefined;
@@ -198,7 +198,7 @@ fn classify(
     now_seconds: i64,
     grace_seconds: i64,
 ) Verdict {
-    const path_z = allocator.dupeZ(u8, child_abs) catch return .skip;
+    const path_z = allocator.dupeSentinel(u8, child_abs, 0) catch return .skip;
     defer allocator.free(path_z);
 
     const fd = std.c.open(path_z.ptr, .{

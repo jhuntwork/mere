@@ -53,7 +53,7 @@ fn privateTempParentIsSafe(owner: u32, mode: u32, euid: u32) bool {
 /// other users, require the sticky bit so they cannot rename this directory.
 pub fn createPrivateTempDir(prefix: []const u8) !TempDir {
     const linux = std.os.linux;
-    const tmp_path = try std.heap.c_allocator.dupeZ(u8, "/tmp");
+    const tmp_path = try std.heap.c_allocator.dupeSentinel(u8, "/tmp", 0);
     defer std.heap.c_allocator.free(tmp_path);
     var statx = std.mem.zeroes(linux.Statx);
     switch (linux.errno(linux.statx(std.posix.AT.FDCWD, tmp_path.ptr, 0, .{ .MODE = true, .UID = true }, &statx))) {

@@ -68,7 +68,7 @@ fn readKeyFile(
     if (header_n != header.len) return SignIOError.InvalidSize;
     if (!std.mem.eql(u8, header[0..key_magic.len], key_magic[0..])) return SignIOError.InvalidSize;
     if (header[8] != key_version) return SignIOError.InvalidSize;
-    if (header[9] != @intFromEnum(kind)) return SignIOError.InvalidSize;
+    if (header[9] != @backingInt(kind)) return SignIOError.InvalidSize;
     if (header[10] != key_algorithm_ed25519) return SignIOError.InvalidSize;
 
     const payload_len = std.mem.readInt(u32, header[12..16], .little);
@@ -88,13 +88,13 @@ fn writeKeyFile(
     comptime kind: KeyKind,
     file_path: []const u8,
     data: []const u8,
-    create_flags: std.Io.File.CreateFlags,
+    create_flags: std.Io.Dir.CreateFileOptions,
 ) SignIOError!void {
     const io = path.currentIo();
     var header: [key_header_size]u8 = undefined;
     @memcpy(header[0..key_magic.len], key_magic[0..]);
     header[8] = key_version;
-    header[9] = @intFromEnum(kind);
+    header[9] = @backingInt(kind);
     header[10] = key_algorithm_ed25519;
     header[11] = 0;
     std.mem.writeInt(u32, header[12..16], @intCast(data.len), .little);

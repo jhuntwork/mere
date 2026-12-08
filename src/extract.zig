@@ -7,10 +7,7 @@ const Context = @import("mere.zig").Context;
 const errors = @import("errors.zig");
 
 // libarchive C bindings
-const c = @cImport({
-    @cInclude("archive.h");
-    @cInclude("archive_entry.h");
-});
+const c = @import("c_archive");
 
 const AE_IFREG: c_uint = 0o100000;
 const AE_IFDIR: c_uint = 0o040000;
@@ -228,7 +225,7 @@ fn extractWithLibarchive(
     }
 
     // Open archive file
-    const path_z = try ctx.allocator.dupeZ(u8, archive_path);
+    const path_z = try ctx.allocator.dupeSentinel(u8, archive_path, 0);
     defer ctx.allocator.free(path_z);
     if (c.archive_read_open_filename(reader, path_z.ptr, 10240) != c.ARCHIVE_OK) {
         return ctx.fail(ExtractError.FileSystem, archive_path, "failed to open archive");
@@ -287,7 +284,7 @@ fn extractWithLibarchive(
         // Set the extraction path to target_dir
         const new_path = try std.fs.path.join(ctx.allocator, &[_][]const u8{ target_dir, name });
         defer ctx.allocator.free(new_path);
-        const new_path_z = try ctx.allocator.dupeZ(u8, new_path);
+        const new_path_z = try ctx.allocator.dupeSentinel(u8, new_path, 0);
         defer ctx.allocator.free(new_path_z);
         c.archive_entry_set_pathname(archive_entry, new_path_z.ptr);
 
@@ -297,7 +294,7 @@ fn extractWithLibarchive(
             const hardlink_target = std.mem.span(hardlink_ptr);
             const new_hardlink = try std.fs.path.join(ctx.allocator, &[_][]const u8{ target_dir, hardlink_target });
             defer ctx.allocator.free(new_hardlink);
-            const new_hardlink_z = try ctx.allocator.dupeZ(u8, new_hardlink);
+            const new_hardlink_z = try ctx.allocator.dupeSentinel(u8, new_hardlink, 0);
             defer ctx.allocator.free(new_hardlink_z);
             c.archive_entry_set_hardlink(archive_entry, new_hardlink_z.ptr);
         }
@@ -673,7 +670,7 @@ fn copyDirectoryMetadata(
         return ctx.fail(mapFsError(err), diag_path, "failed to restore directory permissions");
     };
 
-    const name_z = ctx.allocator.dupeZ(u8, dst.name) catch {
+    const name_z = ctx.allocator.dupeSentinel(u8, dst.name, 0) catch {
         return ctx.fail(ExtractError.OutOfMemory, diag_path, "failed to allocate destination timestamp path");
     };
     defer ctx.allocator.free(name_z);
@@ -803,7 +800,7 @@ pub fn writeTarWithOwnedFile(
     if (c.archive_write_set_format_pax_restricted(writer) != c.ARCHIVE_OK) return error.FileSystem;
     if (c.archive_write_add_filter_none(writer) != c.ARCHIVE_OK) return error.FileSystem;
 
-    const tar_path_z = try allocator.dupeZ(u8, tar_path);
+    const tar_path_z = try allocator.dupeSentinel(u8, tar_path, 0);
     defer allocator.free(tar_path_z);
     if (c.archive_write_open_filename(writer, tar_path_z.ptr) != c.ARCHIVE_OK) return error.FileSystem;
     defer _ = c.archive_write_close(writer);
@@ -811,7 +808,7 @@ pub fn writeTarWithOwnedFile(
     const entry = c.archive_entry_new() orelse return error.OutOfMemory;
     defer c.archive_entry_free(entry);
 
-    const entry_path_z = try allocator.dupeZ(u8, entry_path);
+    const entry_path_z = try allocator.dupeSentinel(u8, entry_path, 0);
     defer allocator.free(entry_path_z);
     c.archive_entry_set_pathname(entry, entry_path_z.ptr);
     c.archive_entry_set_filetype(entry, AE_IFREG);

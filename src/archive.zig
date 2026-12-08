@@ -5,10 +5,7 @@ const Context = @import("mere.zig").Context;
 const hash = @import("hash.zig");
 const errors = @import("errors.zig");
 
-const c = @cImport({
-    @cInclude("archive.h");
-    @cInclude("archive_entry.h");
-});
+const c = @import("c_archive");
 
 // Archive entry file types - defined manually because Zig's cImport can't
 // translate the C macros that use casts like (__LA_MODE_T)0100000
@@ -206,10 +203,10 @@ pub fn deduplicate(ctx: *Context, dir_path: []const u8) ArchiveError!Deduplicati
             const target_temp_abs = try std.fmt.allocPrint(alloc, "{s}.mere-dedup-tmp", .{target_abs});
             defer alloc.free(target_temp_abs);
 
-            const canonical_abs_z = try alloc.dupeZ(u8, canonical_abs);
+            const canonical_abs_z = try alloc.dupeSentinel(u8, canonical_abs, 0);
             defer alloc.free(canonical_abs_z);
 
-            const target_temp_abs_z = try alloc.dupeZ(u8, target_temp_abs);
+            const target_temp_abs_z = try alloc.dupeSentinel(u8, target_temp_abs, 0);
             defer alloc.free(target_temp_abs_z);
             switch (std.posix.errno(std.c.unlink(target_temp_abs_z))) {
                 .SUCCESS, .NOENT => {},
@@ -384,7 +381,7 @@ fn writeArchiveFromDisk(ctx: *Context, archive: *c.struct_archive, source_dir: [
     defer c.archive_entry_linkresolver_free(resolver);
     c.archive_entry_linkresolver_set_strategy(resolver, c.archive_format(archive));
 
-    const source_z = ctx.allocator.dupeZ(u8, source_dir) catch {
+    const source_z = ctx.allocator.dupeSentinel(u8, source_dir, 0) catch {
         return archiveFail(ctx, source_dir, "failed to allocate source path");
     };
     defer ctx.allocator.free(source_z);
@@ -564,7 +561,7 @@ test "createPackageArchive empty source directory" {
     const stat = try archive_file.stat(path.currentIo());
     try std.testing.expect(stat.size > 0);
 
-    const archive_path_z = try std.testing.allocator.dupeZ(u8, archive_path);
+    const archive_path_z = try std.testing.allocator.dupeSentinel(u8, archive_path, 0);
     defer std.testing.allocator.free(archive_path_z);
 
     const reader = c.archive_read_new() orelse return error.OutOfMemory;
@@ -704,9 +701,9 @@ test "deduplicate preserves existing hard links without unnecessary operations" 
     // Create existing hard link to original file
     const existing_hardlink_abs = try std.fs.path.join(std.testing.allocator, &.{ files_dir, existing_hardlink_rel });
     defer std.testing.allocator.free(existing_hardlink_abs);
-    const original_abs_z = try std.testing.allocator.dupeZ(u8, original_abs);
+    const original_abs_z = try std.testing.allocator.dupeSentinel(u8, original_abs, 0);
     defer std.testing.allocator.free(original_abs_z);
-    const existing_hardlink_abs_z = try std.testing.allocator.dupeZ(u8, existing_hardlink_abs);
+    const existing_hardlink_abs_z = try std.testing.allocator.dupeSentinel(u8, existing_hardlink_abs, 0);
     defer std.testing.allocator.free(existing_hardlink_abs_z);
     const link_rc = std.os.linux.link(original_abs_z, existing_hardlink_abs_z);
     try std.testing.expect(link_rc == 0);
@@ -814,7 +811,7 @@ test "deduplicate reports traversal permission failures" {
     try f.writeStreamingAll(io, "hidden");
     f.close(io);
 
-    const blocked_dir_z = try std.testing.allocator.dupeZ(u8, blocked_dir);
+    const blocked_dir_z = try std.testing.allocator.dupeSentinel(u8, blocked_dir, 0);
     defer std.testing.allocator.free(blocked_dir_z);
     switch (std.posix.errno(std.c.chmod(blocked_dir_z, 0))) {
         .SUCCESS => {},
@@ -870,7 +867,7 @@ test "deduplicate failure preserves original duplicate file" {
     try duplicate_file.writeStreamingAll(io, "same");
     duplicate_file.close(io);
 
-    const files_dir_z = try std.testing.allocator.dupeZ(u8, files_dir);
+    const files_dir_z = try std.testing.allocator.dupeSentinel(u8, files_dir, 0);
     defer std.testing.allocator.free(files_dir_z);
     switch (std.posix.errno(std.c.chmod(files_dir_z, 0o555))) {
         .SUCCESS => {},

@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const Context = @import("mere.zig").Context;
 const errors = @import("errors.zig");
 const path_mod = @import("path.zig");
@@ -287,7 +288,7 @@ pub const ImmutableOutcome = enum {
     /// Combine per-entry outcomes; the most severe one wins. `skipped` is
     /// never produced per entry, so it does not take part in the ordering.
     fn merge(self: ImmutableOutcome, other: ImmutableOutcome) ImmutableOutcome {
-        return if (@intFromEnum(other) > @intFromEnum(self)) other else self;
+        return if (@backingInt(other) > @backingInt(self)) other else self;
     }
 };
 
@@ -606,7 +607,7 @@ test "constructStorePath creates correct format" {
 
     var ctx = test_env.ctx;
 
-    const hash = "a" ** 64; // 64 'a' characters
+    const hash = repeat("a", 64); // 64 'a' characters
     const store_path = try constructStorePath(&ctx, hash, "nginx", "1.24.0");
     defer ctx.allocator.free(store_path);
 
@@ -631,7 +632,7 @@ test "constructStorePath rejects invalid hash length" {
     try std.testing.expectError(StoreError.InvalidInput, constructStorePath(&ctx, "abc", "test", "1.0"));
 
     // Too long
-    try std.testing.expectError(StoreError.InvalidInput, constructStorePath(&ctx, "a" ** 65, "test", "1.0"));
+    try std.testing.expectError(StoreError.InvalidInput, constructStorePath(&ctx, repeat("a", 65), "test", "1.0"));
 }
 
 // Spec #4.1: Store path format validation
@@ -646,7 +647,7 @@ test "constructStorePath rejects non-hex characters" {
     var ctx = test_env.ctx;
 
     // Contains 'g' which is not hex
-    const bad_hash = "g" ** 64;
+    const bad_hash = repeat("g", 64);
     try std.testing.expectError(StoreError.InvalidInput, constructStorePath(&ctx, bad_hash, "test", "1.0"));
 }
 
@@ -660,14 +661,14 @@ test "constructStorePath rejects uppercase hash" {
 
     var ctx = test_env.ctx;
 
-    try std.testing.expectError(StoreError.InvalidInput, constructStorePath(&ctx, "A" ** 64, "test", "1.0"));
+    try std.testing.expectError(StoreError.InvalidInput, constructStorePath(&ctx, repeat("A", 64), "test", "1.0"));
 }
 
 test "parseStorePath extracts components correctly" {
     const path = "/mere/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-nginx-1.24.0";
     const components = try parseStorePath(path);
 
-    try std.testing.expectEqualStrings("a" ** 64, components.content_hash);
+    try std.testing.expectEqualStrings(repeat("a", 64), components.content_hash);
     try std.testing.expectEqualStrings("nginx", components.name);
     try std.testing.expectEqualStrings("1.24.0", components.version);
 }
@@ -676,7 +677,7 @@ test "parseStorePath handles package names with hyphens" {
     const path = "/mere/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-my-package-name-2.0.0";
     const components = try parseStorePath(path);
 
-    try std.testing.expectEqualStrings("b" ** 64, components.content_hash);
+    try std.testing.expectEqualStrings(repeat("b", 64), components.content_hash);
     try std.testing.expectEqualStrings("my-package-name", components.name);
     try std.testing.expectEqualStrings("2.0.0", components.version);
 }
@@ -686,10 +687,10 @@ test "toLogicalStorePath rewrites a --root store path to /mere" {
     const r = try toLogicalStorePath(
         a,
         "/home/u/.swamp/mere-dev/root",
-        "/home/u/.swamp/mere-dev/root/mere/store/" ++ "a" ** 64 ++ "-busybox-1.37.0/bin/sh",
+        "/home/u/.swamp/mere-dev/root/mere/store/" ++ repeat("a", 64) ++ "-busybox-1.37.0/bin/sh",
     );
     defer a.free(r);
-    try std.testing.expectEqualStrings("/mere/store/" ++ "a" ** 64 ++ "-busybox-1.37.0/bin/sh", r);
+    try std.testing.expectEqualStrings("/mere/store/" ++ repeat("a", 64) ++ "-busybox-1.37.0/bin/sh", r);
 }
 
 test "toLogicalStorePath is identity when root is /" {
@@ -781,7 +782,7 @@ test "path safety rejects escapes, loops, and deep chains" {
     const store_root = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store" });
     defer allocator.free(store_root);
 
-    const store_path = try std.fs.path.join(allocator, &.{ store_root, "a" ** 64 ++ "-test-1.0" });
+    const store_path = try std.fs.path.join(allocator, &.{ store_root, repeat("a", 64) ++ "-test-1.0" });
     defer allocator.free(store_path);
     try path_mod.ensureDirExists(store_path);
 
@@ -882,7 +883,7 @@ test "store admission handles existing path idempotently" {
     const ctx = &test_env.ctx;
 
     // Create a store path that already exists
-    const hash = "c" ** 64;
+    const hash = repeat("c", 64);
     const store_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", hash ++ "-existing-1.0" });
     defer ctx.allocator.free(store_path);
     try path_mod.ensureDirExists(store_path);
@@ -939,7 +940,7 @@ test "resolveWithinBoundary accepts relative symlink within store" {
     const store_root = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store" });
     defer allocator.free(store_root);
 
-    const store_path = try std.fs.path.join(allocator, &.{ store_root, "d" ** 64 ++ "-reltest-1.0" });
+    const store_path = try std.fs.path.join(allocator, &.{ store_root, repeat("d", 64) ++ "-reltest-1.0" });
     defer allocator.free(store_path);
     try path_mod.ensureDirExists(store_path);
 
@@ -1008,7 +1009,7 @@ test "harden rejects sibling-prefix path" {
         test_env.path,
         "mere",
         "store-evil",
-        "a" ** 64 ++ "-pkg-1.0.0",
+        repeat("a", 64) ++ "-pkg-1.0.0",
     });
     defer ctx.allocator.free(sibling_path);
     try path_mod.ensureDirExists(sibling_path);
@@ -1029,7 +1030,7 @@ test "harden requires privilege" {
     }
 
     const ctx = &test_env.ctx;
-    const hash_val = "a" ** 64;
+    const hash_val = repeat("a", 64);
     const store_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", hash_val ++ "-test-1.0" });
     defer ctx.allocator.free(store_path);
     try path_mod.ensureDirExists(store_path);
@@ -1078,7 +1079,7 @@ test "harden detects escaping symlinks" {
     const ctx = &test_env.ctx;
     if (!isPrivileged()) return error.SkipZigTest;
 
-    const hash_val = "b" ** 64;
+    const hash_val = repeat("b", 64);
     const store_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", hash_val ++ "-escape-1.0" });
     defer ctx.allocator.free(store_path);
     try path_mod.ensureDirExists(store_path);
@@ -1160,7 +1161,7 @@ test "isHardened returns false for user-owned store path" {
     const allocator = test_env.ctx.allocator;
     const io = path_mod.currentIo();
 
-    const hash_val = "c" ** 64;
+    const hash_val = repeat("c", 64);
     const store_path = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store", hash_val ++ "-pkg-1.0" });
     defer allocator.free(store_path);
     {
@@ -1194,7 +1195,7 @@ test "verifyObjectContent rejects a tampered existing object" {
     }
     const ctx = &test_env.ctx;
 
-    const object = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", ("e" ** 64) ++ "-pkg-1.0" });
+    const object = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", repeat("e", 64) ++ "-pkg-1.0" });
     defer ctx.allocator.free(object);
     try writeTestStoreFile(object, "bin/tool", "original");
 
@@ -1283,7 +1284,7 @@ test "harden returns an injected chmod failure instead of reporting success" {
     const ctx = &test_env.ctx;
     if (!isPrivileged()) return error.SkipZigTest;
 
-    const object = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", ("f" ** 64) ++ "-chmod-1.0" });
+    const object = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", repeat("f", 64) ++ "-chmod-1.0" });
     defer ctx.allocator.free(object);
     try writeTestStoreFile(object, "payload", "x");
 
@@ -1302,7 +1303,7 @@ test "harden reports an immutable-flag failure without failing required hardenin
     const ctx = &test_env.ctx;
     if (!isPrivileged()) return error.SkipZigTest;
 
-    const object = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", ("9" ** 64) ++ "-immutable-1.0" });
+    const object = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", repeat("9", 64) ++ "-immutable-1.0" });
     defer ctx.allocator.free(object);
     try writeTestStoreFile(object, "payload", "x");
 
@@ -1330,7 +1331,7 @@ test "harden is idempotent on an already-hardened object" {
     const ctx = &test_env.ctx;
     if (!isPrivileged()) return error.SkipZigTest;
 
-    const object = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", ("8" ** 64) ++ "-again-1.0" });
+    const object = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", repeat("8", 64) ++ "-again-1.0" });
     defer ctx.allocator.free(object);
     try writeTestStoreFile(object, "payload", "x");
 
@@ -1349,7 +1350,7 @@ test "harden reports skipped hardening when MERE_NO_HARDEN is set" {
     }
     const ctx = &test_env.ctx;
 
-    const object = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", ("5" ** 64) ++ "-skipped-1.0" });
+    const object = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", repeat("5", 64) ++ "-skipped-1.0" });
     defer ctx.allocator.free(object);
     try writeTestStoreFile(object, "payload", "x");
 

@@ -1,9 +1,7 @@
 const std = @import("std");
 const errors = @import("errors.zig");
 
-pub const c = @cImport({
-    @cInclude("sodium.h");
-});
+pub const c = @import("c_sodium");
 
 const Std = errors.StandardErrors;
 pub const CryptoError = Std.InvalidInput || error{

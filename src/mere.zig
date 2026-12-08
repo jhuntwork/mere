@@ -4,6 +4,7 @@ pub const build = @import("build_orchestrator.zig");
 pub const build_cache = @import("build_cache.zig");
 pub const config = @import("config.zig");
 pub const download = @import("download.zig");
+pub const repeat = @import("repeat.zig").repeat;
 pub const dev_cleanup = @import("dev_cleanup.zig");
 pub const errors = @import("errors.zig");
 pub const etc = @import("etc.zig");

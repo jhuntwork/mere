@@ -680,7 +680,7 @@ pub fn loadConfig(ctx: *Context) !Config {
 pub fn openConfigNonblocking(ctx: *Context, file_path: []const u8) !?std.Io.File {
     const io = path.currentIo();
     const parent_path = std.fs.path.dirname(file_path) orelse return error.InvalidConfig;
-    const name_z = try ctx.allocator.dupeZ(u8, std.fs.path.basename(file_path));
+    const name_z = try ctx.allocator.dupeSentinel(u8, std.fs.path.basename(file_path), 0);
     defer ctx.allocator.free(name_z);
     var parent = path.openExistingDir(parent_path) catch |err| switch (err) {
         error.FileNotFound => return null,
@@ -770,7 +770,7 @@ test "loadSystemColorSetting rejects a FIFO without blocking" {
     const config_path = try getSystemConfigPath(&ctx);
     defer ctx.allocator.free(config_path);
     try path.ensureParent(config_path);
-    const config_z = try ctx.allocator.dupeZ(u8, config_path);
+    const config_z = try ctx.allocator.dupeSentinel(u8, config_path, 0);
     defer ctx.allocator.free(config_z);
     switch (linux.errno(linux.mknodat(std.posix.AT.FDCWD, config_z.ptr, @as(u32, linux.S.IFIFO) | 0o600, 0))) {
         .SUCCESS => {},
@@ -1305,7 +1305,7 @@ test "readConfigFileWithAllocator reports ReadError on permission denied" {
         f.close(io);
     }
 
-    const blocked_z = try test_env.ctx.allocator.dupeZ(u8, blocked);
+    const blocked_z = try test_env.ctx.allocator.dupeSentinel(u8, blocked, 0);
     defer test_env.ctx.allocator.free(blocked_z);
     switch (std.posix.errno(std.c.chmod(blocked_z, 0))) {
         .SUCCESS => {},

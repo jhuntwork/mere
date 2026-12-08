@@ -792,7 +792,7 @@ test "verifyManifestWithTrustedFingerprints returns manifest bytes usable after 
         .version = "1.0.0",
         .release = 1,
         .arch = "x86_64",
-        .content_hash = [_]u8{0xAB} ** 32,
+        .content_hash = @as([32]u8, @splat(0xAB)),
     };
     try manifest_mod.writeManifest(ctx, test_env.path, &pkg_manifest, &secret_key.key);
 
@@ -1748,11 +1748,11 @@ test "standardized error handling" {
 
     // Test 5: InvalidInput error for invalid parameters
     // Test with wrong key size
-    const short_key = [_]u8{1} ** 16; // Too short for a public key
+    const short_key = @as([16]u8, @splat(1)); // Too short for a public key
     try testing.expectError(SignError.InvalidKey, verifyBytes(short_key[0..], test_msg, signature[0..]));
 
     // Test with wrong signature size
-    const short_sig = [_]u8{1} ** 32; // Too short for a signature
+    const short_sig = @as([32]u8, @splat(1)); // Too short for a signature
     try testing.expectError(SignError.VerifyFailed, verifyBytes(key_pair.public_key.key[0..], test_msg, short_sig[0..]));
 
     // Test 6: SodiumInitFailed is preserved as domain-specific error

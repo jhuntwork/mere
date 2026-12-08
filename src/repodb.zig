@@ -6,9 +6,7 @@ const fault_injection = @import("fault_injection.zig");
 const path = @import("path.zig");
 const ver = @import("version.zig");
 const errors = @import("errors.zig");
-pub const c = @cImport({
-    @cInclude("sqlite3.h");
-});
+pub const c = @import("c_sqlite");
 
 const Std = errors.StandardErrors;
 pub const RepoDBError = Std.OutOfMemory || Std.FileSystem || Std.PermissionDenied || Std.InvalidInput || Std.CorruptData || Std.SignatureInvalid || error{
@@ -637,11 +635,7 @@ pub const RepoDB = struct {
     ///   - OutOfMemory: When memory allocation fails
     ///   - InvalidInput: When dependency data is invalid
     pub fn getDependenciesForPackage(self: *RepoDB, allocator: std.mem.Allocator, pkg_name: []const u8) !std.array_list.AlignedManaged(package.Dependency, null) {
-        var deps = std.array_list.AlignedManaged(package.Dependency, null){
-            .items = &.{},
-            .capacity = 0,
-            .allocator = allocator,
-        };
+        var deps = std.array_list.AlignedManaged(package.Dependency, null).init(allocator);
         errdefer deps.deinit();
 
         // Find the package ID for the given name (latest version using vercmp)
@@ -1279,16 +1273,8 @@ pub const RepoDB = struct {
             .release = @as(u32, @intCast(release)),
             .arch = arch,
             .signature = signature,
-            .dependencies = std.array_list.AlignedManaged(package.Dependency, null){
-                .items = &.{},
-                .capacity = 0,
-                .allocator = self.ctx.allocator,
-            },
-            .provisions = std.array_list.AlignedManaged(package.Provision, null){
-                .items = &.{},
-                .capacity = 0,
-                .allocator = self.ctx.allocator,
-            },
+            .dependencies = std.array_list.AlignedManaged(package.Dependency, null).init(self.ctx.allocator),
+            .provisions = std.array_list.AlignedManaged(package.Provision, null).init(self.ctx.allocator),
             .content_hash = content_hash,
             .archive_hash = archive_hash,
         };
