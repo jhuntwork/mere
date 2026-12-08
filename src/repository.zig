@@ -69,7 +69,6 @@ pub const Repository = struct {
                 error.InvalidInput => Error.InvalidInput,
                 error.InvalidKey,
                 error.VerifyFailed,
-                error.SodiumInitFailed,
                 => Error.SignatureInvalid,
             };
         };
@@ -87,7 +86,6 @@ pub const Repository = struct {
                 error.InvalidInput => Error.InvalidInput,
                 error.InvalidKey,
                 error.VerifyFailed,
-                error.SodiumInitFailed,
                 => Error.SignatureInvalid,
             };
         };

@@ -4,7 +4,6 @@ const Translator = @import("translate_c").Translator;
 const VendorDep = enum {
     zlib,
     mbedtls,
-    libsodium,
     zstd,
     lzma,
     bzip2,
@@ -14,13 +13,11 @@ const VendorDep = enum {
     ckdl,
 
     /// Name of the corresponding entry in build.zig.zon's .dependencies.
-    /// mbedtls and libsodium have no entry: see bootstrapMbedTls and
-    /// bootstrapLibsodium for why.
+    /// mbedtls has no entry: see bootstrapMbedTls for why.
     fn zonName(self: VendorDep) []const u8 {
         return switch (self) {
             .zlib => "zlib_ng",
             .mbedtls => unreachable,
-            .libsodium => unreachable,
             .zstd => "zstd",
             .lzma => "xz",
             .bzip2 => "bzip2",
@@ -136,7 +133,6 @@ const AutotoolsBootstrap = struct {
 const VendoredDeps = struct {
     zlib: BootstrappedPrefix,
     mbedtls: BootstrappedPrefix,
-    libsodium: BootstrappedPrefix,
     zstd: BootstrappedPrefix,
     lzma: BootstrappedPrefix,
     bzip2: BootstrappedPrefix,
@@ -184,7 +180,6 @@ pub fn build(b: *std.Build) void {
     const deps = VendoredDeps{
         .zlib = bootstrapZlib(b, cross),
         .mbedtls = bootstrapMbedTls(b, cross),
-        .libsodium = bootstrapLibsodium(b, cross),
         .zstd = bootstrapZstd(b, cross),
         .lzma = bootstrapLzma(b, cross),
         .bzip2 = bootstrapBzip2(b, cross),
@@ -409,7 +404,6 @@ const CModules = struct {
     curl: *std.Build.Module,
     archive: *std.Build.Module,
     zstd: *std.Build.Module,
-    sodium: *std.Build.Module,
     fnmatch: *std.Build.Module,
     linux: *std.Build.Module,
 };
@@ -426,7 +420,6 @@ fn translateCHeaders(
         .curl = translateCHeader(b, dep, target, optimize, deps, "c_curl", &.{"curl/curl.h"}),
         .archive = translateCHeader(b, dep, target, optimize, deps, "c_archive", &.{ "archive.h", "archive_entry.h" }),
         .zstd = translateCHeader(b, dep, target, optimize, deps, "c_zstd", &.{"zstd.h"}),
-        .sodium = translateCHeader(b, dep, target, optimize, deps, "c_sodium", &.{"sodium.h"}),
         .fnmatch = translateCHeader(b, dep, target, optimize, deps, "c_fnmatch", &.{"fnmatch.h"}),
         .linux = translateCHeader(b, dep, target, optimize, deps, "c_linux", &.{
             "sched.h",         "fcntl.h",    "unistd.h",    "poll.h",
@@ -459,7 +452,6 @@ fn translateCHeader(
     });
     translator.addIncludePath(deps.zlib.include_dir);
     translator.addIncludePath(deps.curl.include_dir);
-    translator.addIncludePath(deps.libsodium.include_dir);
     translator.addIncludePath(deps.zstd.include_dir);
     translator.addIncludePath(deps.lzma.include_dir);
     translator.addIncludePath(deps.bzip2.include_dir);
@@ -473,7 +465,6 @@ fn addCImports(mod: *std.Build.Module, c_modules: CModules) void {
     mod.addImport("c_curl", c_modules.curl);
     mod.addImport("c_archive", c_modules.archive);
     mod.addImport("c_zstd", c_modules.zstd);
-    mod.addImport("c_sodium", c_modules.sodium);
     mod.addImport("c_fnmatch", c_modules.fnmatch);
     mod.addImport("c_linux", c_modules.linux);
 }
@@ -481,7 +472,6 @@ fn addCImports(mod: *std.Build.Module, c_modules: CModules) void {
 fn addVendoredIncludePaths(target: *std.Build.Module, b: *std.Build, deps: VendoredDeps) void {
     target.addIncludePath(deps.zlib.include_dir);
     target.addIncludePath(deps.curl.include_dir);
-    target.addIncludePath(deps.libsodium.include_dir);
     target.addIncludePath(deps.zstd.include_dir);
     target.addIncludePath(deps.lzma.include_dir);
     target.addIncludePath(deps.bzip2.include_dir);
@@ -503,7 +493,6 @@ fn addVendoredObjectFiles(
     artifact.addObjectFile(deps.zstd.staticLib(b, "zstd"));
     artifact.addObjectFile(deps.lzma.staticLib(b, "lzma"));
     artifact.addObjectFile(deps.curl.staticLib(b, "curl"));
-    artifact.addObjectFile(deps.libsodium.staticLib(b, "sodium"));
     artifact.addObjectFile(deps.libarchive.staticLib(b, "archive"));
     artifact.addObjectFile(deps.bzip2.prefix.path(b, "lib/libbz2.a"));
 }
@@ -870,127 +859,6 @@ fn bootstrapMbedTls(b: *std.Build, cross: ?CrossToolchain) BootstrappedPrefix {
         bootstrap.step.dependOn(c.cmake_setup_step);
         bootstrap.addDirectoryArg(c.cmake_wrapper_dir);
     }
-
-    return .{
-        .prefix = prefix,
-        .include_dir = prefix.path(b, "include"),
-    };
-}
-
-/// libsodium is the one vendored dependency NOT fetched via build.zig.zon:
-/// its source (official release tarball and GitHub tag archive alike)
-/// ships its own build.zig, and Zig's package manager unconditionally
-/// tries to run a fetched dependency's build.zig while resolving it —
-/// which fails here, since that build.zig targets a different Zig version
-/// than this project's. So this keeps the old curl+sha256sum fetch,
-/// inlined here rather than as a shared helper since it's a one-off.
-fn bootstrapLibsodium(b: *std.Build, cross: ?CrossToolchain) BootstrappedPrefix {
-    const url = "https://github.com/jedisct1/libsodium/archive/refs/tags/1.0.21-RELEASE.tar.gz";
-    const sha256 = "42e0ca94faaec901f4fbeda84b1b94b18f5309c360c66345cf52a7ab515b245b";
-    const source_dirname = "libsodium-1.0.21-RELEASE";
-
-    const download = b.addSystemCommand(&.{
-        "sh",
-        "-ceu",
-        \\url="$1"
-        \\expected="$2"
-        \\out="$3"
-        \\log="$out.log"
-        \\
-        \\: > "$log"
-        \\curl -fsSL --retry 3 -o "$out" "$url" 2>>"$log" || {
-        \\  status="$?"
-        \\  echo "vendor fetch failed, see $log" >&2
-        \\  tail -n 50 "$log" >&2 || true
-        \\  exit "$status"
-        \\}
-        \\
-        \\checksum_line="$(sha256sum "$out" 2>>"$log")" || {
-        \\  status="$?"
-        \\  echo "vendor fetch failed, see $log" >&2
-        \\  tail -n 50 "$log" >&2 || true
-        \\  exit "$status"
-        \\}
-        \\set -- $checksum_line
-        \\actual="$1"
-        \\if [ "$actual" != "$expected" ]; then
-        \\  {
-        \\    echo "sha256 mismatch for $out"
-        \\    echo "expected: $expected"
-        \\    echo "actual:   $actual"
-        \\  } >>"$log"
-        \\  echo "vendor fetch failed, see $log" >&2
-        \\  tail -n 50 "$log" >&2 || true
-        \\  rm -f "$out"
-        \\  exit 1
-        \\fi
-        ,
-        "vendor-fetch-libsodium",
-    });
-    download.addArg(url);
-    download.addArg(sha256);
-    const tarball = download.addOutputFileArg("libsodium-1.0.21-RELEASE.tar.gz");
-
-    const configure_args = appendShellSetArgs(b, &.{
-        "--disable-shared",
-        "--enable-static",
-        "--enable-minimal",
-    });
-    const cross_env = if (cross) |c|
-        b.fmt(
-            \\export CC="{s}"
-            \\export AR="{s}"
-            \\export RANLIB="{s}"
-            \\
-        , .{ c.cc, c.ar, c.ranlib })
-    else
-        "";
-    const cross_host = if (cross) |c|
-        b.fmt(" --host={s}", .{c.triple})
-    else
-        "";
-    const bootstrap_script = b.fmt(
-        \\tarball="$(realpath "$1")"
-        \\mkdir -p "$2"
-        \\prefix="$(realpath "$2")"
-        \\tmpdir="$(mktemp -d)"
-        \\cleanup() {{
-        \\  rm -rf "$tmpdir"
-        \\}}
-        \\trap cleanup EXIT INT TERM
-        \\mkdir -p "$prefix"
-        \\log="$prefix/.mere-build.log"
-        \\: > "$log"
-        \\run_logged() {{
-        \\  "$@" >>"$log" 2>&1 || {{
-        \\    status="$?"
-        \\    echo "vendor bootstrap failed, see $log" >&2
-        \\    tail -n 50 "$log" >&2 || true
-        \\    exit "$status"
-        \\  }}
-        \\}}
-        \\{s}
-        \\run_logged tar -xzf "$tarball" -C "$tmpdir"
-        \\src="$tmpdir/{s}"
-        \\build="$tmpdir/build"
-        \\mkdir -p "$build"
-        \\cd "$build"
-        \\
-        \\set -- "$src/configure" --prefix="$prefix" --libdir="$prefix/lib"{s}{s}
-        \\run_logged "$@"
-        \\run_logged make -j"$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
-        \\run_logged make install
-    ,
-        .{
-            cross_env,
-            source_dirname,
-            cross_host,
-            configure_args,
-        },
-    );
-    const bootstrap = b.addSystemCommand(&.{ "sh", "-ceu", bootstrap_script, "vendor-bootstrap-libsodium" });
-    bootstrap.addFileArg(tarball);
-    const prefix = bootstrap.addOutputDirectoryArg("libsodium");
 
     return .{
         .prefix = prefix,

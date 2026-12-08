@@ -578,11 +578,11 @@ fn attachManifestSignature(ctx: *Context, temp_dir: []const u8, pkg: *package.Pa
     };
     defer sig_file.close(io);
 
-    var sig_bytes: [sign.c.crypto_sign_BYTES]u8 = undefined;
+    var sig_bytes: [sign.signature_len]u8 = undefined;
     const n = sig_file.readPositionalAll(io, &sig_bytes, 0) catch {
         return ctx.fail(ImportError.FileSystem, sig_path, "failed to read manifest signature file");
     };
-    if (n != sign.c.crypto_sign_BYTES) {
+    if (n != sign.signature_len) {
         return ctx.fail(ImportError.SignatureInvalid, sig_path, "manifest signature has unexpected length");
     }
 
@@ -1862,8 +1862,7 @@ test "packages handles ./manifest.v1 path prefix" {
     defer std.testing.allocator.free(manifest_data);
 
     // Sign the manifest
-    var sig: [sign.c.crypto_sign_BYTES]u8 = undefined;
-    _ = sign.c.crypto_sign_detached(&sig, null, manifest_data.ptr, manifest_data.len, &secret_key.key);
+    const sig = try sign.signBytes(&secret_key.key, manifest_data);
 
     // Create package archive with ./manifest.v1 (with ./ prefix like real packages)
     const pkg_file = "path-prefix-test.tar";

@@ -19,7 +19,7 @@ const KeyKind = enum(u8) {
 };
 
 const key_header_size = 16;
-pub const public_key_file_size: u64 = key_header_size + sign_crypto.c.crypto_sign_PUBLICKEYBYTES;
+pub const public_key_file_size: u64 = key_header_size + sign_crypto.public_key_len;
 
 fn mapOpenOrCreateError(err: anyerror) SignIOError {
     return switch (err) {
@@ -109,16 +109,16 @@ fn writeKeyFile(
     out.writeStreamingAll(io, data) catch |err| return mapReadOrWriteError(err);
 }
 
-pub fn readPublicKeyFile(file_path: []const u8) SignIOError![sign_crypto.c.crypto_sign_PUBLICKEYBYTES]u8 {
-    return readKeyFile(.public, sign_crypto.c.crypto_sign_PUBLICKEYBYTES, file_path);
+pub fn readPublicKeyFile(file_path: []const u8) SignIOError![sign_crypto.public_key_len]u8 {
+    return readKeyFile(.public, sign_crypto.public_key_len, file_path);
 }
 
-pub fn readSecretKeyFile(file_path: []const u8) SignIOError![sign_crypto.c.crypto_sign_SECRETKEYBYTES]u8 {
-    return readKeyFile(.secret, sign_crypto.c.crypto_sign_SECRETKEYBYTES, file_path);
+pub fn readSecretKeyFile(file_path: []const u8) SignIOError![sign_crypto.secret_key_len]u8 {
+    return readKeyFile(.secret, sign_crypto.secret_key_len, file_path);
 }
 
-pub fn readSignatureFile(file_path: []const u8) SignIOError![sign_crypto.c.crypto_sign_BYTES]u8 {
-    return readFixedSizeFile(sign_crypto.c.crypto_sign_BYTES, file_path);
+pub fn readSignatureFile(file_path: []const u8) SignIOError![sign_crypto.signature_len]u8 {
+    return readFixedSizeFile(sign_crypto.signature_len, file_path);
 }
 
 pub fn readRawFile(file_path: []const u8) SignIOError![]u8 {
@@ -142,7 +142,7 @@ pub fn readRawFile(file_path: []const u8) SignIOError![]u8 {
 }
 
 pub fn writeSignatureFileRaw(file_path: []const u8, data: []const u8) SignIOError!void {
-    if (data.len != sign_crypto.c.crypto_sign_BYTES) return SignIOError.InvalidSize;
+    if (data.len != sign_crypto.signature_len) return SignIOError.InvalidSize;
     const io = path.currentIo();
     path.ensureParent(file_path) catch |err| return mapOpenOrCreateError(err);
     const out = if (std.fs.path.isAbsolute(file_path))
@@ -155,14 +155,14 @@ pub fn writeSignatureFileRaw(file_path: []const u8, data: []const u8) SignIOErro
 }
 
 pub fn writePublicKeyFile(file_path: []const u8, data: []const u8) SignIOError!void {
-    if (data.len != sign_crypto.c.crypto_sign_PUBLICKEYBYTES) return SignIOError.InvalidSize;
+    if (data.len != sign_crypto.public_key_len) return SignIOError.InvalidSize;
     if (path.fileExists(file_path)) return SignIOError.FileAlreadyExists;
     path.ensureParent(file_path) catch |err| return mapOpenOrCreateError(err);
     return writeKeyFile(.public, file_path, data, .{ .exclusive = true });
 }
 
 pub fn writeSecretKeyFile(file_path: []const u8, data: []const u8) SignIOError!void {
-    if (data.len != sign_crypto.c.crypto_sign_SECRETKEYBYTES) return SignIOError.InvalidSize;
+    if (data.len != sign_crypto.secret_key_len) return SignIOError.InvalidSize;
     if (path.fileExists(file_path)) return SignIOError.FileAlreadyExists;
     path.ensureParent(file_path) catch |err| return mapOpenOrCreateError(err);
 
@@ -207,7 +207,7 @@ test "sign_io: writeSignatureFileRaw and readSignatureFile roundtrip" {
     defer testing.allocator.free(sig_path);
 
     // Prepare signature-sized data
-    var data: [sign_crypto.c.crypto_sign_BYTES]u8 = undefined;
+    var data: [sign_crypto.signature_len]u8 = undefined;
     var i: usize = 0;
     while (i < data.len) : (i += 1) {
         data[i] = 0xAA;
@@ -219,7 +219,7 @@ test "sign_io: writeSignatureFileRaw and readSignatureFile roundtrip" {
     try testing.expectEqualSlices(u8, &data, &read_sig);
 
     // Writing again should overwrite the existing file
-    var overwrite: [sign_crypto.c.crypto_sign_BYTES]u8 = undefined;
+    var overwrite: [sign_crypto.signature_len]u8 = undefined;
     @memset(overwrite[0..], 0xBB);
     try writeSignatureFileRaw(sig_path, overwrite[0..]);
 
@@ -241,7 +241,7 @@ test "sign_io: writePublicKeyFile and readPublicKeyFile roundtrip" {
     defer testing.allocator.free(pub_path);
 
     // Prepare public key-sized data
-    var pub_key: [sign_crypto.c.crypto_sign_PUBLICKEYBYTES]u8 = undefined;
+    var pub_key: [sign_crypto.public_key_len]u8 = undefined;
     var i: usize = 0;
     while (i < pub_key.len) : (i += 1) {
         pub_key[i] = 0x55;
@@ -293,7 +293,7 @@ test "sign_io: oversized fixed-size files are rejected" {
     const pub_file = try std.Io.Dir.createFileAbsolute(path.currentIo(), pub_path, .{});
     defer pub_file.close(path.currentIo());
 
-    var oversized: [sign_crypto.c.crypto_sign_PUBLICKEYBYTES + 1]u8 = undefined;
+    var oversized: [sign_crypto.public_key_len + 1]u8 = undefined;
     @memset(&oversized, 0x33);
     try pub_file.writeStreamingAll(path.currentIo(), &oversized);
 
@@ -332,7 +332,7 @@ test "sign_io: readPublicKeyFile reports permission denied" {
     const pub_path = try std.fs.path.join(testing.allocator, &.{ dir, "restricted.pub" });
     defer testing.allocator.free(pub_path);
 
-    var pub_key: [sign_crypto.c.crypto_sign_PUBLICKEYBYTES]u8 = undefined;
+    var pub_key: [sign_crypto.public_key_len]u8 = undefined;
     @memset(pub_key[0..], 0x11);
 
     const file = try std.Io.Dir.createFileAbsolute(path.currentIo(), pub_path, .{});
@@ -361,7 +361,7 @@ test "sign_io: writePublicKeyFile reports permission denied" {
     const pub_path = try std.fs.path.join(testing.allocator, &.{ dir, "ro", "blocked.pub" });
     defer testing.allocator.free(pub_path);
 
-    var pub_key: [sign_crypto.c.crypto_sign_PUBLICKEYBYTES]u8 = undefined;
+    var pub_key: [sign_crypto.public_key_len]u8 = undefined;
     @memset(pub_key[0..], 0x44);
 
     try testing.expectError(SignIOError.PermissionDenied, writePublicKeyFile(pub_path, pub_key[0..]));
@@ -385,7 +385,7 @@ test "sign_io: writeSecretKeyFile reports permission denied" {
     const sec_path = try std.fs.path.join(testing.allocator, &.{ dir, "ro", "blocked.key" });
     defer testing.allocator.free(sec_path);
 
-    var sec_key: [sign_crypto.c.crypto_sign_SECRETKEYBYTES]u8 = undefined;
+    var sec_key: [sign_crypto.secret_key_len]u8 = undefined;
     @memset(sec_key[0..], 0x77);
 
     try testing.expectError(SignIOError.PermissionDenied, writeSecretKeyFile(sec_path, sec_key[0..]));
@@ -409,7 +409,7 @@ test "sign_io: writeSecretKeyFile leaves no partial target on failure" {
     const sec_path = try std.fs.path.join(testing.allocator, &.{ dir, "ro", "blocked.key" });
     defer testing.allocator.free(sec_path);
 
-    var sec_key: [sign_crypto.c.crypto_sign_SECRETKEYBYTES]u8 = undefined;
+    var sec_key: [sign_crypto.secret_key_len]u8 = undefined;
     @memset(sec_key[0..], 0x88);
 
     try testing.expectError(SignIOError.PermissionDenied, writeSecretKeyFile(sec_path, sec_key[0..]));
@@ -428,7 +428,7 @@ test "sign_io: writeSecretKeyFile creates file with owner-only permissions" {
     const sec_path = try std.fs.path.join(testing.allocator, &.{ dir, "secure.key" });
     defer testing.allocator.free(sec_path);
 
-    var sec_key: [sign_crypto.c.crypto_sign_SECRETKEYBYTES]u8 = undefined;
+    var sec_key: [sign_crypto.secret_key_len]u8 = undefined;
     @memset(sec_key[0..], 0x99);
 
     try writeSecretKeyFile(sec_path, sec_key[0..]);
@@ -456,7 +456,7 @@ test "sign_io: wrapped key files reject raw payloads" {
     const file = try std.Io.Dir.createFileAbsolute(path.currentIo(), pub_path, .{});
     defer file.close(path.currentIo());
 
-    var pub_key: [sign_crypto.c.crypto_sign_PUBLICKEYBYTES]u8 = undefined;
+    var pub_key: [sign_crypto.public_key_len]u8 = undefined;
     @memset(pub_key[0..], 0x12);
     try file.writeStreamingAll(path.currentIo(), pub_key[0..]);
 

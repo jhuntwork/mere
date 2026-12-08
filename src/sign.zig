@@ -6,13 +6,15 @@ const sign_crypto = @import("sign_crypto.zig");
 const sign_io = @import("sign_io.zig");
 const errors = @import("errors.zig");
 
-pub const c = sign_crypto.c;
+pub const public_key_len = sign_crypto.public_key_len;
+pub const secret_key_len = sign_crypto.secret_key_len;
+pub const signature_len = sign_crypto.signature_len;
+pub const seed_len = sign_crypto.seed_len;
 
 const Std = errors.StandardErrors;
 pub const SignError = Std.OutOfMemory || Std.FileSystem || Std.PermissionDenied || Std.InvalidInput || error{
     InvalidKey,
     VerifyFailed,
-    SodiumInitFailed,
 };
 
 pub const ManifestSignatureFormat = enum {
@@ -24,11 +26,10 @@ pub const MANIFEST_SIGNATURE_DOMAIN_V2 = "MERE\x00package-manifest\x00signature-
 pub const MANIFEST_SIGNATURE_MAGIC: *const [8]u8 = "MERESIG\x00";
 pub const MANIFEST_SIGNATURE_VERSION_V2: u16 = 2;
 pub const MANIFEST_SIGNATURE_ALGORITHM_ED25519: u16 = 1;
-pub const MANIFEST_SIGNATURE_ENVELOPE_V2_SIZE = 8 + 2 + 2 + c.crypto_sign_BYTES;
+pub const MANIFEST_SIGNATURE_ENVELOPE_V2_SIZE = 8 + 2 + 2 + signature_len;
 
 fn mapCryptoError(err: sign_crypto.CryptoError) SignError {
     switch (err) {
-        sign_crypto.CryptoError.SodiumInitFailed => return SignError.SodiumInitFailed,
         sign_crypto.CryptoError.InvalidInput => return SignError.InvalidKey,
         sign_crypto.CryptoError.CryptoFailed => return SignError.VerifyFailed,
     }
@@ -55,9 +56,9 @@ fn mapIOError(err: sign_io.SignIOError, is_read: bool) SignError {
 
 pub const KeyResolverFn = fn (ctx: *Context) SignError![]const u8;
 
-pub const SignerFn = fn (ctx: *Context, key_path: []const u8, file_path: []const u8) SignError![c.crypto_sign_BYTES]u8;
+pub const SignerFn = fn (ctx: *Context, key_path: []const u8, file_path: []const u8) SignError![signature_len]u8;
 
-fn defaultSigner(ctx: *Context, key_path: []const u8, file_path: []const u8) SignError![c.crypto_sign_BYTES]u8 {
+fn defaultSigner(ctx: *Context, key_path: []const u8, file_path: []const u8) SignError![signature_len]u8 {
     var secret_key = SecretKey.loadFromFile(key_path) catch |err| return err;
     defer secret_key.deinit();
 
@@ -99,11 +100,11 @@ pub fn signWithResolvedKey(
     file_path: []const u8,
     signer: ?*const SignerFn,
     resolver: ?*const KeyResolverFn,
-) SignError![c.crypto_sign_BYTES]u8 {
+) SignError![signature_len]u8 {
     const key_path = resolveSigningKey(ctx, resolver) catch |err| return err;
     defer ctx.allocator.free(key_path);
 
-    var sig: [c.crypto_sign_BYTES]u8 = undefined;
+    var sig: [signature_len]u8 = undefined;
     if (signer) |s| {
         sig = s(ctx, key_path, file_path) catch |err| return err;
     } else {
@@ -114,7 +115,7 @@ pub fn signWithResolvedKey(
 
 /// Public key for Ed25519 signatures
 pub const PublicKey = struct {
-    key: [c.crypto_sign_PUBLICKEYBYTES]u8,
+    key: [public_key_len]u8,
 
     pub fn loadFromFile(path: []const u8) SignError!PublicKey {
         const key = sign_io.readPublicKeyFile(path) catch |e| return mapIOReadError(e);
@@ -141,11 +142,11 @@ pub const PublicKey = struct {
 
 /// Secret key for Ed25519 signatures
 pub const SecretKey = struct {
-    key: [c.crypto_sign_SECRETKEYBYTES]u8,
+    key: [secret_key_len]u8,
 
     pub fn loadFromFile(path: []const u8) SignError!SecretKey {
         const key = sign_io.readSecretKeyFile(path) catch |e| return mapIOReadError(e);
-        const expected = sign_crypto.deriveKeypairFromSeed(key[0..c.crypto_sign_SEEDBYTES]) catch |err| return mapCryptoError(err);
+        const expected = sign_crypto.deriveKeypairFromSeed(key[0..seed_len]) catch |err| return mapCryptoError(err);
         if (!std.mem.eql(u8, key[0..], expected.secret[0..])) {
             return SignError.InvalidKey;
         }
@@ -158,8 +159,8 @@ pub const SecretKey = struct {
     }
 
     pub fn derivePublicKey(self: *const SecretKey) PublicKey {
-        var public_key: [c.crypto_sign_PUBLICKEYBYTES]u8 = undefined;
-        const offset = c.crypto_sign_SECRETKEYBYTES - c.crypto_sign_PUBLICKEYBYTES;
+        var public_key: [public_key_len]u8 = undefined;
+        const offset = secret_key_len - public_key_len;
         @memcpy(&public_key, self.key[offset..]);
         return PublicKey{ .key = public_key };
     }
@@ -253,8 +254,8 @@ fn getFileHash(ctx: *Context, file_path: []const u8) SignError![32]u8 {
     return result;
 }
 
-pub fn signBytes(secret_key_bytes: []const u8, msg: []const u8) SignError![c.crypto_sign_BYTES]u8 {
-    if (secret_key_bytes.len != c.crypto_sign_SECRETKEYBYTES) {
+pub fn signBytes(secret_key_bytes: []const u8, msg: []const u8) SignError![signature_len]u8 {
+    if (secret_key_bytes.len != secret_key_len) {
         return SignError.InvalidKey;
     }
     const res = sign_crypto.signDetached(secret_key_bytes, msg) catch |err| return mapCryptoError(err);
@@ -262,10 +263,10 @@ pub fn signBytes(secret_key_bytes: []const u8, msg: []const u8) SignError![c.cry
 }
 
 pub fn verifyBytes(public_key_bytes: []const u8, msg: []const u8, sig: []const u8) SignError!void {
-    if (public_key_bytes.len != c.crypto_sign_PUBLICKEYBYTES) {
+    if (public_key_bytes.len != public_key_len) {
         return SignError.InvalidKey;
     }
-    if (sig.len != c.crypto_sign_BYTES) {
+    if (sig.len != signature_len) {
         return SignError.VerifyFailed;
     }
     const ok = sign_crypto.verifyDetached(public_key_bytes, msg, sig) catch |err| return mapCryptoError(err);
@@ -291,7 +292,7 @@ pub fn signManifestBytes(
     return switch (format) {
         .legacy_raw => blk: {
             const signature = try signBytes(secret_key_bytes, manifest_bytes);
-            const encoded = allocator.alloc(u8, c.crypto_sign_BYTES) catch return SignError.OutOfMemory;
+            const encoded = allocator.alloc(u8, signature_len) catch return SignError.OutOfMemory;
             @memcpy(encoded, &signature);
             break :blk encoded;
         },
@@ -314,7 +315,7 @@ fn decodeManifestSignature(
     format: ManifestSignatureFormat,
 ) SignError![]const u8 {
     return switch (format) {
-        .legacy_raw => if (signature_bytes.len == c.crypto_sign_BYTES)
+        .legacy_raw => if (signature_bytes.len == signature_len)
             signature_bytes
         else
             SignError.VerifyFailed,
@@ -339,7 +340,7 @@ pub fn writeSignatureFileWithResolver(
     signature_path: []const u8,
     signer: ?*const SignerFn,
     resolver: ?*const KeyResolverFn,
-) SignError![c.crypto_sign_BYTES]u8 {
+) SignError![signature_len]u8 {
     // Resolve & sign in one operation (single signer invocation)
     const signature = signWithResolvedKey(ctx, file_path, signer, resolver) catch |err| return err;
 
@@ -361,7 +362,7 @@ fn determineSignaturePath(
     };
 }
 
-fn loadSignatureBytes(sig_path: []const u8) SignError![c.crypto_sign_BYTES]u8 {
+fn loadSignatureBytes(sig_path: []const u8) SignError![signature_len]u8 {
     return sign_io.readSignatureFile(sig_path) catch |e| {
         switch (e) {
             sign_io.SignIOError.InvalidSize => return SignError.VerifyFailed,
@@ -373,7 +374,7 @@ fn loadSignatureBytes(sig_path: []const u8) SignError![c.crypto_sign_BYTES]u8 {
 fn resolveAndLoadSignature(
     file_path: []const u8,
     signature_path: ?[]const u8,
-) SignError![c.crypto_sign_BYTES]u8 {
+) SignError![signature_len]u8 {
     var sig_path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const sig_path = try determineSignaturePath(file_path, signature_path, &sig_path_buf);
     return try loadSignatureBytes(sig_path);
@@ -776,8 +777,6 @@ test "verifyManifestWithTrustedFingerprints returns manifest bytes usable after 
     }
     const ctx = &test_env.ctx;
 
-    if (c.sodium_init() < 0) return error.SodiumInitFailed;
-
     const secret_key_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, ".mere", "keys", "mere.key" });
     defer ctx.allocator.free(secret_key_path);
     const secret_key = try SecretKey.loadFromFile(secret_key_path);
@@ -859,12 +858,6 @@ test "generateKeyPair, signFile and verifySignature" {
 
     const ctx = &test_env.ctx;
     ctx.debug("test: assign ctx", .{});
-
-    ctx.debug("test: libsodium init", .{});
-    ctx.debug("initializing libsodium for testing...", .{});
-    if (c.sodium_init() < 0) {
-        return error.SodiumInitFailed;
-    }
 
     ctx.debug("test: create test file path", .{});
     const test_file_path = try std.fs.path.join(testing.allocator, &.{ test_env.path, "test_file.txt" });
@@ -1529,12 +1522,6 @@ test "writeSignatureFileWithResolver produces valid signature" {
     // Use the context from the test environment
     var ctx = test_env.ctx;
 
-    // Initialize libsodium
-    ctx.debug("initializing libsodium for testing...", .{});
-    if (c.sodium_init() < 0) {
-        return error.SodiumInitFailed;
-    }
-
     // Create a test file to sign
     const test_file_path = try std.fs.path.join(testing.allocator, &.{ test_env.path, "test_file_bytes.txt" });
     defer testing.allocator.free(test_file_path);
@@ -1568,7 +1555,7 @@ test "writeSignatureFileWithResolver produces valid signature" {
     const signature_bytes = try writeSignatureFileWithResolver(&ctx, test_file_path, sig_path, null, null);
 
     // Verify the signature bytes length
-    try testing.expectEqual(c.crypto_sign_BYTES, signature_bytes.len);
+    try testing.expectEqual(signature_len, signature_bytes.len);
 
     // Verify the signature using the existing verifySignature function
     try verifySignature(&ctx, test_file_path, public_key_path, sig_path);
@@ -1578,7 +1565,7 @@ test "writeSignatureFileWithResolver produces valid signature" {
     defer ctx.allocator.free(hex_signature);
 
     // Verify the hex signature length (each byte becomes 2 hex chars)
-    try testing.expectEqual(c.crypto_sign_BYTES * 2, hex_signature.len);
+    try testing.expectEqual(signature_len * 2, hex_signature.len);
 
     // Verify that the hex signature is valid hex
     for (hex_signature) |char| {
@@ -1589,7 +1576,7 @@ test "writeSignatureFileWithResolver produces valid signature" {
     }
 
     // Convert hex back to bytes and verify it matches the original signature
-    var decoded_sig: [c.crypto_sign_BYTES]u8 = undefined;
+    var decoded_sig: [signature_len]u8 = undefined;
     _ = try std.fmt.hexToBytes(&decoded_sig, hex_signature);
     try testing.expectEqualSlices(u8, &signature_bytes, &decoded_sig);
 }
@@ -1608,11 +1595,6 @@ test "signBytes and verifyBytes pure API" {
     }
     _ = test_env.ctx;
 
-    // Ensure libsodium is initialized for tests (idempotent)
-    if (c.sodium_init() < 0) {
-        return error.SodiumInitFailed;
-    }
-
     const msg = "hello-sign-test";
 
     var kp = try generateKeyPair();
@@ -1625,7 +1607,7 @@ test "signBytes and verifyBytes pure API" {
     try verifyBytes(kp.public_key.key[0..], msg, signature[0..]);
 
     // Tamper with the signature and ensure verification fails
-    var tampered: [c.crypto_sign_BYTES]u8 = signature;
+    var tampered: [signature_len]u8 = signature;
     tampered[0] = tampered[0] ^ 0x01;
     try testing.expectError(SignError.VerifyFailed, verifyBytes(kp.public_key.key[0..], msg, tampered[0..]));
 }
@@ -1644,11 +1626,11 @@ test "sign: rfc8032 ed25519 test vector 1 (empty message)" {
     _ = try std.fmt.hexToBytes(&seed, seed_hex);
     var pub_key: [32]u8 = undefined;
     _ = try std.fmt.hexToBytes(&pub_key, pub_hex);
-    var expected_sig: [c.crypto_sign_BYTES]u8 = undefined;
+    var expected_sig: [signature_len]u8 = undefined;
     _ = try std.fmt.hexToBytes(&expected_sig, sig_hex);
 
     // Construct libsodium-style secret key as seed||pub
-    var secret: [c.crypto_sign_SECRETKEYBYTES]u8 = undefined;
+    var secret: [secret_key_len]u8 = undefined;
     std.mem.copyForwards(u8, secret[0..32], seed[0..]);
     std.mem.copyForwards(u8, secret[32 .. 32 + pub_key.len], pub_key[0..]);
 
@@ -1724,10 +1706,6 @@ test "standardized error handling" {
     try testing.expectError(SignError.InvalidKey, SecretKey.loadFromFile(invalid_key_path));
 
     // Test 4: VerifyFailed error for signature verification
-    if (c.sodium_init() < 0) {
-        return error.SodiumInitFailed;
-    }
-
     // Generate a valid key pair
     var key_pair = try generateKeyPair();
     defer key_pair.secret_key.deinit();
@@ -1755,9 +1733,6 @@ test "standardized error handling" {
     const short_sig = @as([32]u8, @splat(1)); // Too short for a signature
     try testing.expectError(SignError.VerifyFailed, verifyBytes(key_pair.public_key.key[0..], test_msg, short_sig[0..]));
 
-    // Test 6: SodiumInitFailed is preserved as domain-specific error
-    // This is tested implicitly through libsodium initialization
-
     // Test 7: Ensure all standard errors are defined in the error set
     // This is a compile-time check - if these don't compile, the error set is incomplete
     _ = SignError.OutOfMemory catch {};
@@ -1766,7 +1741,6 @@ test "standardized error handling" {
     _ = SignError.InvalidInput catch {};
     _ = SignError.InvalidKey catch {};
     _ = SignError.VerifyFailed catch {};
-    _ = SignError.SodiumInitFailed catch {};
 }
 
 test "error mapping functions work correctly" {
@@ -1870,10 +1844,6 @@ test "Property 2: Diagnostic Context Preservation in sign module error propagati
             },
             4 => {
                 // Test 5: Verify bytes with invalid signature
-                if (c.sodium_init() < 0) {
-                    return error.SodiumInitFailed;
-                }
-
                 const msg = "test message";
                 var kp = try generateKeyPair();
                 defer kp.secret_key.deinit();
@@ -1906,7 +1876,7 @@ test "SecretKey.loadFromFile rejects mismatched embedded public key" {
     defer testing.allocator.free(key_path);
 
     var tampered = kp.secret_key.key;
-    tampered[c.crypto_sign_SECRETKEYBYTES - 1] ^= 0x01;
+    tampered[secret_key_len - 1] ^= 0x01;
 
     const file = try std.Io.Dir.createFileAbsolute(path_mod.currentIo(), key_path, .{});
     defer file.close(path_mod.currentIo());
@@ -2216,13 +2186,13 @@ fn readHexFixture(allocator: std.mem.Allocator, fixture_path: []const u8) ![]u8 
 }
 
 const SignatureFixtureKeyPair = struct {
-    public: [c.crypto_sign_PUBLICKEYBYTES]u8,
-    secret: [c.crypto_sign_SECRETKEYBYTES]u8,
+    public: [public_key_len]u8,
+    secret: [secret_key_len]u8,
 };
 
 fn signatureFixtureKeyPair() !SignatureFixtureKeyPair {
     const seed_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
-    var seed: [c.crypto_sign_SEEDBYTES]u8 = undefined;
+    var seed: [seed_len]u8 = undefined;
     _ = try std.fmt.hexToBytes(&seed, seed_hex);
     const key_pair = try sign_crypto.deriveKeypairFromSeed(&seed);
     return .{ .public = key_pair.public, .secret = key_pair.secret };

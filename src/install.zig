@@ -3074,7 +3074,7 @@ test "multi-repository install uses priority and resolves dependencies across re
     const sig_a = try sign.signWithResolvedKey(ctx, pkg_a_file, null, null);
 
     // Duplicate raw signature bytes into allocator-owned buffer for persistence.
-    const sig_len = sign.c.crypto_sign_BYTES;
+    const sig_len = sign.signature_len;
     var sig_buf = try ctx.allocator.alloc(u8, sig_len);
     std.mem.copyForwards(u8, sig_buf, sig_a[0..sig_len]);
     pkg_a.signature = sig_buf[0..sig_len];
@@ -3148,7 +3148,7 @@ test "multi-repository install uses priority and resolves dependencies across re
     const sig_b = try sign.signWithResolvedKey(ctx, pkg_b_file, null, null);
 
     // Duplicate raw signature bytes into allocator-owned buffer for persistence.
-    const sig_len_b = sign.c.crypto_sign_BYTES;
+    const sig_len_b = sign.signature_len;
     var sig_buf_b = try ctx.allocator.alloc(u8, sig_len_b);
     std.mem.copyForwards(u8, sig_buf_b, sig_b[0..sig_len_b]);
     pkg_b.signature = sig_buf_b[0..sig_len_b];
@@ -3609,7 +3609,7 @@ test "integration: full install pipeline publishes named profile root" {
     // Sign package A
     ctx.signing_key_path = key_path;
     const sig_a = try sign.signWithResolvedKey(ctx, pkg_a_file, null, null);
-    const sig_len = sign.c.crypto_sign_BYTES;
+    const sig_len = sign.signature_len;
     var sig_buf_a = try ctx.allocator.alloc(u8, sig_len);
     std.mem.copyForwards(u8, sig_buf_a, sig_a[0..sig_len]);
     pkg_a.signature = sig_buf_a[0..sig_len];
@@ -3910,7 +3910,7 @@ test "integration: named profile lifecycle replaces root atomically and additive
     // Sign package A
     ctx.signing_key_path = key_path;
     const sig_a = try sign.signWithResolvedKey(ctx, pkg_a_file, null, null);
-    const sig_len = sign.c.crypto_sign_BYTES;
+    const sig_len = sign.signature_len;
     var sig_buf_a = try ctx.allocator.alloc(u8, sig_len);
     std.mem.copyForwards(u8, sig_buf_a, sig_a[0..sig_len]);
     pkg_a.signature = sig_buf_a[0..sig_len];
@@ -4185,7 +4185,7 @@ test "integration: symlink tree conflict detection" {
 
     ctx.signing_key_path = key_path;
     const sig_x = try sign.signWithResolvedKey(ctx, pkg_x_file, null, null);
-    const sig_len = sign.c.crypto_sign_BYTES;
+    const sig_len = sign.signature_len;
     var sig_buf_x = try ctx.allocator.alloc(u8, sig_len);
     std.mem.copyForwards(u8, sig_buf_x, sig_x[0..sig_len]);
     pkg_x.signature = sig_buf_x[0..sig_len];
@@ -4419,7 +4419,7 @@ test "integration: multi-repository priority selection" {
     var repo_low = try Repository.init(ctx, low_repo_dir, false);
     defer repo_low.deinit();
 
-    const sig_len = sign.c.crypto_sign_BYTES;
+    const sig_len = sign.signature_len;
 
     // Create packages directories
     const packages_dir_high = try std.fs.path.join(std.testing.allocator, &.{ high_repo_dir, "packages" });
@@ -4712,7 +4712,7 @@ test "integration: garbage collection removes unreferenced store paths" {
     var repo = try Repository.init(ctx, repo_dir, false);
     defer repo.deinit();
 
-    const sig_len = sign.c.crypto_sign_BYTES;
+    const sig_len = sign.signature_len;
     const packages_dir = try std.fs.path.join(std.testing.allocator, &.{ repo_dir, "packages" });
     defer std.testing.allocator.free(packages_dir);
     try path.ensureDirExists(packages_dir);
@@ -5457,7 +5457,7 @@ fn createSignedTestPackage(
 
     ctx.signing_key_path = key_path;
     const sig = try sign.signWithResolvedKey(ctx, pkg_file, null, null);
-    const sig_len = sign.c.crypto_sign_BYTES;
+    const sig_len = sign.signature_len;
     const sig_buf = try ctx.allocator.alloc(u8, sig_len);
     std.mem.copyForwards(u8, sig_buf, sig[0..sig_len]);
     pkg.signature = sig_buf[0..sig_len];
