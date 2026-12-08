@@ -303,12 +303,12 @@ pub const ErrorContext = struct {
     pub fn formatWithMessage(self: ErrorContext, allocator: std.mem.Allocator, error_message: []const u8) ![]const u8 {
         if (self.subject) |subj| {
             if (self.details) |det| {
-                return std.fmt.allocPrint(allocator, "{s}: \"{s}\" - {s}", .{ error_message, subj, det });
+                return allocator.print("{s}: \"{s}\" - {s}", .{ error_message, subj, det });
             } else {
-                return std.fmt.allocPrint(allocator, "{s}: \"{s}\"", .{ error_message, subj });
+                return allocator.print("{s}: \"{s}\"", .{ error_message, subj });
             }
         } else {
-            return std.fmt.allocPrint(allocator, "{s}", .{error_message});
+            return allocator.print("{s}", .{error_message});
         }
     }
 };
@@ -324,7 +324,7 @@ pub const DiagnosticContext = struct {
     /// Optional additional details
     details: ?[]const u8 = null,
     /// Source location (for debugging)
-    location: ?std.builtin.SourceLocation = null,
+    location: ?std.lang.SourceLocation = null,
 
     /// Initialize an empty diagnostic context
     pub fn init() DiagnosticContext {
@@ -707,14 +707,14 @@ test "ErrorContext follows new message pattern" {
 
         // If subject is present, verify it appears in quotes
         if (tc.ctx.subject) |subj| {
-            const expected_subject_part = try std.fmt.allocPrint(testing.allocator, "\"{s}\"", .{subj});
+            const expected_subject_part = try testing.allocator.print("\"{s}\"", .{subj});
             defer testing.allocator.free(expected_subject_part);
             try testing.expect(std.mem.indexOf(u8, formatted, expected_subject_part) != null);
         }
 
         // If details are present, verify they appear after " - "
         if (tc.ctx.details) |det| {
-            const expected_details_part = try std.fmt.allocPrint(testing.allocator, " - {s}", .{det});
+            const expected_details_part = try testing.allocator.print(" - {s}", .{det});
             defer testing.allocator.free(expected_details_part);
             try testing.expect(std.mem.indexOf(u8, formatted, expected_details_part) != null);
         }
@@ -753,14 +753,14 @@ test "Property 3: Error Message Format Consistency" {
 
         // 2. If subject is present, it must appear in quotes
         if (subject) |subj| {
-            const subject_pattern = try std.fmt.allocPrint(testing.allocator, "\"{s}\"", .{subj});
+            const subject_pattern = try testing.allocator.print("\"{s}\"", .{subj});
             defer testing.allocator.free(subject_pattern);
             try testing.expect(std.mem.indexOf(u8, formatted, subject_pattern) != null);
         }
 
         // 3. If details are present, they must appear after " - "
         if (detail) |det| {
-            const details_pattern = try std.fmt.allocPrint(testing.allocator, " - {s}", .{det});
+            const details_pattern = try testing.allocator.print(" - {s}", .{det});
             defer testing.allocator.free(details_pattern);
             try testing.expect(std.mem.indexOf(u8, formatted, details_pattern) != null);
         }
@@ -834,7 +834,7 @@ test "Property 6: Resource Information Inclusion" {
             try testing.expect(std.mem.indexOf(u8, formatted, subject) != null);
 
             // Subject should appear in quotes per the format spec
-            const expected_subject_part = try std.fmt.allocPrint(testing.allocator, "\"{s}\"", .{subject});
+            const expected_subject_part = try testing.allocator.print("\"{s}\"", .{subject});
             defer testing.allocator.free(expected_subject_part);
             try testing.expect(std.mem.indexOf(u8, formatted, expected_subject_part) != null);
 

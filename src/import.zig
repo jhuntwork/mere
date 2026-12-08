@@ -147,7 +147,7 @@ fn extractArchiveToTemp(ctx: *Context, archive_path: []const u8) !ExtractResult 
         return ctx.fail(ImportError.FileSystem, archive_path, "failed to create temp dir");
     };
 
-    const temp_dir = try std.fmt.allocPrint(ctx.allocator, "/tmp/{s}", .{temp_dir_result.sub_path});
+    const temp_dir = try ctx.allocator.print("/tmp/{s}", .{temp_dir_result.sub_path});
 
     // The package manifest's content hash covers setuid, setgid and sticky bits,
     // so the importer must restore them. libarchive drops them when the
@@ -493,7 +493,7 @@ pub fn storeArtifactAtomically(ctx: *Context, pkg: *const package.Package, final
     var random_bytes: [8]u8 = undefined;
     io.random(&random_bytes);
     const random_hex = std.fmt.bytesToHex(random_bytes, .lower);
-    const repo_pkg_temp_path = try std.fmt.allocPrint(ctx.allocator, "{s}.{s}.tmp", .{ repo_pkg_path, random_hex[0..] });
+    const repo_pkg_temp_path = try ctx.allocator.print("{s}.{s}.tmp", .{ repo_pkg_path, random_hex[0..] });
 
     p.copyFile(final_pkg_path, repo_pkg_temp_path) catch {
         defer ctx.allocator.free(repo_pkg_path);
@@ -894,8 +894,7 @@ fn prepareImportRecord(ctx: *Context, file_path: []const u8) !PreparedImportReco
 }
 
 fn packageTupleKey(ctx: *Context, pkg_ptr: *const package.Package) ![]const u8 {
-    return std.fmt.allocPrint(
-        ctx.allocator,
+    return ctx.allocator.print(
         "{s}|{s}|{d}|{s}",
         .{ pkg_ptr.name.?, pkg_ptr.version.?, pkg_ptr.release.?, pkg_ptr.arch.? },
     );
@@ -1804,7 +1803,7 @@ test "signDb creates valid signature" {
     // Sign the database file
     // Instead of using Repository.signDb, use sign.signFile directly
     // Compute signature path first
-    const sig_path = try std.fmt.allocPrint(std.testing.allocator, "{s}.sig", .{db_path});
+    const sig_path = try std.testing.allocator.print("{s}.sig", .{db_path});
     defer std.testing.allocator.free(sig_path);
 
     // Set the signing key path in the context
@@ -2076,7 +2075,7 @@ test "packages allows older created_at during dev import when force-replacing" {
             try projection_index.writeFile(ctx_inner.allocator, content_dir, &projection);
 
             // Create archive
-            const pkg_file = try std.fmt.allocPrint(std.testing.allocator, "{s}.tar", .{name});
+            const pkg_file = try std.testing.allocator.print("{s}.tar", .{name});
             defer std.testing.allocator.free(pkg_file);
 
             const pkg_path = try std.fs.path.join(std.testing.allocator, &.{ env.path, pkg_file });

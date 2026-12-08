@@ -658,7 +658,7 @@ fn formatTempName(buf: *[name_max]u8, name: []const u8) []const u8 {
     path_mod.currentIo().random(&random_bytes);
     const hex = std.fmt.bytesToHex(random_bytes, .lower);
     const prefix = name[0..@min(name.len, temp_prefix_max)];
-    return std.fmt.bufPrint(buf, ".{s}" ++ temp_marker ++ "{s}", .{ prefix, hex }) catch unreachable;
+    return std.mem.print(buf, ".{s}" ++ temp_marker ++ "{s}", .{ prefix, hex }) catch unreachable;
 }
 
 fn renameEntry(dir: std.Io.Dir, old_name: []const u8, new_name: []const u8, flags: linux.RENAME) Error!void {
@@ -1318,7 +1318,7 @@ test "syncTree bounds workers and synchronizes every regular file once" {
     try path_mod.ensureDirExists(root_dir);
 
     for (0..file_count) |index| {
-        const file_path = try std.fmt.allocPrint(allocator, "{s}/file-{d}", .{ root_dir, index });
+        const file_path = try allocator.print("{s}/file-{d}", .{ root_dir, index });
         defer allocator.free(file_path);
         var file = try std.Io.Dir.createFileAbsolute(testIo(), file_path, .{});
         file.close(testIo());

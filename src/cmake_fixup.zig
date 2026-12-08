@@ -122,7 +122,7 @@ pub fn fixupFile(allocator: std.mem.Allocator, file_path: []const u8) CmakeFixup
                 continue;
             };
             // Pattern 2: *_INSTALL_PREFIX block
-            const replacement = std.fmt.allocPrint(allocator, "set({s} \"/usr\")", .{var_name}) catch {
+            const replacement = allocator.print("set({s} \"/usr\")", .{var_name}) catch {
                 return CmakeFixupError.OutOfMemory;
             };
             defer allocator.free(replacement);

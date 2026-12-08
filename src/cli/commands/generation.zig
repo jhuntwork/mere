@@ -20,17 +20,17 @@ fn emitGenerationActivationStatus(
     boot_artifacts_staged: ?usize,
 ) void {
     var gen_buf: [32]u8 = undefined;
-    const gen_text = std.fmt.bufPrint(&gen_buf, "{d}", .{gen_num}) catch return;
+    const gen_text = std.mem.print(&gen_buf, "{d}", .{gen_num}) catch return;
 
     if (etc_copied != null and etc_unchanged != null and etc_differing != null) {
         var copied_buf: [32]u8 = undefined;
         var unchanged_buf: [32]u8 = undefined;
         var differing_buf: [32]u8 = undefined;
         var boot_buf: [32]u8 = undefined;
-        const copied_text = std.fmt.bufPrint(&copied_buf, "{d}", .{etc_copied.?}) catch return;
-        const unchanged_text = std.fmt.bufPrint(&unchanged_buf, "{d}", .{etc_unchanged.?}) catch return;
-        const differing_text = std.fmt.bufPrint(&differing_buf, "{d}", .{etc_differing.?}) catch return;
-        const boot_text = std.fmt.bufPrint(&boot_buf, "{d}", .{boot_artifacts_staged.?}) catch return;
+        const copied_text = std.mem.print(&copied_buf, "{d}", .{etc_copied.?}) catch return;
+        const unchanged_text = std.mem.print(&unchanged_buf, "{d}", .{etc_unchanged.?}) catch return;
+        const differing_text = std.mem.print(&differing_buf, "{d}", .{etc_differing.?}) catch return;
+        const boot_text = std.mem.print(&boot_buf, "{d}", .{boot_artifacts_staged.?}) catch return;
         const segments = [_]mere.ui.Segment{
             .{ .text = "generation ", .kind = .normal },
             .{ .text = "activated", .kind = .success },
@@ -287,7 +287,7 @@ pub fn handleKeep(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
         return types.CommandResult{
             .success = false,
             .exit_code = 2,
-            .message = try std.fmt.allocPrint(ctx.allocator, "invalid generation number: {s}", .{gen_str}),
+            .message = try ctx.allocator.print("invalid generation number: {s}", .{gen_str}),
         };
     };
 
@@ -313,7 +313,7 @@ pub fn handleKeep(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     if (try syncGCRoots(ctx, profile_dir)) |result| return result;
 
     var gen_buf: [32]u8 = undefined;
-    const gen_text = std.fmt.bufPrint(&gen_buf, "{d}", .{gen_num}) catch return MereError.OutOfMemory;
+    const gen_text = std.mem.print(&gen_buf, "{d}", .{gen_num}) catch return MereError.OutOfMemory;
     const segments = [_]mere.ui.Segment{
         .{ .text = "generation ", .kind = .normal },
         .{ .text = "marked as kept", .kind = .success },
@@ -334,7 +334,7 @@ pub fn handleUnkeep(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
         return types.CommandResult{
             .success = false,
             .exit_code = 2,
-            .message = try std.fmt.allocPrint(ctx.allocator, "invalid generation number: {s}", .{gen_str}),
+            .message = try ctx.allocator.print("invalid generation number: {s}", .{gen_str}),
         };
     };
 
@@ -357,7 +357,7 @@ pub fn handleUnkeep(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
     if (try syncGCRoots(ctx, profile_dir)) |result| return result;
 
     var gen_buf: [32]u8 = undefined;
-    const gen_text = std.fmt.bufPrint(&gen_buf, "{d}", .{gen_num}) catch return MereError.OutOfMemory;
+    const gen_text = std.mem.print(&gen_buf, "{d}", .{gen_num}) catch return MereError.OutOfMemory;
     const segments = [_]mere.ui.Segment{
         .{ .text = "generation ", .kind = .normal },
         .{ .text = "keep marker removed", .kind = .success },
@@ -378,7 +378,7 @@ pub fn handleDelete(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
         return types.CommandResult{
             .success = false,
             .exit_code = 2,
-            .message = try std.fmt.allocPrint(ctx.allocator, "invalid generation number: {s}", .{gen_str}),
+            .message = try ctx.allocator.print("invalid generation number: {s}", .{gen_str}),
         };
     };
 
@@ -406,7 +406,7 @@ pub fn handleDelete(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
     };
 
     var gen_buf: [32]u8 = undefined;
-    const gen_text = std.fmt.bufPrint(&gen_buf, "{d}", .{gen_num}) catch return MereError.OutOfMemory;
+    const gen_text = std.mem.print(&gen_buf, "{d}", .{gen_num}) catch return MereError.OutOfMemory;
     const segments = [_]mere.ui.Segment{
         .{ .text = "generation ", .kind = .normal },
         .{ .text = "deleted", .kind = .success },
@@ -427,7 +427,7 @@ pub fn handleActivate(ctx: *mere.Context, args: *const types.ParsedArgs) MereErr
         return types.CommandResult{
             .success = false,
             .exit_code = 2,
-            .message = try std.fmt.allocPrint(ctx.allocator, "invalid generation number: {s}", .{gen_str}),
+            .message = try ctx.allocator.print("invalid generation number: {s}", .{gen_str}),
         };
     };
 
@@ -445,7 +445,7 @@ pub fn handleActivate(ctx: *mere.Context, args: *const types.ParsedArgs) MereErr
 
     // Verify generation exists
     var gen_name_buf: [64]u8 = undefined;
-    const gen_name = std.fmt.bufPrint(&gen_name_buf, "gen-{d}", .{gen_num}) catch {
+    const gen_name = std.mem.print(&gen_name_buf, "gen-{d}", .{gen_num}) catch {
         return MereError.Internal;
     };
 

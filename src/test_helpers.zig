@@ -52,24 +52,24 @@ fn makeWritable(dir_path: []const u8) void {
 }
 
 /// Simple test env struct that holds a temporary directory and its path
-pub const fixture_arch = if (builtin.cpu.arch == .aarch64) "aarch64" else "x86_64";
-pub const fixture_interpreter = if (builtin.cpu.arch == .aarch64) "/lib/ld-musl-aarch64.so.1" else "/lib/ld-musl-x86_64.so.1";
+pub const fixture_arch = if (builtin.target.cpu.arch == .aarch64) "aarch64" else "x86_64";
+pub const fixture_interpreter = if (builtin.target.cpu.arch == .aarch64) "/lib/ld-musl-aarch64.so.1" else "/lib/ld-musl-x86_64.so.1";
 
 pub fn elfFixture(comptime name: []const u8) []const u8 {
-    return if (builtin.cpu.arch == .aarch64)
+    return if (builtin.target.cpu.arch == .aarch64)
         "test/testdata/aarch64/" ++ name
     else
         "test/testdata/" ++ name;
 }
 
 pub const TestEnv = struct {
-    debug_allocator: std.heap.DebugAllocator(.{}),
+    safe_allocator: std.heap.SafeAllocator,
     ctx: Context,
     path: []const u8,
     tmp: std.testing.TmpDir,
 
     pub fn cleanup(self: *TestEnv) void {
-        const allocator = self.debug_allocator.allocator();
+        const allocator = self.safe_allocator.allocator();
         // Ensure any diagnostic arena allocations are released before deinit
         self.ctx.resetDiagnostics();
         // Clear immutable flags before making writable (tests running as root
@@ -80,11 +80,10 @@ pub const TestEnv = struct {
         self.tmp.cleanup();
         allocator.free(self.path);
         // A leak through ctx.allocator is reported here and fails the run: the
-        // debug allocator logs it at error level, which the test runner counts,
-        // and the leaked bytes are handed back to std.testing.allocator, which
-        // reports them too. The returned verdict is not needed because those two
-        // paths already fail the run, but the test body itself is not aborted.
-        _ = self.debug_allocator.deinit();
+        // safe allocator logs each leak at error level, which the test runner
+        // counts. The returned leak count is not needed because that log already
+        // fails the run, but the test body itself is not aborted.
+        _ = self.safe_allocator.deinit();
     }
 };
 
@@ -99,8 +98,8 @@ pub fn createTestEnv() !*TestEnv {
     const test_env = try std.testing.allocator.create(TestEnv);
 
     // Placement-initialize the debug allocator inside the TestEnv
-    @field(test_env, "debug_allocator") = std.heap.DebugAllocator(.{}){ .backing_allocator = std.testing.allocator };
-    const allocator = @field(test_env, "debug_allocator").allocator();
+    @field(test_env, "safe_allocator") = .init(std.testing.allocator, .{});
+    const allocator = @field(test_env, "safe_allocator").allocator();
 
     // Create a temporary directory
     test_env.tmp = std.testing.tmpDir(.{});
@@ -257,7 +256,7 @@ pub fn dummy_download_file(
     const dest_abs = path.resolveToAbsolutePath(dest_path, &dest_buf) catch |err| {
         return ctx.fail(err, dest_path, "failed to resolve destination path");
     };
-    const temp_path = try std.fmt.allocPrint(ctx.allocator, "{s}.part", .{dest_abs});
+    const temp_path = try ctx.allocator.print("{s}.part", .{dest_abs});
     defer ctx.allocator.free(temp_path);
 
     const temp_exists = blk: {
@@ -791,7 +790,7 @@ pub fn setupBusyboxRepo(test_env: *TestEnv) !TestRepoSetup {
     var fps: std.ArrayList([]const u8) = .empty;
     try fps.append(ctx.allocator, try ctx.allocator.dupe(u8, fingerprint));
 
-    const repo_url = try std.fmt.allocPrint(ctx.allocator, "file://{s}", .{repo_dir});
+    const repo_url = try ctx.allocator.print("file://{s}", .{repo_dir});
     defer ctx.allocator.free(repo_url);
 
     try ctx.configuration.?.repos.append(ctx.allocator, config_mod.RepoConfig{

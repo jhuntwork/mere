@@ -57,7 +57,7 @@ fn handleImport(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
             return types.CommandResult{
                 .success = false,
                 .exit_code = 2,
-                .message = try std.fmt.allocPrint(ctx.allocator, "Invalid package file path: '{s}'", .{package_path}),
+                .message = try ctx.allocator.print("Invalid package file path: '{s}'", .{package_path}),
             };
         }
     }
@@ -69,7 +69,7 @@ fn handleImport(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
             return types.CommandResult{
                 .success = false,
                 .exit_code = 2,
-                .message = try std.fmt.allocPrint(ctx.allocator, "Invalid key file path: '{s}'", .{kp}),
+                .message = try ctx.allocator.print("Invalid key file path: '{s}'", .{kp}),
             };
         }
     }
@@ -98,7 +98,7 @@ fn handleImport(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
 
     // Success case - no error logging needed
     var count_buf: [32]u8 = undefined;
-    const count_text = std.fmt.bufPrint(&count_buf, "{d}", .{package_paths.len}) catch return MereError.OutOfMemory;
+    const count_text = std.mem.print(&count_buf, "{d}", .{package_paths.len}) catch return MereError.OutOfMemory;
     const segments = [_]mere.ui.Segment{
         .{ .text = "packages ", .kind = .normal },
         .{ .text = "imported", .kind = .success },

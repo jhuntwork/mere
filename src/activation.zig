@@ -734,11 +734,11 @@ fn stageBootArtifacts(
         };
 
         const hash_prefix = pkg.content_hash[0..BOOT_ARTIFACT_HASH_PREFIX_LEN];
-        const vmlinux_name = std.fmt.allocPrint(ctx.allocator, "vmlinux-{s}-{s}", .{ pkg.version, hash_prefix }) catch {
+        const vmlinux_name = ctx.allocator.print("vmlinux-{s}-{s}", .{ pkg.version, hash_prefix }) catch {
             return ActivationError.OutOfMemory;
         };
         defer ctx.allocator.free(vmlinux_name);
-        const config_name = std.fmt.allocPrint(ctx.allocator, "config-{s}-{s}", .{ pkg.version, hash_prefix }) catch {
+        const config_name = ctx.allocator.print("config-{s}-{s}", .{ pkg.version, hash_prefix }) catch {
             return ActivationError.OutOfMemory;
         };
         defer ctx.allocator.free(config_name);
@@ -790,7 +790,7 @@ fn stageOneBootArtifact(
 
     var random_bytes: [8]u8 = undefined;
     path_mod.currentIo().random(&random_bytes);
-    const temp_name = std.fmt.allocPrint(ctx.allocator, ".mere-{s}-{s}", .{ name, std.fmt.bytesToHex(random_bytes, .lower) }) catch {
+    const temp_name = ctx.allocator.print(".mere-{s}-{s}", .{ name, std.fmt.bytesToHex(random_bytes, .lower) }) catch {
         return ActivationError.OutOfMemory;
     };
     defer ctx.allocator.free(temp_name);
@@ -1106,7 +1106,7 @@ test "switchProfileGeneration can switch between generations" {
 
     // Create two generations
     for ([_]u32{ 1, 2 }) |n| {
-        const gen_path = try std.fmt.allocPrint(allocator, "{s}/gen-{d}", .{ profile_dir, n });
+        const gen_path = try allocator.print("{s}/gen-{d}", .{ profile_dir, n });
         defer allocator.free(gen_path);
         {
             var dir = try path_mod.makePathAndOpenDir(gen_path);
@@ -1152,7 +1152,7 @@ test "switchProfileGeneration creates GC roots" {
 
     // Create generations 1-3 with manifests
     for ([_]u32{ 1, 2, 3 }) |n| {
-        const gen_path = try std.fmt.allocPrint(allocator, "{s}/gen-{d}", .{ profile_dir, n });
+        const gen_path = try allocator.print("{s}/gen-{d}", .{ profile_dir, n });
         defer allocator.free(gen_path);
         {
             var dir = try path_mod.makePathAndOpenDir(gen_path);
@@ -1395,7 +1395,7 @@ test "activateSystemGeneration rolls back created /etc files and does not switch
     const content_hash_2 = try hash.calculateStoreContentHash(allocator, tmp_store_path, null);
     defer allocator.free(content_hash_2);
 
-    const final_dir_name = try std.fmt.allocPrint(allocator, "{s}-testpkg-2.0.0", .{content_hash_2});
+    const final_dir_name = try allocator.print("{s}-testpkg-2.0.0", .{content_hash_2});
     defer allocator.free(final_dir_name);
 
     const store_path = try std.fs.path.join(allocator, &.{ store_root, final_dir_name });
@@ -1439,7 +1439,7 @@ test "activateSystemGeneration rolls back created /etc files and does not switch
 
     const created_file = try std.fs.path.join(allocator, &.{ etc_dir, "copied.conf" });
     defer allocator.free(created_file);
-    const new_file = try std.fmt.allocPrint(allocator, "{s}.new", .{existing_file});
+    const new_file = try allocator.print("{s}.new", .{existing_file});
     defer allocator.free(new_file);
 
     std.Io.Dir.accessAbsolute(io, created_file, .{}) catch |err| {
@@ -1560,7 +1560,7 @@ test "system activation does not read the current generation when service policy
 
     var gens: [2][]const u8 = undefined;
     for (&gens, 1..) |*slot, n| {
-        const name = try std.fmt.allocPrint(allocator, "gen-{d}", .{n});
+        const name = try allocator.print("gen-{d}", .{n});
         defer allocator.free(name);
         slot.* = try std.fs.path.join(allocator, &.{ profile_dir, name });
         var dir = try path_mod.makePathAndOpenDir(slot.*);
@@ -1675,13 +1675,13 @@ pub const RollbackFixture = struct {
 
     fn makeGeneration(self: *RollbackFixture, a: std.mem.Allocator, store_root: []const u8, number: u32, services: []const []const u8) !void {
         const env = self.env;
-        const gen_name = try std.fmt.allocPrint(a, "gen-{d}", .{number});
+        const gen_name = try a.print("gen-{d}", .{number});
         const gen_dir = try std.fs.path.join(a, &.{ self.profile_dir, gen_name });
         try path_mod.ensureDirExists(gen_dir);
         var manifest = generation.GenerationManifest.init(env.ctx.allocator, number);
         defer manifest.deinit();
         for (services) |service_name| {
-            const staging = try std.fs.path.join(a, &.{ store_root, try std.fmt.allocPrint(a, "tmp-{s}-{d}", .{ service_name, number }) });
+            const staging = try std.fs.path.join(a, &.{ store_root, try a.print("tmp-{s}-{d}", .{ service_name, number }) });
             try path_mod.ensureDirExists(staging);
             var data = meta.Data.init(env.ctx.allocator);
             defer data.deinit();
@@ -1693,7 +1693,7 @@ pub const RollbackFixture = struct {
             try meta.writeFile(env.ctx.allocator, staging, &data);
             const digest = try hash.calculateStoreContentHash(env.ctx.allocator, staging, null);
             defer env.ctx.allocator.free(digest);
-            const final = try std.fs.path.join(a, &.{ store_root, try std.fmt.allocPrint(a, "{s}-{s}-1.0", .{ digest, service_name }) });
+            const final = try std.fs.path.join(a, &.{ store_root, try a.print("{s}-{s}-1.0", .{ digest, service_name }) });
             // The same package in two generations has one store path.
             if (std.Io.Dir.accessAbsolute(path_mod.currentIo(), final, .{})) |_| {
                 try path_mod.deleteTreeAbsolute(staging);
@@ -1924,7 +1924,7 @@ test "boot checkpoint failure rolls back staged artifacts before the pointer swi
 
     const hash_prefix = content_hash[0..16];
     for ([_][]const u8{ "vmlinux", "config" }) |name| {
-        const staged_name = try std.fmt.allocPrint(allocator, "{s}-1.0-{s}", .{ name, hash_prefix });
+        const staged_name = try allocator.print("{s}-1.0-{s}", .{ name, hash_prefix });
         defer allocator.free(staged_name);
         const staged_path = try std.fs.path.join(allocator, &.{ fx.env.path, "boot", staged_name });
         defer allocator.free(staged_path);
@@ -2054,7 +2054,7 @@ test "dinit backup repair preserves the backup when the replacement tree is abse
     defer allocator.free(generation_root);
     const service_root = try std.fs.path.join(allocator, &.{ generation_root, "usr", "share", "dinit.d" });
     defer allocator.free(service_root);
-    const backup_root = try std.fmt.allocPrint(allocator, "{s}.mere-old", .{service_root});
+    const backup_root = try allocator.print("{s}.mere-old", .{service_root});
     defer allocator.free(backup_root);
     try path_mod.ensureDirExists(backup_root);
 
@@ -2081,7 +2081,7 @@ test "activation realizes the target generation's service tree and its essential
 
     // Repair also removes a retained backup from a previous successful
     // pointer commit whose cleanup failed.
-    const retained_backup = try std.fmt.allocPrint(fx.arena.allocator(), "{s}.mere-old", .{tree});
+    const retained_backup = try fx.arena.allocator().print("{s}.mere-old", .{tree});
     try path_mod.ensureDirExists(retained_backup);
     try repairSystemGeneration(&fx.env.ctx, .fast);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(path_mod.currentIo(), retained_backup, .{}));

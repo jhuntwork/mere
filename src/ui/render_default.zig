@@ -329,7 +329,7 @@ pub const DefaultEmitter = struct {
         const self: *DefaultEmitter = @fieldParentPtr("emitter", emitter);
         _ = self.renderer.render(event) catch |err| {
             var buf: [96]u8 = undefined;
-            const line = std.fmt.bufPrint(&buf, "render error: {s}\n", .{@errorName(err)}) catch "render error\n";
+            const line = std.mem.print(&buf, "render error: {s}\n", .{@errorName(err)}) catch "render error\n";
             self.renderer.err.writeAll(line) catch {};
             self.renderer.err.flush() catch {};
         };
@@ -695,8 +695,8 @@ test "default emitter reports render failures to stderr" {
 }
 
 test "default renderer releases allocator-owned transient buffers" {
-    var debug_allocator: std.heap.DebugAllocator(.{}) = .{ .backing_allocator = std.testing.allocator };
-    const alloc = debug_allocator.allocator();
+    var safe_allocator: std.heap.SafeAllocator = .init(std.testing.allocator, .{});
+    const alloc = safe_allocator.allocator();
 
     var out_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out_buf.deinit();
@@ -723,5 +723,5 @@ test "default renderer releases allocator-owned transient buffers" {
     step_end.data = .{ .step_end = .{ .status_ok = true } };
     try renderer.render(step_end);
 
-    try std.testing.expectEqual(std.heap.Check.ok, debug_allocator.deinit());
+    try std.testing.expectEqual(@as(usize, 0), safe_allocator.deinit());
 }

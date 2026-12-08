@@ -86,7 +86,7 @@ pub fn stopService(allocator: std.mem.Allocator, name: []const u8) !void {
 
 /// Send SIGHUP to a running longrun service.
 pub fn reloadService(allocator: std.mem.Allocator, name: []const u8) !void {
-    const svc_path = try std.fmt.allocPrint(allocator, "/run/service/{s}", .{name});
+    const svc_path = try allocator.print("/run/service/{s}", .{name});
     defer allocator.free(svc_path);
     try exec(allocator, &.{ "s6-svc", "-h", svc_path });
 }

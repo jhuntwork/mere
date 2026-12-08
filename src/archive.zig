@@ -200,7 +200,7 @@ pub fn deduplicate(ctx: *Context, dir_path: []const u8) ArchiveError!Deduplicati
             const target_stat = target_file.stat(io) catch |err| {
                 return ctx.fail(mapArchiveFsError(err), target_abs, "failed to stat duplicate file");
             };
-            const target_temp_abs = try std.fmt.allocPrint(alloc, "{s}.mere-dedup-tmp", .{target_abs});
+            const target_temp_abs = try alloc.print("{s}.mere-dedup-tmp", .{target_abs});
             defer alloc.free(target_temp_abs);
 
             const canonical_abs_z = try alloc.dupeSentinel(u8, canonical_abs, 0);
@@ -249,7 +249,7 @@ pub fn createPackageArchive(ctx: *Context, source_dir: []const u8, output_path: 
         return archiveFail(ctx, "output_path", "empty output path");
     }
 
-    const temp_output_path = std.fmt.allocPrint(ctx.allocator, "{s}.tmp", .{output_path}) catch {
+    const temp_output_path = ctx.allocator.print("{s}.tmp", .{output_path}) catch {
         return archiveFail(ctx, output_path, "failed to allocate temp output path");
     };
     defer ctx.allocator.free(temp_output_path);

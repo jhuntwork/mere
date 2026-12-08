@@ -41,7 +41,7 @@ fn buildEnvBasePath(allocator: std.mem.Allocator, xdg_runtime: ?[]const u8) ![]c
     if (xdg_runtime) |runtime| {
         return std.fs.path.join(allocator, &.{ runtime, "mere-env" });
     }
-    return std.fmt.allocPrint(allocator, "/tmp/mere-env-{d}", .{c.geteuid()});
+    return allocator.print("/tmp/mere-env-{d}", .{c.geteuid()});
 }
 
 // Create the session base directory owned by us and reachable only by us, or
@@ -141,7 +141,7 @@ pub fn cloneHostEnvWithVar(
 
     var it = env_map.iterator();
     while (it.next()) |entry| {
-        const kv = try std.fmt.allocPrint(allocator, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* });
+        const kv = try allocator.print("{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* });
         defer allocator.free(kv);
         const kv_z = try allocator.dupeSentinel(u8, kv, 0);
         result[result_index] = kv_z.ptr;
@@ -585,7 +585,7 @@ fn writeIdMappings(ctx: *Context, uid: c_uint, gid: c_uint, identity: NamespaceI
 
     {
         var buf: [64]u8 = undefined;
-        const id_map = std.fmt.bufPrint(&buf, "{d} {d} 1\n", .{ identity.uid, uid }) catch {
+        const id_map = std.mem.print(&buf, "{d} {d} 1\n", .{ identity.uid, uid }) catch {
             return EnvError.OutOfMemory;
         };
         try writeIdMapFile(ctx, "/proc/self/uid_map", id_map, EnvError.UidMapError);
@@ -593,7 +593,7 @@ fn writeIdMappings(ctx: *Context, uid: c_uint, gid: c_uint, identity: NamespaceI
 
     {
         var buf: [64]u8 = undefined;
-        const id_map = std.fmt.bufPrint(&buf, "{d} {d} 1\n", .{ identity.gid, gid }) catch {
+        const id_map = std.mem.print(&buf, "{d} {d} 1\n", .{ identity.gid, gid }) catch {
             return EnvError.OutOfMemory;
         };
         try writeIdMapFile(ctx, "/proc/self/gid_map", id_map, EnvError.GidMapError);
@@ -676,12 +676,12 @@ fn createSessionAtBase(allocator: std.mem.Allocator, mode: EnvMode, env_base: []
 
     const id = generateSessionId();
 
-    const base_path = std.fmt.allocPrint(allocator, "{s}/{s}/", .{ env_base, id }) catch {
+    const base_path = allocator.print("{s}/{s}/", .{ env_base, id }) catch {
         return EnvError.OutOfMemory;
     };
     errdefer allocator.free(base_path);
 
-    const root_path = std.fmt.allocPrint(allocator, "{s}root/", .{base_path}) catch {
+    const root_path = allocator.print("{s}root/", .{base_path}) catch {
         return EnvError.OutOfMemory;
     };
     errdefer allocator.free(root_path);
@@ -710,12 +710,12 @@ fn createSessionAtBase(allocator: std.mem.Allocator, mode: EnvMode, env_base: []
     errdefer session_claim.release();
 
     if (mode == .shell) {
-        const etc_upper = std.fmt.allocPrint(allocator, "{s}etc-upper", .{base_path}) catch {
+        const etc_upper = allocator.print("{s}etc-upper", .{base_path}) catch {
             return EnvError.OutOfMemory;
         };
         defer allocator.free(etc_upper);
 
-        const etc_work = std.fmt.allocPrint(allocator, "{s}etc-work", .{base_path}) catch {
+        const etc_work = allocator.print("{s}etc-work", .{base_path}) catch {
             return EnvError.OutOfMemory;
         };
         defer allocator.free(etc_work);
@@ -723,7 +723,7 @@ fn createSessionAtBase(allocator: std.mem.Allocator, mode: EnvMode, env_base: []
         std.Io.Dir.cwd().createDirPath(io, etc_upper) catch return EnvError.SessionSetupError;
         std.Io.Dir.cwd().createDirPath(io, etc_work) catch return EnvError.SessionSetupError;
     } else {
-        const etc_gen = std.fmt.allocPrint(allocator, "{s}etc-gen", .{base_path}) catch {
+        const etc_gen = allocator.print("{s}etc-gen", .{base_path}) catch {
             return EnvError.OutOfMemory;
         };
         defer allocator.free(etc_gen);
@@ -1041,7 +1041,7 @@ fn mountOverlay(target: []const u8, lowerdir: []const u8, upperdir: []const u8, 
     defer std.heap.page_allocator.free(fs_type);
 
     var opts_buf: [1024]u8 = undefined;
-    const opts = std.fmt.bufPrint(&opts_buf, "lowerdir={s},upperdir={s},workdir={s}", .{ lowerdir, upperdir, workdir }) catch {
+    const opts = std.mem.print(&opts_buf, "lowerdir={s},upperdir={s},workdir={s}", .{ lowerdir, upperdir, workdir }) catch {
         return EnvError.OutOfMemory;
     };
 
@@ -1154,7 +1154,7 @@ fn bindDeviceNode(target: []const u8, name: []const u8) EnvError!void {
     file.close(io);
 
     var host_path_buf: [256]u8 = undefined;
-    const host_path = std.fmt.bufPrint(&host_path_buf, "/dev/{s}", .{name}) catch {
+    const host_path = std.mem.print(&host_path_buf, "/dev/{s}", .{name}) catch {
         return EnvError.OutOfMemory;
     };
 
@@ -1334,7 +1334,7 @@ fn resolveExecutablePath(
         // and PATH is attacker-adjacent input (recipe env, inherited env).
         if (!std.fs.path.isAbsolute(entry)) continue;
 
-        const candidate = std.fmt.allocPrint(allocator, "{s}/{s}", .{ entry, arg0 }) catch return EnvError.OutOfMemory;
+        const candidate = allocator.print("{s}/{s}", .{ entry, arg0 }) catch return EnvError.OutOfMemory;
         errdefer allocator.free(candidate);
 
         std.Io.Dir.accessAbsolute(path_mod.currentIo(), candidate, .{}) catch {
@@ -1486,10 +1486,10 @@ test "shell sysfs bind rejects writes and excludes nested mounts" {
             try createMountNamespace(ctx);
             try makeMountsPrivate();
             var nested_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const nested = std.fmt.bufPrintSentinel(&nested_buf, "{s}/nested", .{opts.workspace.?}, 0) catch c._exit(2);
+            const nested = std.mem.printSentinel(&nested_buf, "{s}/nested", .{opts.workspace.?}, 0) catch c._exit(2);
             try mountTmpfs(nested, "size=64k,mode=755");
             var sentinel_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const sentinel = std.fmt.bufPrintSentinel(&sentinel_buf, "{s}/sentinel", .{nested}, 0) catch c._exit(3);
+            const sentinel = std.mem.printSentinel(&sentinel_buf, "{s}/sentinel", .{nested}, 0) catch c._exit(3);
             const fd = c.open(sentinel, c.O_WRONLY | c.O_CREAT | c.O_EXCL, @as(c_uint, 0o600));
             if (fd < 0) c._exit(4);
             _ = c.close(fd);
@@ -1498,7 +1498,7 @@ test "shell sysfs bind rejects writes and excludes nested mounts" {
                 if (!std.mem.eql(u8, mount_info.source, "/sys")) continue;
                 try mountBindWithOptions(opts.workspace.?, opts.profile_root, mount_info.options);
                 var marker_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const marker = std.fmt.bufPrintSentinel(&marker_buf, "{s}/marker", .{opts.profile_root}, 0) catch c._exit(5);
+                const marker = std.mem.printSentinel(&marker_buf, "{s}/marker", .{opts.profile_root}, 0) catch c._exit(5);
                 const readable = c.open(marker, c.O_RDONLY);
                 if (readable < 0) c._exit(6);
                 _ = c.close(readable);
@@ -1509,7 +1509,7 @@ test "shell sysfs bind rejects writes and excludes nested mounts" {
                 }
                 if (std.c._errno().* != c.EROFS) c._exit(8);
                 var hidden_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const hidden = std.fmt.bufPrintSentinel(&hidden_buf, "{s}/nested/sentinel", .{opts.profile_root}, 0) catch c._exit(9);
+                const hidden = std.mem.printSentinel(&hidden_buf, "{s}/nested/sentinel", .{opts.profile_root}, 0) catch c._exit(9);
                 const child = c.open(hidden, c.O_RDONLY);
                 if (child >= 0) {
                     _ = c.close(child);
@@ -1963,7 +1963,7 @@ test "buildEnvBasePath falls back to /tmp when XDG runtime dir is missing" {
 
     // uid-scoped so the fallback in world-writable /tmp cannot be claimed by
     // whichever user happens to run mere first.
-    const expected = try std.fmt.allocPrint(allocator, "/tmp/mere-env-{d}", .{c.geteuid()});
+    const expected = try allocator.print("/tmp/mere-env-{d}", .{c.geteuid()});
     defer allocator.free(expected);
     try std.testing.expectEqualStrings(expected, path);
 }

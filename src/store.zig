@@ -92,7 +92,7 @@ pub fn constructStorePath(
     }
 
     // Construct store directory name: <hash>-<name>-<version>
-    const store_dir_name = std.fmt.allocPrint(ctx.allocator, "{s}-{s}-{s}", .{ content_hash, name, version }) catch {
+    const store_dir_name = ctx.allocator.print("{s}-{s}-{s}", .{ content_hash, name, version }) catch {
         return StoreError.OutOfMemory;
     };
     defer ctx.allocator.free(store_dir_name);
@@ -812,7 +812,7 @@ test "path safety rejects escapes, loops, and deep chains" {
     );
 
     // 3) Chain too deep
-    const prev = try std.fmt.allocPrint(allocator, "{s}/chain_0", .{store_path});
+    const prev = try allocator.print("{s}/chain_0", .{store_path});
     defer allocator.free(prev);
     {
         var store_dir_handle = try path_mod.openExistingDir(store_path);
@@ -822,13 +822,13 @@ test "path safety rejects escapes, loops, and deep chains" {
 
     var idx: u32 = 1;
     while (idx <= path_safety.MAX_SYMLINK_DEPTH + 1) : (idx += 1) {
-        const current = try std.fmt.allocPrint(allocator, "{s}/chain_{d}", .{ store_path, idx });
+        const current = try allocator.print("{s}/chain_{d}", .{ store_path, idx });
         defer allocator.free(current);
-        const next = try std.fmt.allocPrint(allocator, "chain_{d}", .{idx + 1});
+        const next = try allocator.print("chain_{d}", .{idx + 1});
         defer allocator.free(next);
         var store_dir_handle = try path_mod.openExistingDir(store_path);
         defer store_dir_handle.close(path_mod.currentIo());
-        const current_name = try std.fmt.allocPrint(allocator, "chain_{d}", .{idx});
+        const current_name = try allocator.print("chain_{d}", .{idx});
         defer allocator.free(current_name);
         try store_dir_handle.symLink(path_mod.currentIo(), next, current_name, .{});
     }

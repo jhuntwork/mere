@@ -83,9 +83,9 @@ fn storeInitCommand(buf: []u8, root: []const u8) []const u8 {
     const plain = for (root) |c| {
         if (!(std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "/._-+,:@", c) != null)) break false;
     } else true;
-    if (plain) return std.fmt.bufPrint(buf, "mere --root {s} store init", .{root}) catch "mere --root <PATH> store init";
+    if (plain) return std.mem.print(buf, "mere --root {s} store init", .{root}) catch "mere --root <PATH> store init";
     if (std.mem.indexOfScalar(u8, root, '\'') != null) return "mere --root <PATH> store init";
-    return std.fmt.bufPrint(buf, "mere --root '{s}' store init", .{root}) catch "mere --root <PATH> store init";
+    return std.mem.print(buf, "mere --root '{s}' store init", .{root}) catch "mere --root <PATH> store init";
 }
 
 test "storeInitCommand names the root only when it is not the default" {
@@ -319,7 +319,7 @@ fn appendDiscoveredLocalRepoCaches(ctx: *Context, repocaches: *std.ArrayList(*Re
         verify_result.deinit(ctx.allocator);
 
         // Build a file:// URL pointing at the directory containing repo.db
-        const url = std.fmt.allocPrint(ctx.allocator, "file://{s}", .{cache_dir_path}) catch continue;
+        const url = ctx.allocator.print("file://{s}", .{cache_dir_path}) catch continue;
         defer ctx.allocator.free(url);
 
         const rc_ptr = ctx.allocator.create(RepoCache) catch {
@@ -542,7 +542,7 @@ test "appendDiscoveredLocalRepoCaches finds valid repositories" {
     defer test_env.ctx.allocator.free(trusted_path);
     {
         const trusted_file = try std.Io.Dir.createFileAbsolute(path_mod.currentIo(), trusted_path, .{});
-        const line = try std.fmt.allocPrint(test_env.ctx.allocator, "trusted-fingerprint \"{s}\"\n", .{fingerprint});
+        const line = try test_env.ctx.allocator.print("trusted-fingerprint \"{s}\"\n", .{fingerprint});
         defer test_env.ctx.allocator.free(line);
         try trusted_file.writeStreamingAll(path_mod.currentIo(), line);
         trusted_file.close(path_mod.currentIo());

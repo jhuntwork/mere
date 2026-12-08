@@ -66,14 +66,14 @@ fn handlePublish(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!ty
         return types.CommandResult{
             .success = false,
             .exit_code = 2,
-            .message = try std.fmt.allocPrint(ctx.allocator, "Invalid dev repo path: '{s}'", .{dev_repo}),
+            .message = try ctx.allocator.print("Invalid dev repo path: '{s}'", .{dev_repo}),
         };
     }
     if (!path.isValidInputPath(output)) {
         return types.CommandResult{
             .success = false,
             .exit_code = 2,
-            .message = try std.fmt.allocPrint(ctx.allocator, "Invalid output path: '{s}'", .{output}),
+            .message = try ctx.allocator.print("Invalid output path: '{s}'", .{output}),
         };
     }
 
@@ -83,7 +83,7 @@ fn handlePublish(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!ty
             return types.CommandResult{
                 .success = false,
                 .exit_code = 2,
-                .message = try std.fmt.allocPrint(ctx.allocator, "Invalid key file path: '{s}'", .{kp}),
+                .message = try ctx.allocator.print("Invalid key file path: '{s}'", .{kp}),
             };
         }
     }
@@ -98,7 +98,7 @@ fn handlePublish(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!ty
         return types.CommandResult{
             .success = false,
             .exit_code = 2,
-            .message = try std.fmt.allocPrint(ctx.allocator, "Failed to resolve dev repo path: '{s}'", .{dev_repo}),
+            .message = try ctx.allocator.print("Failed to resolve dev repo path: '{s}'", .{dev_repo}),
         };
     };
     defer ctx.allocator.free(abs_dev_repo);
@@ -107,7 +107,7 @@ fn handlePublish(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!ty
         return types.CommandResult{
             .success = false,
             .exit_code = 2,
-            .message = try std.fmt.allocPrint(ctx.allocator, "Failed to resolve output path: '{s}'", .{output}),
+            .message = try ctx.allocator.print("Failed to resolve output path: '{s}'", .{output}),
         };
     };
     defer ctx.allocator.free(abs_output);

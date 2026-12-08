@@ -67,7 +67,7 @@ pub fn parse(ctx: *mere.Context, recipe_buf: []const u8) !Recipe {
     // Resolve architecture
     if (recipe.supported_archs.items.len > 0) {
         const builtin = @import("builtin");
-        const host_arch = @tagName(builtin.cpu.arch);
+        const host_arch = @tagName(builtin.target.cpu.arch);
         recipe.arch = selectArchitecture(recipe.supported_archs.items, host_arch) catch |err| {
             // Enrich error with recipe identity for easier debugging
             return ctx.fail(err, recipe.name, "failed to select/validate architecture");
@@ -1078,7 +1078,7 @@ pub fn interpolate(
         if (prefix_slice.len == 0 or key.len == 0) {
             allocator.free(result);
             if (ctx) |c| {
-                const placeholder = try std.fmt.allocPrint(c.getDiagArena(), "${{{s}}}", .{expr});
+                const placeholder = try c.getDiagArena().print("${{{s}}}", .{expr});
                 c.setDiagnosticContext(placeholder, "empty prefix or key in variable placeholder");
             }
             return RecipeError.MalformedPlaceholder;
@@ -1095,7 +1095,7 @@ pub fn interpolate(
             if (vars == null) {
                 allocator.free(result);
                 if (ctx) |c| {
-                    const placeholder = try std.fmt.allocPrint(c.getDiagArena(), "${{{s}}}", .{expr});
+                    const placeholder = try c.getDiagArena().print("${{{s}}}", .{expr});
                     c.setDiagnosticContext(placeholder, "vars block not defined in recipe");
                 }
                 return RecipeError.MissingVars;
@@ -1120,7 +1120,7 @@ pub fn interpolate(
             // Key too long to safely copy into the fixed stack buffer.
             allocator.free(result);
             if (ctx) |c| {
-                const placeholder = try std.fmt.allocPrint(c.getDiagArena(), "${{{s}.{s}}}", .{ prefix_slice, key });
+                const placeholder = try c.getDiagArena().print("${{{s}.{s}}}", .{ prefix_slice, key });
                 c.setDiagnosticContext(placeholder, "variable key exceeds maximum length (64 characters)");
             }
             return RecipeError.KeyTooLong;
@@ -1133,7 +1133,7 @@ pub fn interpolate(
         if (key.len >= key_buf.len) {
             allocator.free(result);
             if (ctx) |c| {
-                const placeholder = try std.fmt.allocPrint(c.getDiagArena(), "${{{s}.{s}}}", .{ prefix_slice, key });
+                const placeholder = try c.getDiagArena().print("${{{s}.{s}}}", .{ prefix_slice, key });
                 c.setDiagnosticContext(placeholder, "variable key exceeds maximum length (64 characters)");
             }
             return RecipeError.KeyTooLong;
@@ -1155,7 +1155,7 @@ pub fn interpolate(
             } else if (std.mem.eql(u8, key_str, "release")) {
                 // format release as decimal into stack buffer
                 var buf: [20]u8 = undefined;
-                const printed = try std.fmt.bufPrint(&buf, "{d}", .{@as(i64, recipe.release)});
+                const printed = try std.mem.print(&buf, "{d}", .{@as(i64, recipe.release)});
                 found = printed;
             } else if (std.mem.eql(u8, key_str, "arch") and recipe.arch != null) {
                 found = recipe.arch.?;
@@ -1173,7 +1173,7 @@ pub fn interpolate(
             } else {
                 allocator.free(result);
                 if (ctx) |c| {
-                    const placeholder = try std.fmt.allocPrint(c.getDiagArena(), "${{{s}.{s}}}", .{ prefix_slice, key_str });
+                    const placeholder = try c.getDiagArena().print("${{{s}.{s}}}", .{ prefix_slice, key_str });
                     c.setDiagnosticContext(placeholder, "vars block not defined in recipe");
                 }
                 return RecipeError.MissingVars;
@@ -1193,11 +1193,11 @@ pub fn interpolate(
             // Not found -> MissingKey
             allocator.free(result);
             if (ctx) |c| {
-                const placeholder = try std.fmt.allocPrint(c.getDiagArena(), "${{{s}.{s}}}", .{ prefix_slice, key_str });
+                const placeholder = try c.getDiagArena().print("${{{s}.{s}}}", .{ prefix_slice, key_str });
                 const detail = if (table_recipe)
-                    try std.fmt.allocPrint(c.getDiagArena(), "'{s}' not found in recipe fields", .{key_str})
+                    try c.getDiagArena().print("'{s}' not found in recipe fields", .{key_str})
                 else
-                    try std.fmt.allocPrint(c.getDiagArena(), "'{s}' not found in vars block", .{key_str});
+                    try c.getDiagArena().print("'{s}' not found in vars block", .{key_str});
                 c.setDiagnosticContext(placeholder, detail);
             }
             return RecipeError.MissingKey;
@@ -1367,7 +1367,7 @@ test "recipe arch interpolation" {
     const out = try interpolate(test_env.ctx.allocator, &test_env.ctx, input, &r, &r.vars);
     defer test_env.ctx.allocator.free(out);
 
-    const expected = try std.fmt.allocPrint(test_env.ctx.allocator, "Package for {s} architecture: foo", .{@tagName(@import("builtin").cpu.arch)});
+    const expected = try test_env.ctx.allocator.print("Package for {s} architecture: foo", .{@tagName(@import("builtin").cpu.arch)});
     defer test_env.ctx.allocator.free(expected);
     try std.testing.expectEqualStrings(expected, out);
 }

@@ -37,7 +37,7 @@ pub const SearchResult = struct {
     }
 };
 
-const target_arch = @tagName(builtin.cpu.arch);
+const target_arch = @tagName(builtin.target.cpu.arch);
 
 fn matchesArch(arch: []const u8) bool {
     return std.mem.eql(u8, arch, target_arch) or std.mem.eql(u8, arch, "any");
@@ -139,7 +139,7 @@ fn insertSearchTestPackage(ctx: *mere.Context, repo: *Repository, name: []const 
     pkg.release = 1;
     pkg.arch = try ctx.allocator.dupe(u8, arch);
     pkg.signature = try ctx.allocator.dupe(u8, "sig");
-    pkg.content_hash = try std.fmt.allocPrint(ctx.allocator, "hash-{s}-{s}", .{ name, arch });
+    pkg.content_hash = try ctx.allocator.print("hash-{s}-{s}", .{ name, arch });
     pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("a", 64));
     _ = try repo.db.insertPackageTransaction(&pkg, null);
 }
@@ -182,7 +182,7 @@ fn setupSearchTestRepo(test_env: *th.TestEnv) !th.TestRepoSetup {
     var fps: std.ArrayList([]const u8) = .empty;
     try fps.append(ctx.allocator, try ctx.allocator.dupe(u8, fingerprint));
 
-    const repo_url = try std.fmt.allocPrint(ctx.allocator, "file://{s}", .{repo_dir});
+    const repo_url = try ctx.allocator.print("file://{s}", .{repo_dir});
     defer ctx.allocator.free(repo_url);
 
     try ctx.configuration.?.repos.append(ctx.allocator, config_mod.RepoConfig{

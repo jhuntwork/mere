@@ -46,7 +46,7 @@ pub fn logLine(ctx: *mere.Context, phase: ?ui.Phase, msg: []const u8) void {
 }
 
 pub fn logFmt(ctx: *mere.Context, phase: ?ui.Phase, comptime fmt: []const u8, args: anytype) void {
-    const msg = std.fmt.allocPrint(ctx.allocator, fmt, args) catch return;
+    const msg = ctx.allocator.print(fmt, args) catch return;
     defer ctx.allocator.free(msg);
     logLine(ctx, phase, msg);
 }
@@ -76,7 +76,7 @@ pub fn logLineSeverity(ctx: *mere.Context, phase: ?ui.Phase, severity: ui.Severi
 }
 
 pub fn logFmtSeverity(ctx: *mere.Context, phase: ?ui.Phase, severity: ui.Severity, comptime fmt: []const u8, args: anytype) void {
-    const msg = std.fmt.allocPrint(ctx.allocator, fmt, args) catch return;
+    const msg = ctx.allocator.print(fmt, args) catch return;
     defer ctx.allocator.free(msg);
     logLineSeverity(ctx, phase, severity, msg);
 }

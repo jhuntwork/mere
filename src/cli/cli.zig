@@ -487,7 +487,7 @@ pub const CLI = struct {
                 const name_end = std.mem.indexOfScalar(u8, flag, '=') orelse flag.len;
                 for (self.global_flags) |global| names.append(self.allocator, global.name) catch break;
                 if (suggest.closest(flag[2..name_end], names.items)) |name| {
-                    suggestion = std.fmt.bufPrint(&suggestion_buf, "--{s}", .{name}) catch null;
+                    suggestion = std.mem.print(&suggestion_buf, "--{s}", .{name}) catch null;
                 }
             }
             return self.usageError(ctx, &.{}, suggestion, "unknown option '{s}'", .{flag});
@@ -509,13 +509,13 @@ pub const CLI = struct {
         }
         for (self.global_flags) |flag| names.append(self.allocator, flag.name) catch return null;
         const closest = suggest.closest(name, names.items) orelse return null;
-        return std.fmt.bufPrint(buf, "--{s}", .{closest}) catch null;
+        return std.mem.print(buf, "--{s}", .{closest}) catch null;
     }
 
     fn typedFlag(buf: []u8, problem: parser.UsageProblem) []const u8 {
         if (problem.long) |long| return long;
-        if (problem.short) |short| return std.fmt.bufPrint(buf, "-{c}", .{short}) catch "-?";
-        if (problem.flag) |flag| return std.fmt.bufPrint(buf, "--{s}", .{flag}) catch flag;
+        if (problem.short) |short| return std.mem.print(buf, "-{c}", .{short}) catch "-?";
+        if (problem.flag) |flag| return std.mem.print(buf, "--{s}", .{flag}) catch flag;
         return "?";
     }
 
@@ -607,7 +607,7 @@ pub const CLI = struct {
         _ = self;
 
         var version_buffer: [256]u8 = undefined;
-        const version_str = std.fmt.bufPrint(&version_buffer, "mere {s}\n", .{command.build_zon.version}) catch return 1;
+        const version_str = std.mem.print(&version_buffer, "mere {s}\n", .{command.build_zon.version}) catch return 1;
 
         var stdout_buffer: [1024]u8 = undefined;
         var stdout_writer = std.Io.File.stdout().writer(path.currentIo(), &stdout_buffer);

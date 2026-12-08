@@ -217,7 +217,7 @@ fn dinitState(allocator: std.mem.Allocator, raw: []const u8) ServiceError![]cons
 
 fn dinitLogPath(allocator: std.mem.Allocator, name: []const u8) ServiceError!?[]const u8 {
     if (name.len == 0 or std.mem.indexOfAny(u8, name, "/\\") != null) return null;
-    return std.fmt.allocPrint(allocator, "/var/log/{s}.log", .{name}) catch error.OutOfMemory;
+    return allocator.print("/var/log/{s}.log", .{name}) catch error.OutOfMemory;
 }
 
 /// Caller owns the returned slice and each entry name; free with `freeList`.
@@ -338,13 +338,13 @@ fn readLogsS6Rc(ctx: *mere.Context, name: []const u8) ServiceError![]const u8 {
     var dir = std.Io.Dir.cwd().openDir(path_mod.currentIo(), log_dir, .{}) catch return error.NoLogDirectory;
     dir.close(path_mod.currentIo());
 
-    const current = try std.fmt.allocPrint(allocator, "{s}/current", .{log_dir});
+    const current = try allocator.print("{s}/current", .{log_dir});
     defer allocator.free(current);
 
     const stat = std.Io.Dir.cwd().statFile(path_mod.currentIo(), current, .{}) catch return error.NoLogFile;
     if (stat.size == 0) return try allocator.dupe(u8, "");
 
-    const cat_cmd = try std.fmt.allocPrint(allocator, "cat {s} | s6-tai64nlocal", .{current});
+    const cat_cmd = try allocator.print("cat {s} | s6-tai64nlocal", .{current});
     defer allocator.free(cat_cmd);
 
     const result = s6rc.run(allocator, &.{ "sh", "-c", cat_cmd }) catch |err| {
@@ -434,7 +434,7 @@ fn queryState(ctx: *mere.Context, name: []const u8, kind: ServiceKind, service_i
     const allocator = ctx.allocator;
     if (kind != .daemon) return try allocator.dupe(u8, if (service_is_up) "done" else "not run");
 
-    const svc_path = try std.fmt.allocPrint(allocator, "/run/service/{s}", .{name});
+    const svc_path = try allocator.print("/run/service/{s}", .{name});
     defer allocator.free(svc_path);
 
     const result = s6rc.run(allocator, &.{ "s6-svstat", svc_path }) catch
@@ -454,7 +454,7 @@ fn isFailingLongrun(ctx: *mere.Context, name: []const u8) bool {
     const allocator = ctx.allocator;
     if (queryKind(ctx, name) != .daemon) return false;
 
-    const svc_path = std.fmt.allocPrint(allocator, "/run/service/{s}", .{name}) catch return false;
+    const svc_path = allocator.print("/run/service/{s}", .{name}) catch return false;
     defer allocator.free(svc_path);
 
     const result = s6rc.run(allocator, &.{ "s6-svstat", "-o", "up", svc_path }) catch return false;
@@ -509,7 +509,7 @@ fn queryLogDir(ctx: *mere.Context, name: []const u8) ServiceError!?[]const u8 {
 }
 
 fn logDirPath(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ s6rc.paths.log_root, name });
+    return allocator.print("{s}/{s}", .{ s6rc.paths.log_root, name });
 }
 
 test "dinit service operations use the provider adapter" {

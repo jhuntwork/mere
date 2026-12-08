@@ -311,40 +311,40 @@ pub const GenerationManifest = struct {
 
         try append(&buffer, a, "profile {\n");
 
-        const sv = std.fmt.allocPrint(a, "    schema-version {d}\n", .{self.schema_version}) catch return GenerationError.OutOfMemory;
+        const sv = a.print("    schema-version {d}\n", .{self.schema_version}) catch return GenerationError.OutOfMemory;
         defer a.free(sv);
         try append(&buffer, a, sv);
 
         if (self.generation) |gen| {
-            const line = std.fmt.allocPrint(a, "    generation {d}\n", .{gen}) catch return GenerationError.OutOfMemory;
+            const line = a.print("    generation {d}\n", .{gen}) catch return GenerationError.OutOfMemory;
             defer a.free(line);
             try append(&buffer, a, line);
         }
 
         if (self.parent_generation) |parent| {
-            const line = std.fmt.allocPrint(a, "    parent-generation {d}\n", .{parent}) catch return GenerationError.OutOfMemory;
+            const line = a.print("    parent-generation {d}\n", .{parent}) catch return GenerationError.OutOfMemory;
             defer a.free(line);
             try append(&buffer, a, line);
         }
 
-        const ca = std.fmt.allocPrint(a, "    created-at {d}\n", .{self.created_at}) catch return GenerationError.OutOfMemory;
+        const ca = a.print("    created-at {d}\n", .{self.created_at}) catch return GenerationError.OutOfMemory;
         defer a.free(ca);
         try append(&buffer, a, ca);
 
         if (self.tool_version) |ver| {
-            const line = std.fmt.allocPrint(a, "    tool-version \"{s}\"\n", .{ver}) catch return GenerationError.OutOfMemory;
+            const line = a.print("    tool-version \"{s}\"\n", .{ver}) catch return GenerationError.OutOfMemory;
             defer a.free(line);
             try append(&buffer, a, line);
         }
 
         if (self.notes) |notes| {
-            const line = std.fmt.allocPrint(a, "    notes \"{s}\"\n", .{notes}) catch return GenerationError.OutOfMemory;
+            const line = a.print("    notes \"{s}\"\n", .{notes}) catch return GenerationError.OutOfMemory;
             defer a.free(line);
             try append(&buffer, a, line);
         }
 
         if (self.selected_profile) |prof| {
-            const line = std.fmt.allocPrint(a, "    profile-name \"{s}\"\n", .{prof}) catch return GenerationError.OutOfMemory;
+            const line = a.print("    profile-name \"{s}\"\n", .{prof}) catch return GenerationError.OutOfMemory;
             defer a.free(line);
             try append(&buffer, a, line);
         }
@@ -364,7 +364,7 @@ pub const GenerationManifest = struct {
             try append(&buffer, a, pkg.name);
             try append(&buffer, a, "\"");
 
-            const props = std.fmt.allocPrint(a, " version=\"{s}\" release={d} content-hash=\"{s}\" requested=#{s}", .{
+            const props = a.print(" version=\"{s}\" release={d} content-hash=\"{s}\" requested=#{s}", .{
                 pkg.version,
                 pkg.release,
                 pkg.content_hash,
@@ -476,12 +476,12 @@ pub const GenerationManifest = struct {
             const constraint_expr = child.getStringProperty("constraint");
             if (!requested and constraint_expr != null) return GenerationError.InvalidManifest;
 
-            const store_dir_name = std.fmt.allocPrint(allocator, "{s}-{s}-{s}", .{ content_hash, name, version }) catch return GenerationError.OutOfMemory;
+            const store_dir_name = allocator.print("{s}-{s}-{s}", .{ content_hash, name, version }) catch return GenerationError.OutOfMemory;
             defer allocator.free(store_dir_name);
             const store_path = std.fs.path.join(allocator, &.{ store_root, store_dir_name }) catch return GenerationError.OutOfMemory;
             defer allocator.free(store_path);
 
-            const host_arch = @tagName(builtin.cpu.arch);
+            const host_arch = @tagName(builtin.target.cpu.arch);
 
             try manifest.addPackageWithIntent(name, version, release, host_arch, store_path, content_hash, requested, constraint_expr);
         }
@@ -626,7 +626,7 @@ pub fn getNextGenerationNumber(profile_dir: []const u8) GenerationError!u32 {
 }
 
 pub fn getGenerationPath(allocator: std.mem.Allocator, profile_dir: []const u8, generation: u32) GenerationError![]const u8 {
-    return std.fmt.allocPrint(allocator, "{s}/" ++ GENERATION_PREFIX ++ "{d}", .{ profile_dir, generation }) catch {
+    return allocator.print("{s}/" ++ GENERATION_PREFIX ++ "{d}", .{ profile_dir, generation }) catch {
         return GenerationError.OutOfMemory;
     };
 }
@@ -647,7 +647,7 @@ pub fn parseGenerationNumber(dir_name: []const u8) ?u32 {
 
 pub fn getCurrentGeneration(profile_dir: []const u8) GenerationError!?u32 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const current_path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ profile_dir, CURRENT_SYMLINK }) catch {
+    const current_path = std.mem.print(&path_buf, "{s}/{s}", .{ profile_dir, CURRENT_SYMLINK }) catch {
         return GenerationError.InvalidInput;
     };
 
@@ -806,7 +806,7 @@ test "listGenerations returns sorted list" {
     profile_dir_handle.close(path_mod.currentIo());
 
     for ([_]u32{ 3, 1, 5, 2 }) |n| {
-        const gen_path = try std.fmt.allocPrint(allocator, "{s}/gen-{d}", .{ profile_dir, n });
+        const gen_path = try allocator.print("{s}/gen-{d}", .{ profile_dir, n });
         defer allocator.free(gen_path);
         var gen_dir = try path_mod.makePathAndOpenDir(gen_path);
         gen_dir.close(path_mod.currentIo());
@@ -877,7 +877,7 @@ test "findPreviousGeneration returns previous generation" {
     profile_dir_handle.close(path_mod.currentIo());
 
     for ([_]u32{ 1, 2, 3 }) |n| {
-        const gen_path = try std.fmt.allocPrint(allocator, "{s}/gen-{d}", .{ profile_dir, n });
+        const gen_path = try allocator.print("{s}/gen-{d}", .{ profile_dir, n });
         defer allocator.free(gen_path);
         var gen_dir = try path_mod.makePathAndOpenDir(gen_path);
         gen_dir.close(path_mod.currentIo());
@@ -947,7 +947,7 @@ test "findPreviousGeneration fails when no current generation" {
 }
 
 pub fn formatGenerationName(allocator: std.mem.Allocator, generation: u32) GenerationError![]const u8 {
-    return std.fmt.allocPrint(allocator, GENERATION_PREFIX ++ "{d}", .{generation}) catch {
+    return allocator.print(GENERATION_PREFIX ++ "{d}", .{generation}) catch {
         return GenerationError.OutOfMemory;
     };
 }

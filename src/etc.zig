@@ -376,8 +376,7 @@ fn processTemplateFile(
 ) EtcError!void {
     const allocator = ctx.allocator;
     if (seen_paths.get(relative_path)) |existing| {
-        const detail = std.fmt.allocPrint(
-            allocator,
+        const detail = allocator.print(
             "duplicate /etc template path provided by packages '{s}' and '{s}'",
             .{ existing.package_name, package_name },
         ) catch return EtcError.OutOfMemory;
@@ -457,7 +456,7 @@ fn applyTemplateLocked(ctx: *Context, etc_dir: []const u8, relative_path: []cons
         return ctx.fail(mapStoreLockError(err), relative_path, "failed to open /etc parent directory");
     defer parent.close(io);
     const name = std.fs.path.basename(relative_path);
-    const old_name = try std.fmt.allocPrint(ctx.allocator, "{s}.old", .{name});
+    const old_name = try ctx.allocator.print("{s}.old", .{name});
     defer ctx.allocator.free(old_name);
 
     const live_stat: ?std.Io.File.Stat = parent.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {

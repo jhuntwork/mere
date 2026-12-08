@@ -61,9 +61,9 @@ fn replaceLiveDbAndSigWithRollback(
 ) Error!void {
     const io = path_mod.currentIo();
 
-    const db_backup = std.fmt.allocPrint(allocator, "{s}.bak", .{live_db_path}) catch return Error.OutOfMemory;
+    const db_backup = allocator.print("{s}.bak", .{live_db_path}) catch return Error.OutOfMemory;
     defer allocator.free(db_backup);
-    const sig_backup = std.fmt.allocPrint(allocator, "{s}.bak", .{live_sig_path}) catch return Error.OutOfMemory;
+    const sig_backup = allocator.print("{s}.bak", .{live_sig_path}) catch return Error.OutOfMemory;
     defer allocator.free(sig_backup);
 
     std.Io.Dir.deleteFileAbsolute(io, db_backup) catch {};
@@ -591,7 +591,7 @@ test "pruneOldVersions removes excess versions" {
         var pkg = package.Package.init(&test_env.ctx);
         defer pkg.deinit();
         pkg.name = try test_env.ctx.allocator.dupe(u8, "mypkg");
-        const ver_str = try std.fmt.allocPrint(test_env.ctx.allocator, "1.0.{d}", .{i});
+        const ver_str = try test_env.ctx.allocator.print("1.0.{d}", .{i});
         pkg.version = ver_str;
         pkg.release = 1;
         pkg.arch = try test_env.ctx.allocator.dupe(u8, "x86_64");

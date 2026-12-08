@@ -63,7 +63,7 @@ fn handleGenerate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
             return types.CommandResult{
                 .success = false,
                 .exit_code = 2,
-                .message = try std.fmt.allocPrint(ctx.allocator, "Invalid output directory path: '{s}'", .{dir}),
+                .message = try ctx.allocator.print("Invalid output directory path: '{s}'", .{dir}),
             };
         }
     }
@@ -145,7 +145,7 @@ fn handleFingerprint(ctx: *mere.Context, args: *const types.ParsedArgs) MereErro
         return types.CommandResult{
             .success = false,
             .exit_code = 2,
-            .message = try std.fmt.allocPrint(ctx.allocator, "Invalid key path: '{s}'", .{key_path}),
+            .message = try ctx.allocator.print("Invalid key path: '{s}'", .{key_path}),
         };
     }
 
@@ -157,7 +157,7 @@ fn handleFingerprint(ctx: *mere.Context, args: *const types.ParsedArgs) MereErro
         return types.CommandResult{
             .success = false,
             .exit_code = 2,
-            .message = try std.fmt.allocPrint(ctx.allocator, "Key file must have .key or .pub extension: '{s}'", .{key_path}),
+            .message = try ctx.allocator.print("Key file must have .key or .pub extension: '{s}'", .{key_path}),
         };
     }
 

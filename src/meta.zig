@@ -428,7 +428,7 @@ pub const Data = struct {
                 try appendMetaArgs(&buffer, allocator, "depends-on", service.depends_on.items, 8);
                 if (service.ready_notification) |fd| {
                     var fd_buf: [64]u8 = undefined;
-                    const fd_line = std.fmt.bufPrint(&fd_buf, "        ready-notification {d}\n", .{fd}) catch
+                    const fd_line = std.mem.print(&fd_buf, "        ready-notification {d}\n", .{fd}) catch
                         return MetaError.OutOfMemory;
                     buffer.appendSlice(allocator, fd_line) catch return MetaError.OutOfMemory;
                 }

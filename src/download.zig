@@ -124,7 +124,7 @@ pub const CurlTransferClient = struct {
         };
         ctx.debug("downloading file from {s} to {s}", .{ url, dest_abs });
 
-        const temp_path = try std.fmt.allocPrint(ctx.allocator, "{s}.part", .{dest_abs});
+        const temp_path = try ctx.allocator.print("{s}.part", .{dest_abs});
         defer ctx.allocator.free(temp_path);
 
         const dest_exists = blk: {
@@ -591,7 +591,7 @@ pub fn downloadBatch(
         const dest_abs = try ctx.allocator.dupe(u8, dest_abs_resolved);
         errdefer ctx.allocator.free(dest_abs);
 
-        const temp_path = try std.fmt.allocPrint(ctx.allocator, "{s}.part", .{dest_abs});
+        const temp_path = try ctx.allocator.print("{s}.part", .{dest_abs});
         errdefer ctx.allocator.free(temp_path);
 
         const subject = ui.Subject{ .url = std.mem.sliceTo(req.url, 0), .path = dest_abs };
@@ -880,16 +880,16 @@ pub fn downloadBatch(
 
             if (session_failed) {
                 const base = std.fs.path.basename(session.dest_abs);
-                const owned = std.fmt.allocPrint(ctx.allocator, "{s} ({s})", .{ base, fail_reason }) catch null;
+                const owned = ctx.allocator.print("{s} ({s})", .{ base, fail_reason }) catch null;
                 if (owned) |label| {
                     failed_labels.append(ctx.allocator, label) catch {
                         ctx.allocator.free(label);
                     };
                 }
                 const detail = if (std.mem.eql(u8, fail_reason, "hash mismatch") and mismatch_expected != null and mismatch_actual_set)
-                    std.fmt.allocPrint(ctx.allocator, "{s}: blake3 mismatch; expected={s} actual={s}", .{ base, mismatch_expected.?, &mismatch_actual }) catch null
+                    ctx.allocator.print("{s}: blake3 mismatch; expected={s} actual={s}", .{ base, mismatch_expected.?, &mismatch_actual }) catch null
                 else
-                    std.fmt.allocPrint(ctx.allocator, "{s}: {s}", .{ base, fail_reason }) catch null;
+                    ctx.allocator.print("{s}: {s}", .{ base, fail_reason }) catch null;
                 if (detail) |line| {
                     failed_details.append(ctx.allocator, line) catch {
                         ctx.allocator.free(line);
@@ -1116,7 +1116,7 @@ test "downloadFile does not append duplicate bytes when partial file exists for 
 
     const dest_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "resume-remote.txt" });
     defer ctx.allocator.free(dest_path);
-    const part_path = try std.fmt.allocPrint(ctx.allocator, "{s}.part", .{dest_path});
+    const part_path = try ctx.allocator.print("{s}.part", .{dest_path});
     defer ctx.allocator.free(part_path);
 
     {
@@ -1221,7 +1221,7 @@ test "downloadFile works with file:// scheme using CurlTransferClient" {
     defer ctx.allocator.free(dest_file_path);
 
     // Build file:// URL
-    const url_buf = try std.fmt.allocPrintSentinel(ctx.allocator, "file://{s}", .{src_file_path}, 0);
+    const url_buf = try ctx.allocator.printSentinel("file://{s}", .{src_file_path}, 0);
     defer ctx.allocator.free(url_buf);
 
     // Use CurlTransferClient to download
@@ -1258,8 +1258,7 @@ test "ensurePackageArchiveCached downloads and caches, then hits cache" {
 
     var dummy = th.DummyClient.init(ctx.allocator);
     defer dummy.deinit();
-    const archive_url = try std.fmt.allocPrint(
-        ctx.allocator,
+    const archive_url = try ctx.allocator.print(
         "https://repo.example.com/packages/mypkg-1.2.3-1-x86_64-{s}.pkg.tar.zst",
         .{content_hash},
     );
@@ -1351,7 +1350,7 @@ test "downloadFile enforces max_bytes while streaming" {
     try source_file.writeStreamingAll(path.currentIo(), source_bytes);
     source_file.close(path.currentIo());
 
-    const url_buf = try std.fmt.allocPrintSentinel(ctx.allocator, "file://{s}", .{src_path}, 0);
+    const url_buf = try ctx.allocator.printSentinel("file://{s}", .{src_path}, 0);
     defer ctx.allocator.free(url_buf);
     const curl_client = try CurlTransferClient.init(ctx, "mere");
     defer CurlTransferClient.cleanupFn(ctx, curl_client);

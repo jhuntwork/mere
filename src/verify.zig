@@ -104,8 +104,7 @@ fn addProfileIssue(
     realization_name: []const u8,
     message: []const u8,
 ) VerifyError!void {
-    const full = std.fmt.allocPrint(
-        ctx.allocator,
+    const full = ctx.allocator.print(
         "profile {s} {s}: {s}",
         .{ profile_name, realization_name, message },
     ) catch {
@@ -766,7 +765,7 @@ test "verify gc roots rejects pin target with canonical escape" {
     defer ctx.allocator.free(store_root);
     try path_mod.ensureDirExists(store_root);
 
-    const lexical_inside_store_but_escapes = try std.fmt.allocPrint(ctx.allocator, "{s}/../profiles/user/gen-1", .{store_root});
+    const lexical_inside_store_but_escapes = try ctx.allocator.print("{s}/../profiles/user/gen-1", .{store_root});
     defer ctx.allocator.free(lexical_inside_store_but_escapes);
 
     var pins_handle = try path_mod.openExistingDir(pins_dir);

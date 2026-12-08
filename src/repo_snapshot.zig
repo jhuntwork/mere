@@ -183,9 +183,9 @@ pub fn begin(ctx: *mere.Context, cache_dir: []const u8) Error!Stage {
     var random: [16]u8 = undefined;
     io.random(&random);
     const hex = std.fmt.bytesToHex(random, .lower);
-    const name = std.fmt.allocPrint(ctx.allocator, "{s}{s}", .{ prefix, hex }) catch |err| return fail(ctx, cache_dir, "allocate snapshot name", err);
+    const name = ctx.allocator.print("{s}{s}", .{ prefix, hex }) catch |err| return fail(ctx, cache_dir, "allocate snapshot name", err);
     errdefer ctx.allocator.free(name);
-    const directory = std.fmt.allocPrint(ctx.allocator, "{s}/.{s}.staging", .{ cache_dir, name }) catch |err| return fail(ctx, cache_dir, "allocate staging path", err);
+    const directory = ctx.allocator.print("{s}/.{s}.staging", .{ cache_dir, name }) catch |err| return fail(ctx, cache_dir, "allocate staging path", err);
     errdefer ctx.allocator.free(directory);
     const final_path = std.fs.path.join(ctx.allocator, &.{ cache_dir, name }) catch |err| return fail(ctx, cache_dir, "allocate snapshot path", err);
     errdefer ctx.allocator.free(final_path);

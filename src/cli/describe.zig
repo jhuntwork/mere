@@ -142,7 +142,7 @@ fn writeCommand(
     cmd: *const command.Command,
 ) DescribeError!void {
     var child_indent_buf: [64]u8 = undefined;
-    const inner = try std.fmt.bufPrint(&child_indent_buf, "{s}  ", .{indent});
+    const inner = try std.mem.print(&child_indent_buf, "{s}  ", .{indent});
 
     try out.print("{{\n", .{});
     try writeStringField(out, inner, "name", cmd.meta.name, true);
@@ -196,7 +196,7 @@ fn writeSubcommands(
     }
 
     var child_indent_buf: [64]u8 = undefined;
-    const inner = try std.fmt.bufPrint(&child_indent_buf, "{s}  ", .{indent});
+    const inner = try std.mem.print(&child_indent_buf, "{s}  ", .{indent});
 
     try out.writeAll("[\n");
     for (names.items, 0..) |name, i| {
@@ -216,9 +216,9 @@ fn writeArgs(out: *std.Io.Writer, indent: []const u8, args: []const types.Arg) D
     }
 
     var child_indent_buf: [64]u8 = undefined;
-    const inner = try std.fmt.bufPrint(&child_indent_buf, "{s}  ", .{indent});
+    const inner = try std.mem.print(&child_indent_buf, "{s}  ", .{indent});
     var field_indent_buf: [64]u8 = undefined;
-    const field = try std.fmt.bufPrint(&field_indent_buf, "{s}  ", .{inner});
+    const field = try std.mem.print(&field_indent_buf, "{s}  ", .{inner});
 
     try out.writeAll("[\n");
     for (args, 0..) |arg, i| {
@@ -240,9 +240,9 @@ fn writeFlags(out: *std.Io.Writer, indent: []const u8, flags: []const types.Flag
     }
 
     var child_indent_buf: [64]u8 = undefined;
-    const inner = try std.fmt.bufPrint(&child_indent_buf, "{s}  ", .{indent});
+    const inner = try std.mem.print(&child_indent_buf, "{s}  ", .{indent});
     var field_indent_buf: [64]u8 = undefined;
-    const field = try std.fmt.bufPrint(&field_indent_buf, "{s}  ", .{inner});
+    const field = try std.mem.print(&field_indent_buf, "{s}  ", .{inner});
 
     try out.writeAll("[\n");
     for (flags, 0..) |flag, i| {

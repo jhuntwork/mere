@@ -201,17 +201,17 @@ pub const HelpFormatter = struct {
             .string, .int => blk: {
                 const value_name = flag.value_name orelse "value";
                 if (flag.value_optional) {
-                    break :blk try std.fmt.allocPrint(self.allocator, " [{s}]", .{value_name});
+                    break :blk try self.allocator.print(" [{s}]", .{value_name});
                 }
-                break :blk try std.fmt.allocPrint(self.allocator, " <{s}>", .{value_name});
+                break :blk try self.allocator.print(" <{s}>", .{value_name});
             },
         };
         defer if (placeholder.len > 0) self.allocator.free(placeholder);
 
         if (flag.short) |short| {
-            return std.fmt.allocPrint(self.allocator, "-{c}, --{s}{s}", .{ short, flag.name, placeholder });
+            return self.allocator.print("-{c}, --{s}{s}", .{ short, flag.name, placeholder });
         } else {
-            return std.fmt.allocPrint(self.allocator, "    --{s}{s}", .{ flag.name, placeholder });
+            return self.allocator.print("    --{s}{s}", .{ flag.name, placeholder });
         }
     }
 

@@ -167,7 +167,7 @@ pub fn computeSourceUnpackKey(
     allocator: std.mem.Allocator,
     fetch_key_hex: []const u8,
 ) CacheError![]const u8 {
-    return std.fmt.allocPrint(allocator, "source-unpack-v2-{s}", .{fetch_key_hex}) catch error.OutOfMemory;
+    return allocator.print("source-unpack-v2-{s}", .{fetch_key_hex}) catch error.OutOfMemory;
 }
 
 /// A dependency's resolved identity, as it will actually be installed —
@@ -1166,7 +1166,7 @@ fn writeArtifactMetadata(
     defer file.close(io);
 
     var buf: [384]u8 = undefined;
-    const content = std.fmt.bufPrint(&buf, "kind \"{s}\"\nartifact_digest \"{s}\"\ncreated_at_unix {d}\n", .{
+    const content = std.mem.print(&buf, "kind \"{s}\"\nartifact_digest \"{s}\"\ncreated_at_unix {d}\n", .{
         kind.asString(),
         artifact_digest_hex,
         std.Io.Clock.real.now(io).toSeconds(),
@@ -1225,7 +1225,7 @@ fn writePackageArchiveMetadata(
     defer buf.deinit(allocator);
     var out_buf: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
     const out = &out_buf.writer;
-    const signature_hex = std.fmt.allocPrint(allocator, "{x}", .{signature}) catch {
+    const signature_hex = allocator.print("{x}", .{signature}) catch {
         return error.OutOfMemory;
     };
     defer allocator.free(signature_hex);
@@ -1508,7 +1508,7 @@ fn freeCopiedFileList(allocator: std.mem.Allocator, copied: *std.ArrayList([]con
 fn computeSigningKeyHash(ctx: *mere.Context) CacheError![]const u8 {
     const key_path = ctx.signing_key_path orelse blk: {
         const home = ctx.home_dir orelse return error.InvalidInput;
-        break :blk try std.fmt.allocPrint(ctx.allocator, "{s}/.mere/keys/mere.key", .{home});
+        break :blk try ctx.allocator.print("{s}/.mere/keys/mere.key", .{home});
     };
     const owns_key_path = ctx.signing_key_path == null;
     defer if (owns_key_path) ctx.allocator.free(key_path);
@@ -1607,7 +1607,7 @@ fn replaceTreeFromCache(
     var rand_bytes: [8]u8 = undefined;
     io.random(&rand_bytes);
     const rand_hex = std.fmt.bytesToHex(rand_bytes[0..], .lower);
-    const tmp_dir = std.fmt.allocPrint(allocator, "{s}.tmp-{s}", .{ dest_dir, rand_hex }) catch |err| {
+    const tmp_dir = allocator.print("{s}.tmp-{s}", .{ dest_dir, rand_hex }) catch |err| {
         ctx.setDiagnosticContextFmt(dest_dir, "failed to allocate temporary cache restore dir path ({s})", .{@errorName(err)});
         return error.OutOfMemory;
     };
@@ -1679,7 +1679,7 @@ fn copyTreeAtomic(
     var rand_bytes: [8]u8 = undefined;
     io.random(&rand_bytes);
     const rand_hex = std.fmt.bytesToHex(rand_bytes[0..], .lower);
-    const tmp_dir = std.fmt.allocPrint(allocator, "{s}.tmp-{s}", .{ dest_dir, rand_hex }) catch |err| {
+    const tmp_dir = allocator.print("{s}.tmp-{s}", .{ dest_dir, rand_hex }) catch |err| {
         ctx.setDiagnosticContextFmt(dest_dir, "failed to allocate temporary cache dir path ({s})", .{@errorName(err)});
         return error.OutOfMemory;
     };
@@ -2104,7 +2104,7 @@ test "build_cache restores split-stage metadata larger than 64 KiB" {
         test_env.ctx.allocator.free(copied_files);
     }
     for (0..copied_count) |i| {
-        copied_files[i] = try std.fmt.allocPrint(test_env.ctx.allocator, "usr/share/path-{d}-with-extra-padding-to-grow-metadata.txt", .{i});
+        copied_files[i] = try test_env.ctx.allocator.print("usr/share/path-{d}-with-extra-padding-to-grow-metadata.txt", .{i});
     }
 
     var staged_packages: std.ArrayList(split_staging.StagedPackage) = .empty;

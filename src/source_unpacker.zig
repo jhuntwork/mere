@@ -145,7 +145,7 @@ pub fn unpackFirstSource(
         };
     } else {
         // Copy as-is into dest_dir
-        const dest_path = std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest_dir, source_name }) catch {
+        const dest_path = allocator.print("{s}/{s}", .{ dest_dir, source_name }) catch {
             return UnpackError.OutOfMemory;
         };
         defer allocator.free(dest_path);
@@ -194,7 +194,7 @@ pub fn unpackFirstSource(
 
     if (entry_count == 1) {
         if (single_dir_name) |name| {
-            const new_src = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dest_dir, name });
+            const new_src = try allocator.print("{s}/{s}", .{ dest_dir, name });
             result.actual_src_dir = new_src;
             // success
             return result;
@@ -216,12 +216,12 @@ test "SourceUnpacker extracts first source without mutating workspace state" {
     }
 
     // Create sources dir and place a tar archive there
-    const sources_dir = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}/sources", .{test_env.path});
+    const sources_dir = try test_env.ctx.allocator.print("{s}/sources", .{test_env.path});
     defer test_env.ctx.allocator.free(sources_dir);
     try path_mod.ensureDirExists(sources_dir);
 
     const tar_name = "busybox-1.36.1.tar";
-    const tar_path = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}/{s}", .{ sources_dir, tar_name });
+    const tar_path = try test_env.ctx.allocator.print("{s}/{s}", .{ sources_dir, tar_name });
     defer test_env.ctx.allocator.free(tar_path);
 
     try test_helpers.createTestTarFile(&test_env.ctx, "busybox-1.36.1/file", tar_path);
@@ -249,7 +249,7 @@ test "SourceUnpacker extracts first source without mutating workspace state" {
     var parsed = try recipe.parse(&test_env.ctx, kdl_text);
     defer parsed.deinit();
 
-    const dest_dir = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}/build-src", .{test_env.path});
+    const dest_dir = try test_env.ctx.allocator.print("{s}/build-src", .{test_env.path});
     defer test_env.ctx.allocator.free(dest_dir);
     try path_mod.ensureDirExists(dest_dir);
 
@@ -268,12 +268,12 @@ test "SourceUnpacker handles single-directory detection functionally" {
         std.testing.allocator.destroy(test_env);
     }
 
-    const sources_dir = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}/sources", .{test_env.path});
+    const sources_dir = try test_env.ctx.allocator.print("{s}/sources", .{test_env.path});
     defer test_env.ctx.allocator.free(sources_dir);
     try path_mod.ensureDirExists(sources_dir);
 
     const tar_name = "onlydir.tar";
-    const tar_path = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}/{s}", .{ sources_dir, tar_name });
+    const tar_path = try test_env.ctx.allocator.print("{s}/{s}", .{ sources_dir, tar_name });
     defer test_env.ctx.allocator.free(tar_path);
 
     try test_helpers.createTestTarFile(&test_env.ctx, "onlydir/file", tar_path);
@@ -300,7 +300,7 @@ test "SourceUnpacker handles single-directory detection functionally" {
     var parsed = try recipe.parse(&test_env.ctx, kdl_text);
     defer parsed.deinit();
 
-    const dest_dir = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}/build-src", .{test_env.path});
+    const dest_dir = try test_env.ctx.allocator.print("{s}/build-src", .{test_env.path});
     defer test_env.ctx.allocator.free(dest_dir);
     try path_mod.ensureDirExists(dest_dir);
 
@@ -308,14 +308,14 @@ test "SourceUnpacker handles single-directory detection functionally" {
     defer res.deinit(test_env.ctx.allocator);
 
     try std.testing.expect(res.detected_format == .tar);
-    const expected_src_dir = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}/onlydir", .{dest_dir});
+    const expected_src_dir = try test_env.ctx.allocator.print("{s}/onlydir", .{dest_dir});
     defer test_env.ctx.allocator.free(expected_src_dir);
     try std.testing.expectEqualStrings(expected_src_dir, res.actual_src_dir);
 
     var actual_src_dir = try path_mod.openExistingDir(res.actual_src_dir);
     actual_src_dir.close(path_mod.currentIo());
 
-    const extracted_file = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}/file", .{res.actual_src_dir});
+    const extracted_file = try test_env.ctx.allocator.print("{s}/file", .{res.actual_src_dir});
     defer test_env.ctx.allocator.free(extracted_file);
     const extracted_content = try std.Io.Dir.readFileAlloc(
         std.Io.Dir.cwd(),
@@ -364,11 +364,11 @@ test "SourceUnpacker returns NoSources when workspace has no matching source fil
         std.testing.allocator.destroy(test_env);
     }
 
-    const sources_dir = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}/sources", .{test_env.path});
+    const sources_dir = try test_env.ctx.allocator.print("{s}/sources", .{test_env.path});
     defer test_env.ctx.allocator.free(sources_dir);
     try path_mod.ensureDirExists(sources_dir);
 
-    const dest_dir = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}/build-src", .{test_env.path});
+    const dest_dir = try test_env.ctx.allocator.print("{s}/build-src", .{test_env.path});
     defer test_env.ctx.allocator.free(dest_dir);
     try path_mod.ensureDirExists(dest_dir);
 
@@ -407,11 +407,11 @@ test "SourceUnpacker reports malformed archive extraction failure" {
         std.testing.allocator.destroy(test_env);
     }
 
-    const sources_dir = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}/sources", .{test_env.path});
+    const sources_dir = try test_env.ctx.allocator.print("{s}/sources", .{test_env.path});
     defer test_env.ctx.allocator.free(sources_dir);
     try path_mod.ensureDirExists(sources_dir);
 
-    const bad_tar_path = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}/bad.tar", .{sources_dir});
+    const bad_tar_path = try test_env.ctx.allocator.print("{s}/bad.tar", .{sources_dir});
     defer test_env.ctx.allocator.free(bad_tar_path);
     {
         var bad_tar = try path_mod.makePathAndOpenFile(bad_tar_path);
@@ -419,7 +419,7 @@ test "SourceUnpacker reports malformed archive extraction failure" {
         try bad_tar.writeStreamingAll(path_mod.currentIo(), "not a tar archive");
     }
 
-    const dest_dir = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}/build-src", .{test_env.path});
+    const dest_dir = try test_env.ctx.allocator.print("{s}/build-src", .{test_env.path});
     defer test_env.ctx.allocator.free(dest_dir);
     try path_mod.ensureDirExists(dest_dir);
 

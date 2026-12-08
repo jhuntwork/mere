@@ -295,7 +295,7 @@ fn prepareArtifactStaging(
         }
         if (sr.files_failed > 0) {
             var failed_buf: [32]u8 = undefined;
-            const failed_text = std.fmt.bufPrint(&failed_buf, "{d}", .{sr.files_failed}) catch {
+            const failed_text = std.mem.print(&failed_buf, "{d}", .{sr.files_failed}) catch {
                 emit.logLineSeverity(ctx, .build, .warn, "strip skipped files; rerun with -v for file-level failures");
                 return;
             };
@@ -395,13 +395,13 @@ fn generateDinitServiceFile(
             }
             if (svc.ready_notification) |fd| {
                 var fd_buf: [64]u8 = undefined;
-                const fd_line = std.fmt.bufPrint(&fd_buf, "ready-notification = pipefd:{d}\n", .{fd}) catch
+                const fd_line = std.mem.print(&fd_buf, "ready-notification = pipefd:{d}\n", .{fd}) catch
                     return error.OutOfMemory;
                 buf.appendSlice(allocator, fd_line) catch return error.OutOfMemory;
             }
             if (svc.log) {
                 var line_buf: [512]u8 = undefined;
-                const log_line = std.fmt.bufPrint(&line_buf, "logfile = /var/log/{s}.log\n", .{svc.name}) catch
+                const log_line = std.mem.print(&line_buf, "logfile = /var/log/{s}.log\n", .{svc.name}) catch
                     return error.OutOfMemory;
                 buf.appendSlice(allocator, log_line) catch return error.OutOfMemory;
             }
@@ -477,7 +477,7 @@ fn generateS6RcServiceSourceDir(
             writeServiceFile(ctx, dir, io, "run", run_buf.items) catch |err|
                 return ctx.fail(err, svc_dir, "failed to write service run script");
 
-            const log_name = std.fmt.allocPrint(allocator, "{s}-log\n", .{svc.name}) catch return error.OutOfMemory;
+            const log_name = allocator.print("{s}-log\n", .{svc.name}) catch return error.OutOfMemory;
             defer allocator.free(log_name);
             if (svc.log) {
                 writeServiceFile(ctx, dir, io, "producer-for", log_name) catch |err|
@@ -486,7 +486,7 @@ fn generateS6RcServiceSourceDir(
 
             if (svc.ready_notification) |fd| {
                 var fd_buf: [20]u8 = undefined;
-                const fd_str = std.fmt.bufPrint(&fd_buf, "{d}\n", .{fd}) catch return error.OutOfMemory;
+                const fd_str = std.mem.print(&fd_buf, "{d}\n", .{fd}) catch return error.OutOfMemory;
                 writeServiceFile(ctx, dir, io, "notification-fd", fd_str) catch |err|
                     return ctx.fail(err, svc_dir, "failed to write notification-fd");
             }
@@ -554,7 +554,7 @@ fn generateS6RcLogServiceDir(
 ) PackageError!void {
     const io = path_mod.currentIo();
 
-    const log_name = std.fmt.allocPrint(allocator, "{s}-log", .{service_name}) catch return error.OutOfMemory;
+    const log_name = allocator.print("{s}-log", .{service_name}) catch return error.OutOfMemory;
     defer allocator.free(log_name);
 
     const log_dir = std.fs.path.join(allocator, &.{ staging_dir, "usr", "share", "s6-rc", "sources", log_name }) catch return error.OutOfMemory;
@@ -569,17 +569,17 @@ fn generateS6RcLogServiceDir(
     writeServiceFile(ctx, dir, io, "type", "longrun\n") catch |err|
         return ctx.fail(err, log_dir, "failed to write log type");
 
-    const consumer_for = std.fmt.allocPrint(allocator, "{s}\n", .{service_name}) catch return error.OutOfMemory;
+    const consumer_for = allocator.print("{s}\n", .{service_name}) catch return error.OutOfMemory;
     defer allocator.free(consumer_for);
     writeServiceFile(ctx, dir, io, "consumer-for", consumer_for) catch |err|
         return ctx.fail(err, log_dir, "failed to write consumer-for");
 
-    const pipeline_name = std.fmt.allocPrint(allocator, "{s}-pipeline\n", .{service_name}) catch return error.OutOfMemory;
+    const pipeline_name = allocator.print("{s}-pipeline\n", .{service_name}) catch return error.OutOfMemory;
     defer allocator.free(pipeline_name);
     writeServiceFile(ctx, dir, io, "pipeline-name", pipeline_name) catch |err|
         return ctx.fail(err, log_dir, "failed to write pipeline-name");
 
-    const run_script = std.fmt.allocPrint(allocator, "#!/bin/execlineb -P\ns6-log -b -- t /var/log/{s}\n", .{service_name}) catch return error.OutOfMemory;
+    const run_script = allocator.print("#!/bin/execlineb -P\ns6-log -b -- t /var/log/{s}\n", .{service_name}) catch return error.OutOfMemory;
     defer allocator.free(run_script);
     writeServiceFile(ctx, dir, io, "run", run_script) catch |err|
         return ctx.fail(err, log_dir, "failed to write log run script");
@@ -869,9 +869,9 @@ fn finalizePackageArchiveJob(
     var files_buf: [32]u8 = undefined;
     var groups_buf: [32]u8 = undefined;
     var saved_buf: [32]u8 = undefined;
-    const files_text = std.fmt.bufPrint(&files_buf, "{d}", .{result.deduplication.files_deduplicated}) catch return;
-    const groups_text = std.fmt.bufPrint(&groups_buf, "{d}", .{result.deduplication.groups_deduplicated}) catch return;
-    const saved_text = std.fmt.bufPrint(&saved_buf, "{d}", .{result.deduplication.bytes_saved}) catch return;
+    const files_text = std.mem.print(&files_buf, "{d}", .{result.deduplication.files_deduplicated}) catch return;
+    const groups_text = std.mem.print(&groups_buf, "{d}", .{result.deduplication.groups_deduplicated}) catch return;
+    const saved_text = std.mem.print(&saved_buf, "{d}", .{result.deduplication.bytes_saved}) catch return;
     const dedup_segments = [_]ui.Segment{
         .{ .text = "  dedup: files=", .kind = .normal },
         .{ .text = files_text, .kind = .detail },
@@ -1030,7 +1030,7 @@ fn injectRuntimeDepForStem(
         allocator.free(runtime_pkg_name_copy);
         return ctx.fail(error.OutOfMemory, runtime_pkg_name, "failed to track injected runtime dependency");
     };
-    const exact_constraint = std.fmt.allocPrint(allocator, "={s}-{d}", .{
+    const exact_constraint = allocator.print("={s}-{d}", .{
         parsed_recipe.version,
         parsed_recipe.release,
     }) catch {
@@ -1472,7 +1472,7 @@ test "packageArtifacts compresses man pages by default before packaging" {
     );
 
     try std.testing.expect(!packaging_errors_encountered);
-    const compressed_path = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}.zst", .{manpage_path});
+    const compressed_path = try test_env.ctx.allocator.print("{s}.zst", .{manpage_path});
     defer test_env.ctx.allocator.free(compressed_path);
     try std.Io.Dir.accessAbsolute(path_mod.currentIo(), compressed_path, .{});
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(path_mod.currentIo(), manpage_path, .{}));
@@ -1569,7 +1569,7 @@ test "packageArtifacts respects compress-manpages false" {
 
     try std.testing.expect(!packaging_errors_encountered);
     try std.Io.Dir.accessAbsolute(path_mod.currentIo(), manpage_path, .{});
-    const compressed_path = try std.fmt.allocPrint(test_env.ctx.allocator, "{s}.zst", .{manpage_path});
+    const compressed_path = try test_env.ctx.allocator.print("{s}.zst", .{manpage_path});
     defer test_env.ctx.allocator.free(compressed_path);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(path_mod.currentIo(), compressed_path, .{}));
 }
@@ -1836,7 +1836,7 @@ test "packageArtifacts creates package archives concurrently and preserves outpu
 
             try std.Io.sleep(path_mod.currentIo(), .fromMilliseconds(50), .awake);
 
-            const archive_name = try std.fmt.allocPrint(ctx.allocator, "{s}.pkg.tar.zst", .{cfg.artifact.name});
+            const archive_name = try ctx.allocator.print("{s}.pkg.tar.zst", .{cfg.artifact.name});
             defer ctx.allocator.free(archive_name);
 
             const archive_path = try std.fs.path.join(ctx.allocator, &.{ cfg.output_dir, archive_name });
