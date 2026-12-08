@@ -20,6 +20,8 @@ const CaptureEmitter = struct {
     emitter: mere.ui.Emitter,
     allocator: std.mem.Allocator,
     lines: std.ArrayList([]const u8) = .empty,
+    /// Log lines at info severity, which the renderer writes to stdout.
+    info_lines: usize = 0,
 
     fn init(allocator: std.mem.Allocator) CaptureEmitter {
         return .{ .emitter = .{ .emitFn = onEmit }, .allocator = allocator };
@@ -41,6 +43,7 @@ const CaptureEmitter = struct {
             },
             else => return,
         }
+        if (event.severity == .info) self.info_lines += 1;
         const owned = line.toOwnedSlice(self.allocator) catch return;
         self.lines.append(self.allocator, owned) catch self.allocator.free(owned);
     }
@@ -79,6 +82,85 @@ fn resourceFailure(ctx: *mere.Context, _: *const types.ParsedArgs) mere.errors.M
 
 fn activationFailure(ctx: *mere.Context, _: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
     return ctx.fail(mere.errors.MereError.CorruptData, "generation 7", "store content hash mismatch during activation");
+}
+
+fn unreachableHandler(_: *mere.Context, _: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
+    return error.Internal;
+}
+
+/// Runs `argv` against a small command tree and checks that the usage error
+/// names its problem on stderr, offers `suggestion` when given, and writes
+/// nothing to stdout.
+fn expectUsageError(argv: []const []const u8, message: []const u8, suggestion: ?[]const u8) !void {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/test");
+    defer ctx.deinit();
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+
+    const global_flags = [_]types.Flag{
+        .{ .name = "verbose", .short = 'v', .description = "", .flag_type = .bool },
+        .{ .name = "root", .short = 'r', .description = "", .flag_type = .string, .value_name = "PATH" },
+    };
+    var cli = cli_mod.CLI.init(testing.allocator, "mere", &global_flags);
+    defer cli.deinit();
+    var help_buf: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer help_buf.deinit();
+    cli.help_out = &help_buf.writer;
+
+    var install = command.Command.init(testing.allocator, .{
+        .name = "install",
+        .description = "Install packages",
+        .args = &.{.{ .name = "package", .description = "Package to install" }},
+        .flags = &.{
+            .{ .name = "dry-run", .description = "", .flag_type = .bool },
+            .{ .name = "profile", .short = 'p', .description = "", .flag_type = .string },
+            .{ .name = "jobs", .description = "", .flag_type = .int },
+        },
+    }, unreachableHandler);
+    defer install.deinit();
+    var profile = command.Command.init(testing.allocator, .{ .name = "profile", .description = "Profiles" }, unreachableHandler);
+    defer profile.deinit();
+    var list = command.Command.init(testing.allocator, .{ .name = "list", .description = "List profiles" }, unreachableHandler);
+    defer list.deinit();
+    try profile.addSubcommand(&list);
+    try cli.registerCommand(&install);
+    try cli.registerCommand(&profile);
+
+    const exit_code = cli.execute(argv, &ctx);
+    try testing.expectEqual(@as(u8, 2), exit_code);
+    try testing.expectEqual(@as(usize, 0), help_buf.written().len);
+    try testing.expectEqual(@as(usize, 0), capture.info_lines);
+    try testing.expect(capture.contains(message));
+    if (suggestion) |s| {
+        const line = try std.fmt.allocPrint(testing.allocator, "did you mean '{s}'?", .{s});
+        defer testing.allocator.free(line);
+        try testing.expect(capture.contains(line));
+    } else {
+        try testing.expect(!capture.contains("did you mean"));
+    }
+    try testing.expect(capture.contains("--help' for more information."));
+}
+
+test "usage errors name the problem on stderr and keep stdout empty" {
+    try expectUsageError(&.{ "mere", "install", "--bogus", "foo" }, "unknown option '--bogus'", null);
+    try expectUsageError(&.{ "mere", "install", "--dry-rum", "foo" }, "unknown option '--dry-rum'", "--dry-run");
+    try expectUsageError(&.{ "mere", "install", "--verbos", "foo" }, "unknown option '--verbos'", "--verbose");
+    try expectUsageError(&.{ "mere", "install", "-x", "foo" }, "unknown option '-x'", null);
+    try expectUsageError(&.{ "mere", "install", "-p" }, "option '-p' needs a value", null);
+    try expectUsageError(&.{ "mere", "install", "--profile" }, "option '--profile' needs a value", null);
+    try expectUsageError(&.{ "mere", "install", "--dry-run=yes", "foo" }, "option '--dry-run' does not take a value", null);
+    try expectUsageError(&.{ "mere", "install", "--jobs", "many", "foo" }, "option '--jobs' expects a whole number, got 'many'", null);
+    try expectUsageError(&.{ "mere", "install" }, "missing required argument <package>", null);
+    try expectUsageError(&.{ "mere", "install" }, "Usage: mere install <package> [options]", null);
+    try expectUsageError(&.{ "mere", "isntall", "foo" }, "unknown command 'isntall'", "install");
+    try expectUsageError(&.{ "mere", "isntall", "--bogus" }, "unknown command 'isntall'", "install");
+    try expectUsageError(&.{ "mere", "frobnicate" }, "unknown command 'frobnicate'", null);
+    try expectUsageError(&.{ "mere", "profile", "lst" }, "unknown command 'lst' for 'mere profile'", "list");
+    try expectUsageError(&.{ "mere", "--bogus", "install" }, "unknown option '--bogus'", null);
+    try expectUsageError(&.{ "mere", "--verbos", "install" }, "unknown option '--verbos'", "--verbose");
+    try expectUsageError(&.{ "mere", "--root" }, "option '--root' needs a value", null);
 }
 
 fn expectCommandFailure(

@@ -4,6 +4,7 @@ const types = @import("types.zig");
 const parser = @import("parser.zig");
 const help = @import("help.zig");
 const command = @import("command.zig");
+const suggest = @import("suggest.zig");
 const MereError = mere.errors.MereError;
 const path = mere.path;
 
@@ -15,6 +16,9 @@ pub const CLI = struct {
     registry: command.CommandRegistry,
     arg_parser: parser.ArgumentParser,
     help_formatter: help.HelpFormatter,
+    /// Where requested help is written. Null means stdout; tests point it at
+    /// a buffer to check what a command printed there.
+    help_out: ?*std.Io.Writer = null,
 
     pub fn init(allocator: std.mem.Allocator, program_name: []const u8, global_flags: []const types.Flag) CLI {
         return CLI{
@@ -61,12 +65,7 @@ pub const CLI = struct {
 
         // Pre-scan to extract global flags and handle -- sentinel
         var prescan_result = prescanGlobalFlags(self.allocator, args[1..], self.global_flags) catch |err| {
-            if (findUnknownGlobalFlag(args[1..], self.global_flags)) |flag| {
-                emitFormattedCliError(ctx, null, MereError.InvalidInput, flag);
-                self.showRootHelp() catch {};
-                return 2;
-            }
-            return self.handleParseError(ctx, err, &[_][]const u8{}, null);
+            return self.reportPrescanError(ctx, err, args[1..]);
         };
         defer prescan_result.deinit(self.allocator);
 
@@ -96,8 +95,12 @@ pub const CLI = struct {
         defer inferred_command_path.deinit(self.allocator);
 
         var parsed_args = self.parseArgs(parse_args_with_program.items) catch |err| {
-            const missing_flag = self.detectMissingValueFlag(parse_args_with_program.items, inferred_command_path.items);
-            return self.handleParseError(ctx, err, inferred_command_path.items, missing_flag);
+            // A flag can only be judged against a command that exists, so an
+            // unknown command is the error to report even when a flag failed too.
+            if (self.registry.findCommand(inferred_command_path.items) == null) {
+                return self.reportUnknownCommand(ctx, inferred_command_path.items);
+            }
+            return self.reportParseError(ctx, err, inferred_command_path.items);
         };
         defer parsed_args.deinit();
 
@@ -122,24 +125,11 @@ pub const CLI = struct {
         }
 
         // Find and execute the command
-        const cmd = self.registry.findCommand(parsed_args.command_path);
-        if (cmd == null) {
-            const nearest = self.findNearestKnownCommand(parsed_args.command_path);
-            if (nearest.unknown_token) |unknown| {
-                mere.ui.emit.logFmtSeverity(ctx, commandPhase(parsed_args.command_path), .err, "error: unknown command: {s}", .{unknown});
-            } else {
-                emitFormattedCliError(ctx, commandPhase(parsed_args.command_path), MereError.InvalidInput, null);
-            }
+        const cmd = self.registry.findCommand(parsed_args.command_path) orelse {
+            return self.reportUnknownCommand(ctx, parsed_args.command_path);
+        };
 
-            if (nearest.cmd) |nearest_cmd| {
-                self.showCommandHelp(nearest_cmd, parsed_args.command_path[0..nearest.path_len]) catch {};
-            } else {
-                self.showRootHelp() catch {};
-            }
-            return 2; // Usage error - unknown command
-        }
-
-        return self.executeCommand(cmd.?, &parsed_args, ctx);
+        return self.executeCommand(cmd, &parsed_args, ctx);
     }
 
     /// Result of global flag pre-scan
@@ -321,16 +311,12 @@ pub const CLI = struct {
             return 2; // Usage error
         }
 
-        // Validate arguments and flags - just show help for validation errors (consistent with other usage errors)
-        cmd.validateArgs(args) catch {
-            self.showCommandHelp(cmd, args.command_path) catch {};
-            return 2; // Usage error for missing arguments
-        };
-
-        cmd.validateFlags(args) catch {
-            self.showCommandHelp(cmd, args.command_path) catch {};
-            return 2; // Usage error for invalid flags
-        };
+        if (cmd.firstMissingArg(args)) |arg| {
+            return self.usageError(ctx, args.command_path, null, "missing required argument <{s}>", .{arg.name});
+        }
+        if (cmd.firstMissingFlag(args)) |flag| {
+            return self.usageError(ctx, args.command_path, null, "missing required option --{s}", .{flag.name});
+        }
 
         // Execute the command. This is the final error boundary: handlers may
         // return a CommandResult themselves, but any propagated MereError still
@@ -369,48 +355,169 @@ pub const CLI = struct {
         return result.exit_code;
     }
 
-    /// Handle parsing errors
-    fn handleParseError(self: *CLI, ctx: *mere.Context, err: MereError, command_path: []const []const u8, missing_flag: ?[]const u8) u8 {
-        switch (err) {
-            MereError.Internal => { // Handle help requests as special case
-                if (command_path.len > 0) {
-                    const cmd = self.registry.findCommand(command_path);
-                    if (cmd) |c| {
-                        self.showCommandHelp(c, command_path) catch {};
-                    } else {
-                        self.showRootHelp() catch {};
-                    }
-                } else {
-                    self.showRootHelp() catch {};
-                }
-                return 0; // Help explicitly requested
-            },
-            else => {
-                if (err == MereError.MissingArgument and missing_flag != null) {
-                    mere.ui.emit.logFmtSeverity(ctx, commandPhase(command_path), .err, "error: missing value for --{s}", .{missing_flag.?});
-                } else {
-                    emitFormattedCliError(ctx, commandPhase(command_path), err, null);
-                }
-
-                if (command_path.len > 0) {
-                    const nearest = self.findNearestKnownCommand(command_path);
-                    if (nearest.cmd) |cmd| {
-                        self.showCommandHelp(cmd, command_path[0..nearest.path_len]) catch {};
-                        return 2;
-                    }
-                }
-
-                self.showRootHelp() catch {};
-                return 2; // Usage error
-            },
+    /// Report a usage error on stderr: what was wrong, the nearest valid
+    /// alternative when one is close, the usage line, and where to get help.
+    /// Help text itself stays off stdout, which carries only what was asked for.
+    fn usageError(
+        self: *CLI,
+        ctx: *mere.Context,
+        command_path: []const []const u8,
+        suggestion: ?[]const u8,
+        comptime fmt: []const u8,
+        fmt_args: anytype,
+    ) u8 {
+        const phase = commandPhase(command_path);
+        mere.ui.emit.logFmtSeverity(ctx, phase, .err, "error: " ++ fmt, fmt_args);
+        if (suggestion) |s| {
+            mere.ui.emit.logFmtSeverity(ctx, phase, .err, "did you mean '{s}'?", .{s});
         }
+
+        const invocation = self.invocationText(command_path) catch {
+            return 2;
+        };
+        defer self.allocator.free(invocation);
+
+        if (command_path.len > 0) {
+            if (self.registry.findCommand(command_path)) |cmd| {
+                if (self.help_formatter.formatUsage(command_path, cmd.meta.args, cmd.meta.flags, self.global_flags, cmd.subcommands.count() > 0)) |usage| {
+                    defer self.allocator.free(usage);
+                    mere.ui.emit.logLineSeverity(ctx, phase, .err, usage);
+                } else |_| {}
+            }
+        }
+        mere.ui.emit.logFmtSeverity(ctx, phase, .err, "Run '{s} --help' for more information.", .{invocation});
+        return 2;
+    }
+
+    /// "mere" followed by the command path, as a user would type it.
+    fn invocationText(self: *CLI, command_path: []const []const u8) ![]u8 {
+        var parts = std.ArrayList([]const u8).empty;
+        defer parts.deinit(self.allocator);
+        try parts.append(self.allocator, self.program_name);
+        try parts.appendSlice(self.allocator, command_path);
+        return std.mem.join(self.allocator, " ", parts.items);
+    }
+
+    /// The first token of `command_path` that names no command, with the
+    /// closest valid name at that level when one is close.
+    fn reportUnknownCommand(self: *CLI, ctx: *mere.Context, command_path: []const []const u8) u8 {
+        const nearest = self.findNearestKnownCommand(command_path);
+        const known_path = command_path[0..nearest.path_len];
+        const unknown = nearest.unknown_token orelse {
+            emitFormattedCliError(ctx, commandPhase(command_path), MereError.InvalidInput, null);
+            return 2;
+        };
+
+        var names = self.visibleSubcommandNames(nearest.cmd, known_path.len == 0) catch {
+            return self.usageError(ctx, known_path, null, "unknown command '{s}'", .{unknown});
+        };
+        defer names.deinit(self.allocator);
+        const suggestion = suggest.closest(unknown, names.items);
+
+        if (known_path.len == 0) {
+            return self.usageError(ctx, known_path, suggestion, "unknown command '{s}'", .{unknown});
+        }
+        const parent = self.invocationText(known_path) catch {
+            return self.usageError(ctx, known_path, suggestion, "unknown command '{s}'", .{unknown});
+        };
+        defer self.allocator.free(parent);
+        return self.usageError(ctx, known_path, suggestion, "unknown command '{s}' for '{s}'", .{ unknown, parent });
+    }
+
+    fn visibleSubcommandNames(self: *CLI, cmd: ?*const command.Command, top_level: bool) !std.ArrayList([]const u8) {
+        var names = std.ArrayList([]const u8).empty;
+        errdefer names.deinit(self.allocator);
+        if (top_level) {
+            const commands = try self.registry.getTopLevelCommands(self.allocator);
+            defer self.allocator.free(commands.descriptions);
+            defer self.allocator.free(commands.groups);
+            defer self.allocator.free(commands.names);
+            try names.appendSlice(self.allocator, commands.names);
+        } else if (cmd) |c| {
+            const subcommands = try c.getSubcommands(self.allocator);
+            defer self.allocator.free(subcommands.descriptions);
+            defer self.allocator.free(subcommands.groups);
+            defer self.allocator.free(subcommands.names);
+            try names.appendSlice(self.allocator, subcommands.names);
+        }
+        return names;
+    }
+
+    /// Report a flag the parser rejected, naming it and, for a mistyped long
+    /// flag, the closest one the command accepts.
+    fn reportParseError(self: *CLI, ctx: *mere.Context, err: MereError, command_path: []const []const u8) u8 {
+        const problem = self.arg_parser.problem;
+        var token_buf: [72]u8 = undefined;
+        const token = typedFlag(&token_buf, problem);
+
+        switch (problem.kind) {
+            .none => {
+                emitFormattedCliError(ctx, commandPhase(command_path), err, null);
+                return 2;
+            },
+            .unknown_flag => {
+                var suggestion_buf: [72]u8 = undefined;
+                const suggestion = if (problem.long) |long|
+                    self.suggestFlag(&suggestion_buf, long[2..], command_path)
+                else
+                    null;
+                return self.usageError(ctx, command_path, suggestion, "unknown option '{s}'", .{token});
+            },
+            .missing_value => return self.usageError(ctx, command_path, null, "option '{s}' needs a value", .{token}),
+            .unexpected_value => return self.usageError(ctx, command_path, null, "option '{s}' does not take a value", .{token}),
+            .invalid_int => return self.usageError(ctx, command_path, null, "option '{s}' expects a whole number, got '{s}'", .{ token, problem.value orelse "" }),
+            .value_flag_in_group => return self.usageError(ctx, command_path, null, "option '{s}' takes a value, so it must be last in a group of short options", .{token}),
+        }
+    }
+
+    /// Report a global option that failed before any command was identified.
+    fn reportPrescanError(self: *CLI, ctx: *mere.Context, err: MereError, args: []const []const u8) u8 {
+        if (findUnknownGlobalFlag(args, self.global_flags)) |flag| {
+            var names = std.ArrayList([]const u8).empty;
+            defer names.deinit(self.allocator);
+            var suggestion_buf: [72]u8 = undefined;
+            var suggestion: ?[]const u8 = null;
+            if (std.mem.startsWith(u8, flag, "--")) {
+                const name_end = std.mem.indexOfScalar(u8, flag, '=') orelse flag.len;
+                for (self.global_flags) |global| names.append(self.allocator, global.name) catch break;
+                if (suggest.closest(flag[2..name_end], names.items)) |name| {
+                    suggestion = std.fmt.bufPrint(&suggestion_buf, "--{s}", .{name}) catch null;
+                }
+            }
+            return self.usageError(ctx, &.{}, suggestion, "unknown option '{s}'", .{flag});
+        }
+        if (err == MereError.MissingArgument and args.len > 0) {
+            return self.usageError(ctx, &.{}, null, "option '{s}' needs a value", .{args[args.len - 1]});
+        }
+        emitFormattedCliError(ctx, null, err, null);
+        return 2;
+    }
+
+    /// The closest long flag `command_path` accepts, including global flags,
+    /// written as "--name" into `buf`.
+    fn suggestFlag(self: *CLI, buf: []u8, name: []const u8, command_path: []const []const u8) ?[]const u8 {
+        var names = std.ArrayList([]const u8).empty;
+        defer names.deinit(self.allocator);
+        if (self.registry.findCommand(command_path)) |cmd| {
+            for (cmd.meta.flags) |flag| names.append(self.allocator, flag.name) catch return null;
+        }
+        for (self.global_flags) |flag| names.append(self.allocator, flag.name) catch return null;
+        const closest = suggest.closest(name, names.items) orelse return null;
+        return std.fmt.bufPrint(buf, "--{s}", .{closest}) catch null;
+    }
+
+    fn typedFlag(buf: []u8, problem: parser.UsageProblem) []const u8 {
+        if (problem.long) |long| return long;
+        if (problem.short) |short| return std.fmt.bufPrint(buf, "-{c}", .{short}) catch "-?";
+        if (problem.flag) |flag| return std.fmt.bufPrint(buf, "--{s}", .{flag}) catch flag;
+        return "?";
     }
 
     /// Show help for the root command
     fn showRootHelp(self: *CLI) !void {
         var stdout_buffer: [4096]u8 = undefined;
         var stdout_writer = std.Io.File.stdout().writer(path.currentIo(), &stdout_buffer);
-        const stdout = &stdout_writer.interface;
+        const stdout = self.help_out orelse &stdout_writer.interface;
 
         // Get top-level commands
         const commands = try self.registry.getTopLevelCommands(self.allocator);
@@ -438,7 +545,7 @@ pub const CLI = struct {
     fn showCommandHelp(self: *CLI, cmd: *const command.Command, command_path: []const []const u8) !void {
         var stdout_buffer: [4096]u8 = undefined;
         var stdout_writer = std.Io.File.stdout().writer(path.currentIo(), &stdout_buffer);
-        const stdout = &stdout_writer.interface;
+        const stdout = self.help_out orelse &stdout_writer.interface;
 
         // Get subcommands
         const subcommands = try cmd.getSubcommands(self.allocator);
@@ -658,68 +765,6 @@ pub const CLI = struct {
             if (!std.mem.startsWith(u8, arg, "-")) {
                 seen_command_token = true;
             }
-        }
-        return null;
-    }
-
-    fn detectMissingValueFlag(self: *CLI, args: []const []const u8, command_path: []const []const u8) ?[]const u8 {
-        const cmd = self.registry.findCommand(command_path);
-        const cmd_flags = if (cmd) |c| c.meta.flags else &[_]types.Flag{};
-        const start_index = 1 + command_path.len;
-        if (start_index >= args.len) return null;
-
-        var i: usize = start_index;
-        while (i < args.len) : (i += 1) {
-            const arg = args[i];
-            if (!std.mem.startsWith(u8, arg, "-")) continue;
-
-            if (std.mem.startsWith(u8, arg, "--")) {
-                const flag_name_full = arg[2..];
-                if (flag_name_full.len == 0) continue;
-                if (std.mem.indexOfScalar(u8, flag_name_full, '=')) |_| continue;
-
-                const flag_name = flag_name_full;
-                const flag_def = self.findFlagDef(flag_name, cmd_flags) orelse continue;
-                if (flag_def.flag_type == .bool) continue;
-                if (flag_def.flag_type == .string and flag_def.value_optional) continue;
-
-                if (i + 1 >= args.len) return flag_def.name;
-                if (arg.len == 2 and i + 1 < args.len) continue;
-                continue;
-            }
-
-            const short_group = arg[1..];
-            if (short_group.len == 0) continue;
-            for (short_group, 0..) |short_flag, j| {
-                const flag_def = self.findFlagDefByShort(short_flag, cmd_flags) orelse return null;
-                if (flag_def.flag_type == .bool) continue;
-
-                if (j < short_group.len - 1) return flag_def.name;
-                if (i + 1 >= args.len) return flag_def.name;
-                if (flag_def.flag_type == .string and flag_def.value_optional and std.mem.startsWith(u8, args[i + 1], "-")) break;
-                i += 1;
-                break;
-            }
-        }
-        return null;
-    }
-
-    fn findFlagDef(self: *CLI, name: []const u8, command_flags: []const types.Flag) ?*const types.Flag {
-        for (command_flags) |*flag| {
-            if (std.mem.eql(u8, flag.name, name)) return flag;
-        }
-        for (self.global_flags) |*flag| {
-            if (std.mem.eql(u8, flag.name, name)) return flag;
-        }
-        return null;
-    }
-
-    fn findFlagDefByShort(self: *CLI, short: u8, command_flags: []const types.Flag) ?*const types.Flag {
-        for (command_flags) |*flag| {
-            if (flag.short != null and flag.short.? == short) return flag;
-        }
-        for (self.global_flags) |*flag| {
-            if (flag.short != null and flag.short.? == short) return flag;
         }
         return null;
     }
