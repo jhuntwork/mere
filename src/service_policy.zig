@@ -1,5 +1,6 @@
 //! Guard live service ownership before a system-generation switch.
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const mere = @import("mere.zig");
 const generation = @import("generation.zig");
 const meta = @import("meta.zig");
@@ -241,7 +242,7 @@ fn fixturePackage(
         .release = 1,
         .arch = "any",
         .store_path = dir,
-        .content_hash = "0" ** 64,
+        .content_hash = repeat("0", 64),
     };
 }
 
@@ -369,8 +370,8 @@ fn sweepCheck(allocator: std.mem.Allocator, before_dir: []const u8, after_dir: [
     base.configuration = cfg;
     var ctx = base;
     ctx.allocator = allocator;
-    const before: generation.PackageEntry = .{ .name = "b", .version = "1", .release = 1, .arch = "any", .store_path = before_dir, .content_hash = "0" ** 64 };
-    const after: generation.PackageEntry = .{ .name = "a", .version = "1", .release = 1, .arch = "any", .store_path = after_dir, .content_hash = "0" ** 64 };
+    const before: generation.PackageEntry = .{ .name = "b", .version = "1", .release = 1, .arch = "any", .store_path = before_dir, .content_hash = repeat("0", 64) };
+    const after: generation.PackageEntry = .{ .name = "a", .version = "1", .release = 1, .arch = "any", .store_path = after_dir, .content_hash = repeat("0", 64) };
     checkTransitionWith(&ctx, &.{before}, &.{after}, fake_probe) catch return error.OutOfMemory;
 }
 

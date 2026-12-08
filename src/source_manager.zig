@@ -216,7 +216,7 @@ pub fn download(ctx: *mere.Context, config: DownloadConfig) !DownloadResult {
         };
         const cache_path_owned = try ctx.allocator.dupe(u8, cache_path);
         const workspace_source_path_owned = try ctx.allocator.dupe(u8, workspace_source_path);
-        const url_owned = try ctx.allocator.dupeZ(u8, url_c[0..]);
+        const url_owned = try ctx.allocator.dupeSentinel(u8, url_c[0..], 0);
 
         var is_cached = false;
         if (expected_hash != null) {

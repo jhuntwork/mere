@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const mere = @import("mere.zig");
 const errors = @import("errors.zig");
 const RepoDB = @import("repodb.zig").RepoDB;
@@ -595,7 +596,7 @@ test "pruneOldVersions removes excess versions" {
         pkg.release = 1;
         pkg.arch = try test_env.ctx.allocator.dupe(u8, "x86_64");
         pkg.content_hash = try test_env.ctx.allocator.dupe(u8, "deadbeef");
-        pkg.archive_hash = try test_env.ctx.allocator.dupe(u8, "a" ** 64);
+        pkg.archive_hash = try test_env.ctx.allocator.dupe(u8, repeat("a", 64));
         pkg.signature = try test_env.ctx.allocator.dupe(u8, "aabbccdd");
         _ = try repo.db.insertPackageTransaction(&pkg, null);
     }
@@ -627,7 +628,7 @@ test "pruneOldVersions does nothing when under keep count" {
     pkg1.release = 1;
     pkg1.arch = try test_env.ctx.allocator.dupe(u8, "x86_64");
     pkg1.content_hash = try test_env.ctx.allocator.dupe(u8, "deadbeef");
-    pkg1.archive_hash = try test_env.ctx.allocator.dupe(u8, "a" ** 64);
+    pkg1.archive_hash = try test_env.ctx.allocator.dupe(u8, repeat("a", 64));
     pkg1.signature = try test_env.ctx.allocator.dupe(u8, "aabbccdd");
     _ = try repo.db.insertPackageTransaction(&pkg1, null);
 
@@ -638,7 +639,7 @@ test "pruneOldVersions does nothing when under keep count" {
     pkg2.release = 1;
     pkg2.arch = try test_env.ctx.allocator.dupe(u8, "x86_64");
     pkg2.content_hash = try test_env.ctx.allocator.dupe(u8, "deadbeef");
-    pkg2.archive_hash = try test_env.ctx.allocator.dupe(u8, "b" ** 64);
+    pkg2.archive_hash = try test_env.ctx.allocator.dupe(u8, repeat("b", 64));
     pkg2.signature = try test_env.ctx.allocator.dupe(u8, "aabbccdd");
     _ = try repo.db.insertPackageTransaction(&pkg2, null);
 

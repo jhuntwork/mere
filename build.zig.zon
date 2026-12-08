@@ -2,7 +2,7 @@
     .name = .mere,
     .version = "0.26.1",
     .fingerprint = 0x86c577aae39c0548,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.0",
     .paths = .{
         "build.zig",
         "build.zig.zon",
@@ -58,6 +58,10 @@
         .ckdl = .{
             .url = "https://github.com/tjol/ckdl/archive/refs/tags/1.0.tar.gz",
             .hash = "N-V-__8AAIUjBQDxqUrvA7_b-RDtfFUBrlTSF_hEWKk_5_Kx",
+        },
+        .translate_c = .{
+            .url = "git+https://codeberg.org/ziglang/translate-c?ref=zig-0.17.x#cfac21f3199b2b02ce3fd7db652aa456421fe4ab",
+            .hash = "translate_c-2.0.2-Q_BUWvBNBwDnyehSiuAJmdFcMYHYGA-Jc3KiYdrV2Dqx",
         },
     },
 }

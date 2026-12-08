@@ -12,6 +12,7 @@
 // - Named profiles publish a single live root at /mere/profiles/<name>/root/
 
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const package_manifest = @import("manifest.zig");
 const path_safety = @import("path_safety.zig");
 const generation = @import("generation.zig");
@@ -930,7 +931,7 @@ fn runRealizerCommand(
         }
     }
     for (env_values, 0..) |value, i| {
-        const owned = ctx.allocator.dupeZ(u8, value) catch return ProfileError.OutOfMemory;
+        const owned = ctx.allocator.dupeSentinel(u8, value, 0) catch return ProfileError.OutOfMemory;
         envp[i] = owned.ptr;
         env_count += 1;
     }
@@ -1509,7 +1510,7 @@ test "buildProfile emits logical /mere/store symlink targets under --root stagin
     const store_root = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store" });
     defer allocator.free(store_root);
 
-    const pkg_path = try std.fs.path.join(allocator, &.{ store_root, "a" ** 64 ++ "-busybox-1.37.0" });
+    const pkg_path = try std.fs.path.join(allocator, &.{ store_root, repeat("a", 64) ++ "-busybox-1.37.0" });
     defer allocator.free(pkg_path);
 
     const bin_dir = try std.fs.path.join(allocator, &.{ pkg_path, "bin" });
@@ -1541,7 +1542,7 @@ test "buildProfile emits logical /mere/store symlink targets under --root stagin
     const target = buf[0..target_len];
 
     // The target is the logical store path and must NOT embed the --root prefix.
-    try std.testing.expectEqualStrings("/mere/store/" ++ "a" ** 64 ++ "-busybox-1.37.0/bin/sh", target);
+    try std.testing.expectEqualStrings("/mere/store/" ++ repeat("a", 64) ++ "-busybox-1.37.0/bin/sh", target);
     try std.testing.expect(std.mem.indexOf(u8, target, test_env.path) == null);
 }
 
@@ -1880,9 +1881,9 @@ test "createGeneration reuses unchanged entries from parent generation" {
     const gen2_link = try std.fs.path.join(allocator, &.{ profile_dir, "gen-2", "bin", "test" });
     defer allocator.free(gen2_link);
 
-    const gen1_link_z = try allocator.dupeZ(u8, gen1_link);
+    const gen1_link_z = try allocator.dupeSentinel(u8, gen1_link, 0);
     defer allocator.free(gen1_link_z);
-    const gen2_link_z = try allocator.dupeZ(u8, gen2_link);
+    const gen2_link_z = try allocator.dupeSentinel(u8, gen2_link, 0);
     defer allocator.free(gen2_link_z);
 
     var statx1 = std.mem.zeroes(std.os.linux.Statx);

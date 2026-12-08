@@ -94,10 +94,7 @@ fn parseAction(name: []const u8) ?Action {
 }
 
 fn parseCheckpoint(name: []const u8) ?Checkpoint {
-    inline for (std.meta.fields(Checkpoint)) |field| {
-        if (std.mem.eql(u8, name, field.name)) return @field(Checkpoint, field.name);
-    }
-    return null;
+    return std.meta.stringToEnum(Checkpoint, name);
 }
 
 test "fault checkpoints parse stable names and consume once" {

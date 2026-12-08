@@ -2,6 +2,7 @@
 //! lock; readers pin one selected snapshot with a shared flock on its lease.
 //! Only verification needs the pin: SQLite receives a copy of verified bytes.
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const mere = @import("mere.zig");
 const path = @import("path.zig");
 const publish = @import("publish.zig");
@@ -330,7 +331,7 @@ test "repository snapshot migration never falls back from an invalid selection" 
     defer dir.close(path.currentIo());
     try publish.replaceSymlink(dir, "../escape", "current", .{});
     try std.testing.expectError(Error.CorruptData, select(ctx, env.path));
-    try publish.replaceSymlink(dir, "snapshot-" ++ "a" ** 32, "current", .{});
+    try publish.replaceSymlink(dir, "snapshot-" ++ repeat("a", 32), "current", .{});
     try std.testing.expectError(Error.FileSystem, select(ctx, env.path));
     try expectPairForTest(&legacy, "legacy-db", "legacy-sig");
 }
@@ -370,9 +371,9 @@ test "repository snapshot leases reject FIFOs and symlinks and collection skips 
     try current.commit();
     var root = try path.openExistingDir(env.path);
     defer root.close(io);
-    const fifo_name = "snapshot-" ++ "a" ** 32;
-    const link_name = "snapshot-" ++ "b" ** 32;
-    const missing_name = "snapshot-" ++ "c" ** 32;
+    const fifo_name = "snapshot-" ++ repeat("a", 32);
+    const link_name = "snapshot-" ++ repeat("b", 32);
+    const missing_name = "snapshot-" ++ repeat("c", 32);
     for ([_][]const u8{ fifo_name, link_name, missing_name }) |name| try root.createDir(io, name, .default_dir);
     var fifo_dir = try root.openDir(io, fifo_name, .{});
     defer fifo_dir.close(io);

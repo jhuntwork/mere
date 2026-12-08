@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const store = @import("store.zig");
 const mere = @import("mere.zig");
 const errors = @import("errors.zig");
@@ -393,7 +394,7 @@ test "create and remove work correctly" {
     defer allocator.free(gc_roots);
 
     // Create a fake store path
-    const hash = "a" ** 64;
+    const hash = repeat("a", 64);
     const store_path = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store", hash ++ "-test-pkg-1.0" });
     defer allocator.free(store_path);
     try path_mod.ensureDirExists(store_path);
@@ -436,7 +437,7 @@ test "create rejects duplicate pins" {
     const gc_roots = try std.fs.path.join(allocator, &.{ test_env.path, "gc-roots" });
     defer allocator.free(gc_roots);
 
-    const hash = "b" ** 64;
+    const hash = repeat("b", 64);
     const store_path = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store", hash ++ "-foo-2.0" });
     defer allocator.free(store_path);
     try path_mod.ensureDirExists(store_path);
@@ -466,7 +467,7 @@ test "createPin validates store path" {
     try std.testing.expectError(PinError.InvalidStorePath, create(&test_env.ctx, gc_roots, "bad", "/some/random/path", null));
 
     // Valid format but doesn't exist
-    const hash = "c" ** 64;
+    const hash = repeat("c", 64);
     const nonexistent = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store", hash ++ "-nonexistent-1.0" });
     defer allocator.free(nonexistent);
     try std.testing.expectError(PinError.StorePathNotFound, create(&test_env.ctx, gc_roots, "bad", nonexistent, null));
@@ -486,7 +487,7 @@ test "createPin validates pin name" {
     const gc_roots = try std.fs.path.join(allocator, &.{ test_env.path, "gc-roots" });
     defer allocator.free(gc_roots);
 
-    const hash = "d" ** 64;
+    const hash = repeat("d", 64);
     const store_path = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store", hash ++ "-pkg-1.0" });
     defer allocator.free(store_path);
     try path_mod.ensureDirExists(store_path);
@@ -511,7 +512,7 @@ test "createPin rolls back symlink when note creation fails" {
     defer allocator.free(gc_roots);
     try path_mod.ensureDirExists(gc_roots);
 
-    const hash = "a" ** 64;
+    const hash = repeat("a", 64);
     const store_path = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store", hash ++ "-test-pkg-1.0" });
     defer allocator.free(store_path);
     try path_mod.ensureDirExists(store_path);
@@ -545,12 +546,12 @@ test "listPins returns all user pins" {
     defer allocator.free(gc_roots);
 
     // Create multiple store paths and pins
-    const hash1 = "e" ** 64;
+    const hash1 = repeat("e", 64);
     const store1 = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store", hash1 ++ "-pkg1-1.0" });
     defer allocator.free(store1);
     try path_mod.ensureDirExists(store1);
 
-    const hash2 = "f" ** 64;
+    const hash2 = repeat("f", 64);
     const store2 = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store", hash2 ++ "-pkg2-2.0" });
     defer allocator.free(store2);
     try path_mod.ensureDirExists(store2);
@@ -597,7 +598,7 @@ test "listPins skips system roots" {
     }
 
     // Create a user pin
-    const hash = "0" ** 64;
+    const hash = repeat("0", 64);
     const store_path = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store", hash ++ "-user-pkg-1.0" });
     defer allocator.free(store_path);
     try path_mod.ensureDirExists(store_path);
@@ -626,7 +627,7 @@ test "getPinForPackage finds pin by package name" {
     const gc_roots = try std.fs.path.join(allocator, &.{ test_env.path, "gc-roots" });
     defer allocator.free(gc_roots);
 
-    const hash = "1" ** 64;
+    const hash = repeat("1", 64);
     const store_path = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store", hash ++ "-my-app-3.0" });
     defer allocator.free(store_path);
     try path_mod.ensureDirExists(store_path);
@@ -647,7 +648,7 @@ test "getPinForPackage finds pin by package name" {
 }
 
 test "getDefaultPinName extracts package name" {
-    const hash = "2" ** 64;
+    const hash = repeat("2", 64);
     const path = "/mere/store/" ++ hash ++ "-my-package-1.2.3";
     const name = try defaultName(path);
     try std.testing.expectEqualStrings("my-package", name);

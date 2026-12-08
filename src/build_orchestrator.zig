@@ -64,7 +64,7 @@ fn envMapToCArray(
     while (it.next()) |entry| {
         const kv_str = try std.fmt.allocPrint(allocator, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* });
         defer allocator.free(kv_str);
-        const kv_z = try allocator.dupeZ(u8, kv_str);
+        const kv_z = try allocator.dupeSentinel(u8, kv_str, 0);
         result[i] = kv_z.ptr;
         i += 1;
     }

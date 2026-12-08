@@ -389,7 +389,7 @@ test "PackageManifestV1 encode/decode roundtrip" {
         .arch = "x86_64",
         .name = "test-package",
         .version = "1.2.3",
-        .content_hash = [_]u8{0xaa} ** 32,
+        .content_hash = @as([32]u8, @splat(0xaa)),
     };
 
     const encoded = try original.encode(allocator);
@@ -403,7 +403,7 @@ test "PackageManifestV1 encode/decode roundtrip" {
     try std.testing.expectEqualStrings("x86_64", decoded.arch);
     try std.testing.expectEqualStrings("test-package", decoded.name);
     try std.testing.expectEqualStrings("1.2.3", decoded.version);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0xaa} ** 32), &decoded.content_hash);
+    try std.testing.expectEqualSlices(u8, &(@as([32]u8, @splat(0xaa))), &decoded.content_hash);
 }
 
 // Spec #17: Magic is "MEREMFST"
@@ -426,7 +426,7 @@ test "PackageManifestV1 decode rejects unknown schema version" {
         .arch = "x86_64",
         .name = "test",
         .version = "1.0",
-        .content_hash = [_]u8{0} ** 32,
+        .content_hash = @as([32]u8, @splat(0)),
     };
 
     // Manually encode with wrong schema version
@@ -439,7 +439,7 @@ test "PackageManifestV1 decode rejects unknown schema version" {
 
 // Spec #17: Truncated data rejected
 test "PackageManifestV1 decode rejects truncated data" {
-    const data = "MEREMFST" ++ [_]u8{0} ** 10; // Too short
+    const data = "MEREMFST" ++ @as([10]u8, @splat(0)); // Too short
     try std.testing.expectError(ManifestError.InvalidInput, PackageManifestV1.decode(data));
 }
 
@@ -454,7 +454,7 @@ test "PackageManifestV1 contentHashHex produces 64 hex chars" {
         .arch = "any",
         .name = "test",
         .version = "1.0",
-        .content_hash = [_]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef } ++ [_]u8{0} ** 24,
+        .content_hash = [_]u8{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef } ++ @as([24]u8, @splat(0)),
     };
 
     const hex = try manifest.contentHashHex(allocator);
@@ -475,7 +475,7 @@ test "PackageManifestV1 encoded size matches formula" {
         .arch = "x86_64",
         .name = "example-package",
         .version = "2.1.0",
-        .content_hash = [_]u8{0xbb} ** 32,
+        .content_hash = @as([32]u8, @splat(0xbb)),
     };
 
     const encoded = try manifest.encode(allocator);
@@ -537,7 +537,7 @@ test "writeManifest maps makePath AccessDenied to PermissionDenied" {
         .arch = "x86_64",
         .name = "pkg",
         .version = "1.0.0",
-        .content_hash = [_]u8{0x42} ** 32,
+        .content_hash = @as([32]u8, @splat(0x42)),
     };
 
     try std.testing.expectError(

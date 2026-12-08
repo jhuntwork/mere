@@ -5,6 +5,7 @@
 /// system-wide service tree. The package metadata is the boundary between the
 /// two concerns.
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const generation = @import("generation.zig");
 const meta = @import("meta.zig");
 const mere = @import("mere.zig");
@@ -556,7 +557,7 @@ fn writeEssentialFixture(ctx: *mere.Context, arena: std.mem.Allocator, root: []c
     try service.command.append(ctx.allocator, try ctx.allocator.dupe(u8, "/bin/true"));
     try data.services.append(ctx.allocator, service);
     try meta.writeFile(ctx.allocator, dir, &data);
-    return .{ .name = name, .version = "1", .release = 1, .arch = "any", .store_path = dir, .content_hash = "0" ** 64 };
+    return .{ .name = name, .version = "1", .release = 1, .arch = "any", .store_path = dir, .content_hash = repeat("0", 64) };
 }
 
 test "reconcileDinit exposes the essential bundle through mere-essential.d" {
@@ -759,8 +760,8 @@ fn sweepStage(allocator: std.mem.Allocator, a_dir: []const u8, b_dir: []const u8
     defer base.deinit();
     var ctx = base;
     ctx.allocator = allocator;
-    const a: generation.PackageEntry = .{ .name = "a", .version = "1", .release = 1, .arch = "any", .store_path = a_dir, .content_hash = "0" ** 64 };
-    const b: generation.PackageEntry = .{ .name = "b", .version = "1", .release = 1, .arch = "any", .store_path = b_dir, .content_hash = "0" ** 64 };
+    const a: generation.PackageEntry = .{ .name = "a", .version = "1", .release = 1, .arch = "any", .store_path = a_dir, .content_hash = repeat("0", 64) };
+    const b: generation.PackageEntry = .{ .name = "b", .version = "1", .release = 1, .arch = "any", .store_path = b_dir, .content_hash = repeat("0", 64) };
     reconcileDinit(&ctx, &.{ a, b }, &.{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return err,

@@ -51,10 +51,10 @@ fn assertAllFieldsAccountedFor(
     comptime emitted: []const []const u8,
     comptime internal: []const []const u8,
 ) void {
-    outer: for (std.meta.fields(T)) |field| {
-        for (emitted) |name| if (std.mem.eql(u8, field.name, name)) continue :outer;
-        for (internal) |name| if (std.mem.eql(u8, field.name, name)) continue :outer;
-        @compileError("`" ++ @typeName(T) ++ "." ++ field.name ++
+    outer: for (@typeInfo(T).@"struct".field_names) |field_name| {
+        for (emitted) |name| if (std.mem.eql(u8, field_name, name)) continue :outer;
+        for (internal) |name| if (std.mem.eql(u8, field_name, name)) continue :outer;
+        @compileError("`" ++ @typeName(T) ++ "." ++ field_name ++
             "` is neither emitted by `mere describe` nor listed as internal. Add it to the" ++
             " output and to `emitted_*_fields`, or to `internal_command_fields` if it should" ++
             " not be described.");

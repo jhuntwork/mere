@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const mere = @import("mere.zig");
 const Context = mere.Context;
 const repository = @import("repository.zig");
@@ -1045,7 +1046,7 @@ test "packages with ELF library" {
     pkg.release = 1;
     pkg.arch = try ctx.allocator.dupe(u8, th.fixture_arch);
     pkg.content_hash = try ctx.allocator.dupe(u8, "dummyhash");
-    pkg.archive_hash = try ctx.allocator.dupe(u8, "a" ** 64);
+    pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("a", 64));
     // Note: Dependencies are not stored in manifest.v1 format - they are extracted
     // from ELF files during import. The setupTestImport creates a dummy tar without
     // ELF files, so no dependencies will be recorded. This test verifies basic import
@@ -1168,7 +1169,7 @@ test "packages duplicate without force does not overwrite package artifact" {
     pkg.release = 1;
     pkg.arch = try ctx.allocator.dupe(u8, "x86_64");
     pkg.content_hash = try ctx.allocator.dupe(u8, "dummyhash");
-    pkg.archive_hash = try ctx.allocator.dupe(u8, "a" ** 64);
+    pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("a", 64));
 
     const result = try th.setupTestImport(&ctx, &pkg, test_env, "dup-test.tar");
     defer ctx.allocator.free(result.db_path);
@@ -1225,8 +1226,8 @@ test "storeArtifactAtomically cleans temp file when rename fails" {
     pkg.version = try ctx.allocator.dupe(u8, "1.0.0");
     pkg.release = 1;
     pkg.arch = try ctx.allocator.dupe(u8, "x86_64");
-    pkg.content_hash = try ctx.allocator.dupe(u8, "a" ** 64);
-    pkg.archive_hash = try ctx.allocator.dupe(u8, "b" ** 64);
+    pkg.content_hash = try ctx.allocator.dupe(u8, repeat("a", 64));
+    pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("b", 64));
 
     const src_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "rename-fail-src.tar" });
     defer ctx.allocator.free(src_path);
@@ -1292,8 +1293,8 @@ test "storeArtifactAtomically treats existing canonical archive as success" {
     pkg.version = try ctx.allocator.dupe(u8, "1.0.0");
     pkg.release = 1;
     pkg.arch = try ctx.allocator.dupe(u8, "x86_64");
-    pkg.content_hash = try ctx.allocator.dupe(u8, "b" ** 64);
-    pkg.archive_hash = try ctx.allocator.dupe(u8, "c" ** 64);
+    pkg.content_hash = try ctx.allocator.dupe(u8, repeat("b", 64));
+    pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("c", 64));
 
     const src_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "idempotent-src.tar" });
     defer ctx.allocator.free(src_path);
@@ -1461,7 +1462,7 @@ test "packages with no ELF files" {
     pkg.release = 1;
     pkg.arch = try ctx.allocator.dupe(u8, "x86_64");
     pkg.content_hash = try ctx.allocator.dupe(u8, "dummyhash");
-    pkg.archive_hash = try ctx.allocator.dupe(u8, "a" ** 64);
+    pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("a", 64));
     // No dependencies or provisions added
 
     const result = try th.setupTestImport(&ctx, &pkg, test_env, "no-elf.tar");

@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const mere = @import("mere.zig");
 const Context = mere.Context;
 const package = @import("package.zig");
@@ -1598,7 +1599,7 @@ fn insertTestPackage(ctx: *Context, repo: *RepoCache, name: []const u8, deps: []
     pkg.arch = try ctx.allocator.dupe(u8, currentTargetArch());
     pkg.signature = try ctx.allocator.dupe(u8, "sig");
     pkg.content_hash = try ctx.allocator.dupe(u8, "hash");
-    pkg.archive_hash = try ctx.allocator.dupe(u8, "a" ** 64);
+    pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("a", 64));
 
     for (deps) |dep_name| {
         try pkg.addDependency(dep_name, try package.DependencyType.fromString("elf-needed"));
@@ -1626,7 +1627,7 @@ fn insertVersionedTestPackage(
     pkg.arch = try ctx.allocator.dupe(u8, currentTargetArch());
     pkg.signature = try ctx.allocator.dupe(u8, "sig");
     pkg.content_hash = try std.fmt.allocPrint(ctx.allocator, "hash-{s}-{s}", .{ name, version });
-    pkg.archive_hash = try ctx.allocator.dupe(u8, "b" ** 64);
+    pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("b", 64));
 
     for (deps) |dep| {
         const dep_type = dep.getType();
@@ -1945,7 +1946,7 @@ test "resolve version wins over repo priority" {
         pkg.arch = try ctx.allocator.dupe(u8, currentTargetArch());
         pkg.signature = try ctx.allocator.dupe(u8, "sig");
         pkg.content_hash = try ctx.allocator.dupe(u8, "hash1");
-        pkg.archive_hash = try ctx.allocator.dupe(u8, "1" ** 64);
+        pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("1", 64));
         _ = try repo.db.insertPackageTransaction(&pkg, null);
     }
 
@@ -1959,7 +1960,7 @@ test "resolve version wins over repo priority" {
         pkg.arch = try ctx.allocator.dupe(u8, currentTargetArch());
         pkg.signature = try ctx.allocator.dupe(u8, "sig");
         pkg.content_hash = try ctx.allocator.dupe(u8, "hash2");
-        pkg.archive_hash = try ctx.allocator.dupe(u8, "2" ** 64);
+        pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("2", 64));
         _ = try repo.db.insertPackageTransaction(&pkg, null);
     }
 
@@ -2091,7 +2092,7 @@ test "resolve picks higher-priority provider when soname is provided by differen
         pkg.arch = try allocator.dupe(u8, currentTargetArch());
         pkg.signature = try allocator.dupe(u8, "sig");
         pkg.content_hash = try allocator.dupe(u8, "hash-dispatch");
-        pkg.archive_hash = try allocator.dupe(u8, "d" ** 64);
+        pkg.archive_hash = try allocator.dupe(u8, repeat("d", 64));
         try pkg.addProvision("libEGL.so.1", .elf_soname);
         _ = try repo.db.insertPackageTransaction(&pkg, null);
     }
@@ -2114,7 +2115,7 @@ test "resolve picks higher-priority provider when soname is provided by differen
         pkg.arch = try allocator.dupe(u8, currentTargetArch());
         pkg.signature = try allocator.dupe(u8, "sig");
         pkg.content_hash = try allocator.dupe(u8, "hash-monolith");
-        pkg.archive_hash = try allocator.dupe(u8, "m" ** 64);
+        pkg.archive_hash = try allocator.dupe(u8, repeat("m", 64));
         try pkg.addProvision("libEGL.so.1", .elf_soname);
         _ = try repo.db.insertPackageTransaction(&pkg, null);
     }
@@ -2160,7 +2161,7 @@ test "resolve flags ambiguity when different packages provide the same soname at
         pkg.arch = try allocator.dupe(u8, currentTargetArch());
         pkg.signature = try allocator.dupe(u8, "sig");
         pkg.content_hash = try allocator.dupe(u8, "hash-a");
-        pkg.archive_hash = try allocator.dupe(u8, "a" ** 64);
+        pkg.archive_hash = try allocator.dupe(u8, repeat("a", 64));
         try pkg.addProvision("libshared.so.1", .elf_soname);
         _ = try repo.db.insertPackageTransaction(&pkg, null);
     }
@@ -2174,7 +2175,7 @@ test "resolve flags ambiguity when different packages provide the same soname at
         pkg.arch = try allocator.dupe(u8, currentTargetArch());
         pkg.signature = try allocator.dupe(u8, "sig");
         pkg.content_hash = try allocator.dupe(u8, "hash-b");
-        pkg.archive_hash = try allocator.dupe(u8, "b" ** 64);
+        pkg.archive_hash = try allocator.dupe(u8, repeat("b", 64));
         try pkg.addProvision("libshared.so.1", .elf_soname);
         _ = try repo.db.insertPackageTransaction(&pkg, null);
     }
@@ -2358,7 +2359,7 @@ test "resolved packages with same path produce path conflict error" {
         pkg_a.arch = try allocator.dupe(u8, currentTargetArch());
         pkg_a.signature = try allocator.dupe(u8, "sig-a");
         pkg_a.content_hash = try allocator.dupe(u8, "aaaa");
-        pkg_a.archive_hash = try allocator.dupe(u8, "a" ** 64);
+        pkg_a.archive_hash = try allocator.dupe(u8, repeat("a", 64));
         _ = try repo.db.insertPackageTransaction(&pkg_a, null);
     }
 
@@ -2371,7 +2372,7 @@ test "resolved packages with same path produce path conflict error" {
         pkg_b.arch = try allocator.dupe(u8, currentTargetArch());
         pkg_b.signature = try allocator.dupe(u8, "sig-b");
         pkg_b.content_hash = try allocator.dupe(u8, "bbbb");
-        pkg_b.archive_hash = try allocator.dupe(u8, "b" ** 64);
+        pkg_b.archive_hash = try allocator.dupe(u8, repeat("b", 64));
         _ = try repo.db.insertPackageTransaction(&pkg_b, null);
     }
 
@@ -2428,7 +2429,7 @@ test "resolve filters out foreign-arch packages" {
         foreign_pkg.arch = try allocator.dupe(u8, alternateTestArch());
         foreign_pkg.signature = try allocator.dupe(u8, "sig-foreign");
         foreign_pkg.content_hash = try allocator.dupe(u8, "foreign-hash");
-        foreign_pkg.archive_hash = try allocator.dupe(u8, "f" ** 64);
+        foreign_pkg.archive_hash = try allocator.dupe(u8, repeat("f", 64));
         _ = try repo.db.insertPackageTransaction(&foreign_pkg, null);
     }
 
@@ -2441,7 +2442,7 @@ test "resolve filters out foreign-arch packages" {
         host_pkg.arch = try allocator.dupe(u8, currentTargetArch());
         host_pkg.signature = try allocator.dupe(u8, "sig-host");
         host_pkg.content_hash = try allocator.dupe(u8, "host-hash");
-        host_pkg.archive_hash = try allocator.dupe(u8, "h" ** 64);
+        host_pkg.archive_hash = try allocator.dupe(u8, repeat("h", 64));
         _ = try repo.db.insertPackageTransaction(&host_pkg, null);
     }
 
@@ -2480,7 +2481,7 @@ test "resolve prefers exact host arch over any when tied" {
         any_pkg.arch = try allocator.dupe(u8, "any");
         any_pkg.signature = try allocator.dupe(u8, "sig-any");
         any_pkg.content_hash = try allocator.dupe(u8, "any-hash");
-        any_pkg.archive_hash = try allocator.dupe(u8, "a" ** 64);
+        any_pkg.archive_hash = try allocator.dupe(u8, repeat("a", 64));
         _ = try repo.db.insertPackageTransaction(&any_pkg, null);
     }
 
@@ -2493,7 +2494,7 @@ test "resolve prefers exact host arch over any when tied" {
         host_pkg.arch = try allocator.dupe(u8, currentTargetArch());
         host_pkg.signature = try allocator.dupe(u8, "sig-host");
         host_pkg.content_hash = try allocator.dupe(u8, "host-hash");
-        host_pkg.archive_hash = try allocator.dupe(u8, "b" ** 64);
+        host_pkg.archive_hash = try allocator.dupe(u8, repeat("b", 64));
         _ = try repo.db.insertPackageTransaction(&host_pkg, null);
     }
 
@@ -2627,7 +2628,7 @@ test "resolve fails when pin directory is unreadable" {
     defer allocator.free(gc_roots);
     try @import("path.zig").ensureDirExists(gc_roots);
 
-    const gc_roots_z = try allocator.dupeZ(u8, gc_roots);
+    const gc_roots_z = try allocator.dupeSentinel(u8, gc_roots, 0);
     defer allocator.free(gc_roots_z);
     switch (std.posix.errno(std.c.chmod(gc_roots_z, 0))) {
         .SUCCESS => {},

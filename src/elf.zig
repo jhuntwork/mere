@@ -1,4 +1,23 @@
 const std = @import("std");
+
+/// A 64-bit ELF program header with raw integer fields. Zig 0.17's
+/// `std.elf.Elf64.Phdr` types the segment kind as an enum, and these headers
+/// are read from untrusted files, where any segment type value can appear.
+const Elf64Phdr = extern struct {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+};
+const pt_interp: u32 = @backingInt(std.elf.PT.INTERP);
+
+comptime {
+    std.debug.assert(@sizeOf(Elf64Phdr) == 56);
+}
 const Context = @import("mere.zig").Context;
 const pkg = @import("package.zig");
 const Dependency = pkg.Dependency;
@@ -87,8 +106,8 @@ pub fn readElfHeaderInfo(file_path: []const u8) !ElfHeaderInfo {
 }
 
 pub fn runtimeMetadataScanDisposition(target_arch: []const u8, header: ElfHeaderInfo) RuntimeMetadataScanDisposition {
-    const et_exec = @intFromEnum(std.elf.ET.EXEC);
-    const et_dyn = @intFromEnum(std.elf.ET.DYN);
+    const et_exec = @backingInt(std.elf.ET.EXEC);
+    const et_dyn = @backingInt(std.elf.ET.DYN);
     if (header.elf_type != et_exec and header.elf_type != et_dyn) return .skip_non_runtime_type;
 
     const target = targetElfInfoForArch(target_arch) orelse return .skip_unknown_target;
@@ -106,14 +125,14 @@ fn targetElfInfoForArch(arch: []const u8) ?TargetElfInfo {
         return .{
             .class = .elf64,
             .endian = .little,
-            .machine = @intFromEnum(std.elf.EM.X86_64),
+            .machine = @backingInt(std.elf.EM.X86_64),
         };
     }
     if (std.mem.eql(u8, arch, "aarch64")) {
         return .{
             .class = .elf64,
             .endian = .little,
-            .machine = @intFromEnum(std.elf.EM.AARCH64),
+            .machine = @backingInt(std.elf.EM.AARCH64),
         };
     }
     return null;
@@ -141,7 +160,7 @@ pub fn readElfType(file_path: []const u8) ?std.elf.ET {
     var e_type_bytes: [2]u8 = undefined;
     const e_type_read = file.readPositionalAll(io, &e_type_bytes, 16) catch return null;
     if (e_type_read < 2) return null;
-    return @enumFromInt(std.mem.readInt(u16, &e_type_bytes, endian));
+    return @fromBackingInt(@intCast(std.mem.readInt(u16, &e_type_bytes, endian)));
 }
 
 /// Scan an ELF file for dependencies, SONAME provisions, and interpreter metadata.
@@ -334,12 +353,12 @@ pub fn scanElfMetadata(ctx: *Context, path: []const u8) !ElfScanResult {
         const ph_offset = std.math.mul(u64, i, phentsize) catch continue;
         const total_ph_offset = std.math.add(u64, phoff, ph_offset) catch continue;
 
-        if (total_ph_offset + @sizeOf(std.elf.Elf64_Phdr) > file_size) continue;
+        if (total_ph_offset + @sizeOf(Elf64Phdr) > file_size) continue;
 
-        var phdr: std.elf.Elf64_Phdr = undefined;
+        var phdr: Elf64Phdr = undefined;
         _ = try file.readPositionalAll(io, std.mem.asBytes(&phdr), total_ph_offset);
 
-        if (phdr.p_type == std.elf.PT_INTERP) {
+        if (phdr.p_type == pt_interp) {
             ctx.debug("pt_interp section at offset {d} size {d}", .{ phdr.p_offset, phdr.p_filesz });
 
             if (phdr.p_filesz > 0 and phdr.p_filesz < 256) { // Reasonable size limit
@@ -480,7 +499,7 @@ fn parseArSize(raw: *const [10]u8) ?u64 {
 /// Map an ELF e_machine value to a Mere architecture string.
 /// Returns null for unrecognized machine types.
 pub fn archFromMachine(machine: u16) ?[]const u8 {
-    return switch (@as(std.elf.EM, @enumFromInt(machine))) {
+    return switch (@as(std.elf.EM, @fromBackingInt(@intCast(machine)))) {
         .X86_64 => "x86_64",
         .AARCH64 => "aarch64",
         else => null,
@@ -611,7 +630,7 @@ test "readElfType handles little-endian ELF headers" {
     const elf_file = try test_env.tmp.dir.createFile(path_mod.currentIo(), "tiny-le.elf", .{});
     defer elf_file.close(path_mod.currentIo());
 
-    var header: [18]u8 = [_]u8{0} ** 18;
+    var header: [18]u8 = @splat(0);
     header[0] = 0x7f;
     header[1] = 'E';
     header[2] = 'L';
@@ -639,7 +658,7 @@ test "readElfType handles big-endian ELF headers" {
     const elf_file = try test_env.tmp.dir.createFile(path_mod.currentIo(), "tiny-be.elf", .{});
     defer elf_file.close(path_mod.currentIo());
 
-    var header: [18]u8 = [_]u8{0} ** 18;
+    var header: [18]u8 = @splat(0);
     header[0] = 0x7f;
     header[1] = 'E';
     header[2] = 'L';
@@ -828,7 +847,7 @@ test "readElfMachineAt returns machine for valid ELF" {
         std.elf.EM.AARCH64
     else
         std.elf.EM.X86_64;
-    try std.testing.expectEqual(@intFromEnum(expected_machine), machine.?);
+    try std.testing.expectEqual(@backingInt(expected_machine), machine.?);
 }
 
 test "readElfMachineAt returns null for non-ELF offset" {
@@ -852,8 +871,8 @@ test "readElfMachineAt returns null for non-ELF offset" {
 }
 
 test "archFromMachine maps known architectures" {
-    try std.testing.expectEqualStrings("x86_64", archFromMachine(@intFromEnum(std.elf.EM.X86_64)).?);
-    try std.testing.expectEqualStrings("aarch64", archFromMachine(@intFromEnum(std.elf.EM.AARCH64)).?);
+    try std.testing.expectEqualStrings("x86_64", archFromMachine(@backingInt(std.elf.EM.X86_64)).?);
+    try std.testing.expectEqualStrings("aarch64", archFromMachine(@backingInt(std.elf.EM.AARCH64)).?);
     try std.testing.expect(archFromMachine(0) == null);
     try std.testing.expect(archFromMachine(999) == null);
 }

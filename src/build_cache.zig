@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const mere = @import("mere.zig");
 const split_staging = @import("build_orchestrator/split_staging.zig");
 const packaging = @import("packaging.zig");
@@ -139,12 +140,7 @@ pub fn clear(
 }
 
 pub fn parseArtifactKind(name: []const u8) ?ArtifactKind {
-    inline for (std.meta.fields(ArtifactKind)) |field| {
-        if (std.mem.eql(u8, name, field.name)) {
-            return @enumFromInt(field.value);
-        }
-    }
-    return null;
+    return std.meta.stringToEnum(ArtifactKind, name);
 }
 
 pub fn computeSourceFetchKey(
@@ -255,8 +251,8 @@ test "computeProfileRealizeKey changes when a resolved dependency's content hash
     var config = config_mod.Config.init(ctx, ctx.allocator);
     defer config.deinit();
 
-    const deps_v1 = [_]ResolvedDependency{.{ .name = "openssl", .content_hash = "a" ** 64 }};
-    const deps_v2 = [_]ResolvedDependency{.{ .name = "openssl", .content_hash = "b" ** 64 }};
+    const deps_v1 = [_]ResolvedDependency{.{ .name = "openssl", .content_hash = repeat("a", 64) }};
+    const deps_v2 = [_]ResolvedDependency{.{ .name = "openssl", .content_hash = repeat("b", 64) }};
 
     // A repo sync that bumps openssl to a new build (new content hash, same
     // recipe, same config) must change the key — otherwise a stale cached
@@ -1801,9 +1797,9 @@ fn copyFileTimes(src_path: []const u8, dest_path: []const u8) CacheError!void {
 }
 
 fn exchangePaths(allocator: std.mem.Allocator, left_path: []const u8, right_path: []const u8) CacheError!void {
-    const left_z = allocator.dupeZ(u8, left_path) catch return error.OutOfMemory;
+    const left_z = allocator.dupeSentinel(u8, left_path, 0) catch return error.OutOfMemory;
     defer allocator.free(left_z);
-    const right_z = allocator.dupeZ(u8, right_path) catch return error.OutOfMemory;
+    const right_z = allocator.dupeSentinel(u8, right_path, 0) catch return error.OutOfMemory;
     defer allocator.free(right_z);
 
     switch (std.os.linux.errno(std.os.linux.renameat2(

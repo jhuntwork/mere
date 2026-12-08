@@ -14,6 +14,7 @@
 // 5. Prune unkept generations
 
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const generation = @import("generation.zig");
 const gcroots = @import("gcroots.zig");
 const scratch = @import("scratch.zig");
@@ -1781,13 +1782,13 @@ test "collectGarbage prunes unreferenced package pool archives" {
             .version = "5.3",
             .release = 2,
             .arch = "x86_64",
-            .content_hash = "1" ** 64,
-            .archive_hash = "a" ** 64,
+            .content_hash = repeat("1", 64),
+            .archive_hash = repeat("a", 64),
         },
     });
 
-    const kept_current_name = "bash-5.3-2-x86_64-" ++ ("a" ** 64) ++ ".pkg.tar.zst";
-    const orphan_name = "grep-3.12-1-x86_64-" ++ ("c" ** 64) ++ ".pkg.tar.zst";
+    const kept_current_name = "bash-5.3-2-x86_64-" ++ repeat("a", 64) ++ ".pkg.tar.zst";
+    const orphan_name = "grep-3.12-1-x86_64-" ++ repeat("c", 64) ++ ".pkg.tar.zst";
 
     const kept_current_path = try createPackagePoolArchive(allocator, package_pool_dir, kept_current_name);
     defer allocator.free(kept_current_path);

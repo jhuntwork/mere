@@ -4,6 +4,7 @@
 // It performs integrity checks without mutating state.
 
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const errors = @import("errors.zig");
 const config = @import("config.zig");
 const repo_sources = @import("repo_sources.zig");
@@ -663,7 +664,7 @@ test "verify store reports invalid store path" {
     var result = VerifyResult{};
     defer result.deinit(ctx.allocator);
 
-    try verifyStore(ctx, false, &[_][]const u8{"a" ** 64}, &result);
+    try verifyStore(ctx, false, &[_][]const u8{repeat("a", 64)}, &result);
     try std.testing.expect(result.store_issues > 0);
 }
 
@@ -687,7 +688,7 @@ test "verify store skips incoming directory" {
     var result = VerifyResult{};
     defer result.deinit(ctx.allocator);
 
-    try verifyStore(ctx, false, &[_][]const u8{"a" ** 64}, &result);
+    try verifyStore(ctx, false, &[_][]const u8{repeat("a", 64)}, &result);
     try std.testing.expectEqual(@as(usize, 0), result.store_issues);
     try std.testing.expectEqual(@as(usize, 0), result.store_checked);
 }

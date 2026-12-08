@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const mere = @import("mere.zig");
 const Context = mere.Context;
 const repository = @import("repository.zig");
@@ -243,7 +244,7 @@ fn collectPruneCandidates(ctx: *Context, db: *repodb.RepoDB, name: []const u8, a
         for (candidates.items) |*cand| {
             cand.keep = false; // let defer handle cleanup
         }
-        return std.ArrayList(package.Package){ .items = &.{}, .capacity = 0 };
+        return .empty;
     }
 
     // Mark the top keep_count by version.
@@ -490,7 +491,7 @@ fn insertFakeDevPackage(
     pkg.arch = try ctx.allocator.dupe(u8, arch);
     pkg.content_hash = try ctx.allocator.dupe(u8, "deadbeef");
     pkg.archive_hash = try ctx.allocator.dupe(u8, archive_hash_hex);
-    pkg.signature = try ctx.allocator.dupe(u8, "aa" ** 64);
+    pkg.signature = try ctx.allocator.dupe(u8, repeat("aa", 64));
 
     _ = try repo.db.insertPackageTransaction(&pkg, null);
 
@@ -739,7 +740,7 @@ test "publish carries properties from dev repo through to release output" {
         pkg.arch = try ctx.allocator.dupe(u8, @import("builtin").cpu.arch.genericName());
         pkg.content_hash = try ctx.allocator.dupe(u8, "deadbeef");
         pkg.archive_hash = try ctx.allocator.dupe(u8, archive_hash_hex);
-        pkg.signature = try ctx.allocator.dupe(u8, "aa" ** 64);
+        pkg.signature = try ctx.allocator.dupe(u8, repeat("aa", 64));
 
         _ = try repo.db.insertPackageTransaction(&pkg, properties_json);
 

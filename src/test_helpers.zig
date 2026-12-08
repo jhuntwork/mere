@@ -1,4 +1,5 @@
 const std = @import("std");
+const repeat = @import("repeat.zig").repeat;
 const builtin = @import("builtin");
 const archive = @import("archive.zig");
 const Context = @import("mere.zig").Context;
@@ -565,7 +566,7 @@ test "setupTestImport returns active current-state repo.db path" {
     pkg.release = 1;
     pkg.arch = try ctx.allocator.dupe(u8, host_arch);
     pkg.content_hash = try ctx.allocator.dupe(u8, "dummyhash");
-    pkg.archive_hash = try ctx.allocator.dupe(u8, "a" ** 64);
+    pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("a", 64));
 
     const result = try setupTestImport(&ctx, &pkg, test_env, "helper-test-pkg.tar");
     defer ctx.allocator.free(result.db_path);
