@@ -264,6 +264,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "etc", .path = "src/etc.zig" },
         .{ .name = "extract", .path = "src/extract.zig" },
         .{ .name = "filetype", .path = "src/filetype.zig" },
+        .{ .name = "fnmatch", .path = "src/fnmatch.zig" },
         .{ .name = "gc", .path = "src/gc.zig" },
         .{ .name = "gcroots", .path = "src/gcroots.zig" },
         .{ .name = "generation", .path = "src/generation.zig" },
@@ -404,7 +405,6 @@ const CModules = struct {
     curl: *std.Build.Module,
     archive: *std.Build.Module,
     zstd: *std.Build.Module,
-    fnmatch: *std.Build.Module,
 };
 
 fn translateCHeaders(
@@ -419,7 +419,6 @@ fn translateCHeaders(
         .curl = translateCHeader(b, dep, target, optimize, deps, "c_curl", &.{"curl/curl.h"}),
         .archive = translateCHeader(b, dep, target, optimize, deps, "c_archive", &.{ "archive.h", "archive_entry.h" }),
         .zstd = translateCHeader(b, dep, target, optimize, deps, "c_zstd", &.{"zstd.h"}),
-        .fnmatch = translateCHeader(b, dep, target, optimize, deps, "c_fnmatch", &.{"fnmatch.h"}),
     };
 }
 
@@ -458,7 +457,6 @@ fn addCImports(mod: *std.Build.Module, c_modules: CModules) void {
     mod.addImport("c_curl", c_modules.curl);
     mod.addImport("c_archive", c_modules.archive);
     mod.addImport("c_zstd", c_modules.zstd);
-    mod.addImport("c_fnmatch", c_modules.fnmatch);
 }
 
 fn addVendoredIncludePaths(target: *std.Build.Module, b: *std.Build, deps: VendoredDeps) void {

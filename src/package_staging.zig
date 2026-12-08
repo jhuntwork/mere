@@ -4,7 +4,7 @@ const mere = @import("mere.zig");
 const errors = @import("errors.zig");
 const path_mod = @import("path.zig");
 const path_safety = @import("path_safety.zig");
-const c = @import("c_fnmatch");
+const fnmatch = @import("fnmatch.zig");
 
 /// Package staging error set
 ///
@@ -97,14 +97,11 @@ pub fn validatePathPatterns(patterns: []const []const u8) PackageStagingError!vo
 /// recipe `files`. Positive patterns are ORed and exclusions override them.
 /// Unlike package staging, this helper does not require any pattern to match.
 pub fn matchesPathPatterns(
-    allocator: std.mem.Allocator,
     rel_path: []const u8,
     patterns: []const []const u8,
 ) PackageStagingError!bool {
     try validatePathPatterns(patterns);
     if (rel_path.len == 0 or rel_path[0] == '/') return PackageStagingError.InvalidInput;
-    const rel_path_z = allocator.dupeSentinel(u8, rel_path, 0) catch return PackageStagingError.OutOfMemory;
-    defer allocator.free(rel_path_z);
 
     var included = false;
     var excluded = false;
@@ -113,13 +110,8 @@ pub fn matchesPathPatterns(
         if (raw_pattern.len == 0 or raw_pattern[0] == '/') return PackageStagingError.InvalidInput;
         const matched = if (isRecursiveDirPattern(raw_pattern))
             matchesRecursiveDirPattern(rel_path, raw_pattern)
-        else blk: {
-            const pattern_z = allocator.dupeSentinel(u8, raw_pattern, 0) catch return PackageStagingError.OutOfMemory;
-            defer allocator.free(pattern_z);
-            const code = c.fnmatch(pattern_z.ptr, rel_path_z.ptr, c.FNM_PATHNAME);
-            if (code != 0 and code != c.FNM_NOMATCH) return PackageStagingError.InvalidInput;
-            break :blk code == 0;
-        };
+        else
+            fnmatch.match(raw_pattern, rel_path);
         if (!matched) continue;
         if (isExclusionPattern(pattern)) excluded = true else included = true;
     }
@@ -210,15 +202,6 @@ fn analyzePackageMatches(ctx: *mere.Context, source_dir_path: []const u8, patter
     var pattern_matched_directory = try allocator.alloc(bool, patterns.len);
     defer allocator.free(pattern_matched_directory);
     @memset(pattern_matched_directory, false);
-    var patterns_z: std.ArrayList([:0]u8) = .empty;
-    defer {
-        for (patterns_z.items) |pattern_z| {
-            allocator.free(pattern_z);
-        }
-        patterns_z.deinit(allocator);
-    }
-    var rel_path_z_buf: std.ArrayList(u8) = .empty;
-    defer rel_path_z_buf.deinit(allocator);
 
     const fail = struct {
         fn with(ctx_inner: *mere.Context, subject: []const u8, details: []const u8, err: PackageStagingError) PackageStagingError {
@@ -231,12 +214,6 @@ fn analyzePackageMatches(ctx: *mere.Context, source_dir_path: []const u8, patter
         if (raw_pattern.len == 0) {
             return fail(ctx, pattern, "invalid empty pattern", PackageStagingError.InvalidInput);
         }
-        const pattern_z = allocator.dupeSentinel(u8, raw_pattern, 0) catch {
-            return fail(ctx, pattern, "failed to copy fnmatch pattern", PackageStagingError.OutOfMemory);
-        };
-        patterns_z.append(allocator, pattern_z) catch {
-            return fail(ctx, pattern, "failed to store fnmatch pattern", PackageStagingError.OutOfMemory);
-        };
     }
 
     // Open source directory
@@ -265,18 +242,10 @@ fn analyzePackageMatches(ctx: *mere.Context, source_dir_path: []const u8, patter
         var exclude_matched = false;
         var recursive_include_matched = false;
 
-        rel_path_z_buf.clearRetainingCapacity();
-        rel_path_z_buf.appendSlice(allocator, rel_path) catch {
-            return fail(ctx, rel_path, "failed to append path for fnmatch", PackageStagingError.OutOfMemory);
-        };
-        rel_path_z_buf.append(allocator, 0) catch {
-            return fail(ctx, rel_path, "failed to terminate path for fnmatch", PackageStagingError.OutOfMemory);
-        };
-
         // Check if the entry matches any pattern.
         // - Trailing "/" is a shorthand for recursive directory inclusion.
-        // - Otherwise use POSIX fnmatch with pathname-aware semantics.
-        for (patterns, patterns_z.items) |pattern, pattern_z| {
+        // - Otherwise match as fnmatch(3) does with FNM_PATHNAME.
+        for (patterns) |pattern| {
             const pat = basePattern(pattern);
             const is_exclude = isExclusionPattern(pattern);
 
@@ -292,15 +261,12 @@ fn analyzePackageMatches(ctx: *mere.Context, source_dir_path: []const u8, patter
                 continue;
             }
 
-            const match_code = c.fnmatch(pattern_z.ptr, rel_path_z_buf.items.ptr, c.FNM_PATHNAME);
-            if (match_code == 0) {
+            if (fnmatch.match(pat, rel_path)) {
                 if (is_exclude) {
                     exclude_matched = true;
                 } else {
                     include_matched = true;
                 }
-            } else if (match_code != c.FNM_NOMATCH) {
-                return fail(ctx, pattern, "invalid fnmatch pattern", PackageStagingError.InvalidInput);
             }
         }
 
@@ -313,7 +279,7 @@ fn analyzePackageMatches(ctx: *mere.Context, source_dir_path: []const u8, patter
             }
 
             // Mark only inclusion patterns that matched an entry that survived exclusion.
-            for (patterns, patterns_z.items, 0..) |pattern, pattern_z, pattern_idx| {
+            for (patterns, 0..) |pattern, pattern_idx| {
                 if (isExclusionPattern(pattern)) continue;
                 const pat = basePattern(pattern);
                 if (isRecursiveDirPattern(pat)) {
@@ -323,15 +289,12 @@ fn analyzePackageMatches(ctx: *mere.Context, source_dir_path: []const u8, patter
                     continue;
                 }
 
-                const match_code = c.fnmatch(pattern_z.ptr, rel_path_z_buf.items.ptr, c.FNM_PATHNAME);
-                if (match_code == 0) {
+                if (fnmatch.match(pat, rel_path)) {
                     if (entry_val.kind == .directory) {
                         pattern_matched_directory[pattern_idx] = true;
                     } else {
                         pattern_matched[pattern_idx] = true;
                     }
-                } else if (match_code != c.FNM_NOMATCH) {
-                    return fail(ctx, pattern, "invalid fnmatch pattern", PackageStagingError.InvalidInput);
                 }
             }
 
@@ -1244,17 +1207,16 @@ test "PackageStaging rejects absolute symlink target outside source boundary" {
 }
 
 test "matchesPathPatterns reuses files globs without requiring a match" {
-    const allocator = std.testing.allocator;
     const patterns = [_][]const u8{
         "usr/share/glib-2.0/schemas/*.xml",
         "!usr/share/glib-2.0/schemas/ignored.xml",
     };
-    try std.testing.expect(try matchesPathPatterns(allocator, "usr/share/glib-2.0/schemas/app.xml", &patterns));
-    try std.testing.expect(!try matchesPathPatterns(allocator, "usr/share/glib-2.0/schemas/ignored.xml", &patterns));
-    try std.testing.expect(!try matchesPathPatterns(allocator, "usr/share/glib-2.0/schemas/nested/app.xml", &patterns));
-    try std.testing.expect(!try matchesPathPatterns(allocator, "usr/share/icons/app.png", &patterns));
-    try std.testing.expect(try matchesPathPatterns(allocator, "usr/share/fonts/truetype/app.ttf", &.{"usr/share/fonts/"}));
-    try std.testing.expect(try matchesPathPatterns(allocator, "usr/bin/tool7", &.{"usr/bin/tool[0-9]"}));
+    try std.testing.expect(try matchesPathPatterns("usr/share/glib-2.0/schemas/app.xml", &patterns));
+    try std.testing.expect(!try matchesPathPatterns("usr/share/glib-2.0/schemas/ignored.xml", &patterns));
+    try std.testing.expect(!try matchesPathPatterns("usr/share/glib-2.0/schemas/nested/app.xml", &patterns));
+    try std.testing.expect(!try matchesPathPatterns("usr/share/icons/app.png", &patterns));
+    try std.testing.expect(try matchesPathPatterns("usr/share/fonts/truetype/app.ttf", &.{"usr/share/fonts/"}));
+    try std.testing.expect(try matchesPathPatterns("usr/bin/tool7", &.{"usr/bin/tool[0-9]"}));
     try std.testing.expectError(error.InvalidInput, validatePathPatterns(&.{"!usr/share/ignored"}));
     try std.testing.expectError(error.InvalidInput, validatePathPatterns(&.{"/usr/share/data"}));
 }
