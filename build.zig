@@ -405,7 +405,6 @@ const CModules = struct {
     archive: *std.Build.Module,
     zstd: *std.Build.Module,
     fnmatch: *std.Build.Module,
-    linux: *std.Build.Module,
 };
 
 fn translateCHeaders(
@@ -421,12 +420,6 @@ fn translateCHeaders(
         .archive = translateCHeader(b, dep, target, optimize, deps, "c_archive", &.{ "archive.h", "archive_entry.h" }),
         .zstd = translateCHeader(b, dep, target, optimize, deps, "c_zstd", &.{"zstd.h"}),
         .fnmatch = translateCHeader(b, dep, target, optimize, deps, "c_fnmatch", &.{"fnmatch.h"}),
-        .linux = translateCHeader(b, dep, target, optimize, deps, "c_linux", &.{
-            "sched.h",         "fcntl.h",    "unistd.h",    "poll.h",
-            "sys/mount.h",     "sys/stat.h", "sys/types.h", "sys/wait.h",
-            "errno.h",         "string.h",   "stddef.h",    "stdlib.h",
-            "sys/sysmacros.h",
-        }),
     };
 }
 
@@ -466,7 +459,6 @@ fn addCImports(mod: *std.Build.Module, c_modules: CModules) void {
     mod.addImport("c_archive", c_modules.archive);
     mod.addImport("c_zstd", c_modules.zstd);
     mod.addImport("c_fnmatch", c_modules.fnmatch);
-    mod.addImport("c_linux", c_modules.linux);
 }
 
 fn addVendoredIncludePaths(target: *std.Build.Module, b: *std.Build, deps: VendoredDeps) void {
