@@ -13,6 +13,8 @@ const profile_cmd = @import("commands/profile.zig");
 const install_cmd = @import("commands/install.zig");
 const upgrade_cmd = @import("commands/upgrade.zig");
 const uninstall_cmd = @import("commands/uninstall.zig");
+const init_cmd = @import("commands/init.zig");
+const gc_cmd = @import("commands/gc.zig");
 const cli_mod = @import("cli.zig");
 const command = @import("command.zig");
 
@@ -141,6 +143,41 @@ fn expectUsageError(argv: []const []const u8, message: []const u8, suggestion: ?
         try testing.expect(!capture.contains("did you mean"));
     }
     try testing.expect(capture.contains("--help' for more information."));
+}
+
+test "every --dry-run is also -n, and no command reuses a short flag" {
+    const testing = std.testing;
+    const constructors = [_]*const fn (std.mem.Allocator) anyerror!*command.Command{
+        install_cmd.createCommand,
+        upgrade_cmd.createCommand,
+        uninstall_cmd.createCommand,
+        init_cmd.createCommand,
+        gc_cmd.createCommand,
+    };
+    for (constructors) |create| {
+        const cmd = try create(testing.allocator);
+        defer {
+            cmd.deinit();
+            testing.allocator.destroy(cmd);
+        }
+        var seen = std.AutoHashMap(u8, []const u8).init(testing.allocator);
+        defer seen.deinit();
+        var has_dry_run = false;
+        for (cmd.meta.flags) |flag| {
+            if (std.mem.eql(u8, flag.name, "dry-run")) {
+                has_dry_run = true;
+                try testing.expectEqual(@as(?u8, 'n'), flag.short);
+            }
+            if (flag.short) |short| {
+                if (seen.get(short)) |other| {
+                    std.debug.print("{s}: -{c} is both --{s} and --{s}\n", .{ cmd.meta.name, short, other, flag.name });
+                    return error.TestUnexpectedResult;
+                }
+                try seen.put(short, flag.name);
+            }
+        }
+        try testing.expect(has_dry_run);
+    }
 }
 
 test "usage errors name the problem on stderr and keep stdout empty" {
