@@ -231,7 +231,11 @@ fn emitResolutionDiff(
     const profile_dir = getProfileDir(ctx, profile_name) catch return;
     defer ctx.allocator.free(profile_dir);
 
-    const current = (loadCurrentManifest(ctx, profile_name, profile_dir) catch null) orelse {
+    const current = (loadCurrentManifest(ctx, profile_name, profile_dir) catch |err| {
+        // Listing every package as added would misstate the change.
+        emit.logFmtSeverity(ctx, phase, .warn, "cannot read the current state of profile {s} ({s}), so changes are not listed", .{ profile_name, @errorName(err) });
+        return;
+    }) orelse {
         var buf: [32]u8 = undefined;
         const count_text = std.mem.print(&buf, "{d}", .{sorted.len}) catch return;
         const segments = [_]mere.ui.Segment{
@@ -297,7 +301,11 @@ fn emitProfileDiff(
     const profile_dir = getProfileDir(ctx, profile_name) catch return;
     defer ctx.allocator.free(profile_dir);
 
-    const current = (loadCurrentManifest(ctx, profile_name, profile_dir) catch null) orelse {
+    const current = (loadCurrentManifest(ctx, profile_name, profile_dir) catch |err| {
+        // Listing every package as added would misstate the change.
+        emit.logFmtSeverity(ctx, phase, .warn, "cannot read the current state of profile {s} ({s}), so changes are not listed", .{ profile_name, @errorName(err) });
+        return;
+    }) orelse {
         var buf: [32]u8 = undefined;
         const count_text = std.mem.print(&buf, "{d}", .{new_packages.len}) catch return;
         const segments = [_]mere.ui.Segment{
@@ -2273,7 +2281,7 @@ fn installSinglePackageToStore(
     }
 
     var staging = try stageAndValidatePayload(ctx, pkg, cache_path, preverify.manifest_content_hash, preverify.parsed.format);
-    errdefer path.deleteTreeAbsolute(staging.staging_dir) catch {};
+    errdefer ctx.ignore(path.deleteTreeAbsolute(staging.staging_dir), "removing staging after a failed install");
     defer ctx.allocator.free(staging.staging_dir);
     // Held across the rename below, so a concurrent sweep cannot mistake
     // in-flight staging for debris.
@@ -2281,7 +2289,7 @@ fn installSinglePackageToStore(
 
     if (staging.content_exists and !reinstall) {
         ctx.debug("content already exists in store: {s}", .{staging.install_dir});
-        path.deleteTreeAbsolute(staging.staging_dir) catch {};
+        ctx.ignore(path.deleteTreeAbsolute(staging.staging_dir), "removing staging for content already in the store");
 
         try admitExistingStoreObject(ctx, staging.install_dir, staging.content_hash);
 
@@ -2300,7 +2308,11 @@ fn installSinglePackageToStore(
 
     if (reinstall and staging.content_exists) {
         ctx.debug("reinstall requested, removing existing store dir: {s}", .{staging.install_dir});
-        path.deleteTreeAbsolute(staging.install_dir) catch {};
+        // A reinstall that cannot remove the old object must not go on as if
+        // it had: the new one would not be admitted in its place.
+        path.deleteTreeAbsolute(staging.install_dir) catch |err| {
+            return ctx.fail(mapInstallFsError(err), staging.install_dir, "failed to remove the existing store object for reinstall");
+        };
     }
 
     const store_parent = std.fs.path.dirname(staging.install_dir) orelse {
@@ -2336,7 +2348,7 @@ fn publishStagedStoreObject(ctx: *Context, staging_dir: []const u8, install_dir:
     }) catch |err| {
         // The helper never removes staging; after publication it has moved.
         // Cleanup is best-effort and must not mask the publication failure.
-        path.deleteTreeAbsolute(staging_dir) catch {};
+        ctx.ignore(path.deleteTreeAbsolute(staging_dir), "removing staging after a failed publication");
         return ctx.failFmt(switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.AccessDenied => error.PermissionDenied,
@@ -2629,7 +2641,8 @@ fn preVerifyManifest(
     ctx.debug("partial-extracting manifest for pre-verification", .{});
     var format: manifest.Format = .v1;
     for (manifest.formats_newest_first) |candidate| {
-        extract.fileInto(ctx, cache_path, verify_dir, candidate.manifestFilename()) catch {};
+        // Absent for every format but the package's own; the probe below decides.
+        ctx.ignore(extract.fileInto(ctx, cache_path, verify_dir, candidate.manifestFilename()), "probing for a manifest format");
         const probe_path = try std.fs.path.join(ctx.allocator, &.{ verify_dir, candidate.manifestFilename() });
         defer ctx.allocator.free(probe_path);
         if (path.fileExists(probe_path)) {
@@ -2740,7 +2753,7 @@ fn stageAndValidatePayload(
         ctx.debug("failed to create staging dir: {}", .{err});
         return ctx.fail(mapInstallFsError(err), staging_dir, "failed to create staging directory");
     };
-    errdefer path.deleteTreeAbsolute(staging_dir) catch {};
+    errdefer ctx.ignore(path.deleteTreeAbsolute(staging_dir), "removing staging after a failed install");
 
     // Claim it (spec §4.3) so that if this process dies before admission, the
     // half-extracted tree is reclaimable instead of sitting in .incoming/
