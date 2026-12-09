@@ -1387,6 +1387,10 @@ fn specsToInstallRequirements(
                 try allocator.print("=={s}-{d}", .{ v, r })
             else
                 try allocator.print("=={s}", .{v});
+        } else if (spec.constraint_expr) |intent| {
+            // A spec with only a constraint (`package "zig" constraint=">=0.17"`)
+            // must reach the resolver, not just the recorded intent.
+            constraint = try allocator.dupe(u8, intent);
         }
 
         try requirements.append(allocator, .{
@@ -3419,6 +3423,26 @@ test "upgrade targeting holds unrelated requested roots" {
     try std.testing.expect(selections[0].allow_upgrade);
     try std.testing.expect(!selections[1].allow_upgrade);
     try std.testing.expect(!selections[2].allow_upgrade);
+}
+
+test "a profile spec's constraint reaches the resolver when it names no version" {
+    const allocator = std.testing.allocator;
+    const specs = [_]generation.PackageSpec{
+        .{ .name = "tool", .constraint_expr = ">=2,<3" },
+        .{ .name = "pinned", .version = "1.4.0", .constraint_expr = ">=1" },
+        .{ .name = "loose" },
+    };
+    var requirements = try specsToInstallRequirements(allocator, &specs);
+    defer deinitInstallRootRequirements(allocator, &requirements);
+
+    const resolved = try buildProfileResolverRequirements(allocator, requirements.items, &.{});
+    defer allocator.free(resolved);
+
+    try std.testing.expectEqualStrings(">=2,<3", resolved[0].constraint_expr.?);
+    // An explicit version still selects exactly that version.
+    try std.testing.expectEqualStrings("==1.4.0", resolved[1].constraint_expr.?);
+    try std.testing.expectEqual(@as(?[]const u8, null), resolved[2].constraint_expr);
+    try std.testing.expectEqualStrings(">=2,<3", requirements.items[0].intent_constraint.?);
 }
 
 test "unconstrained repeat install preserves the persisted root constraint" {
