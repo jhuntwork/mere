@@ -716,6 +716,94 @@ pub fn refreshProfileFromSpecs(
     };
 }
 
+/// How `mere profile lock` reads a file (specification §6, §15.13).
+pub const LockMode = enum {
+    /// Keep locked entries' state and resolve the rest.
+    reproduce,
+    /// Ignore state and resolve every requested entry from its intent.
+    update,
+};
+
+/// Requirements for `.update`: requested entries only. A locked entry's
+/// version and hash are state, so only its constraint is intent; an
+/// unlocked entry's version is the user's pin and still counts.
+fn specsToIntentRequirements(
+    allocator: std.mem.Allocator,
+    specs: []const generation.PackageSpec,
+) !std.ArrayList(InstallRootRequirement) {
+    var intent_specs: std.ArrayList(generation.PackageSpec) = .empty;
+    defer intent_specs.deinit(allocator);
+    for (specs) |spec| {
+        if (!spec.requested) continue;
+        var intent = spec;
+        if (spec.content_hash != null) {
+            intent.content_hash = null;
+            intent.version = null;
+            intent.release = null;
+        }
+        try intent_specs.append(allocator, intent);
+    }
+    return specsToInstallRequirements(allocator, intent_specs.items);
+}
+
+/// Resolve a profile file's package specs without installing anything and
+/// return the resolved state with the file's intent, for `mere profile lock`.
+pub fn lockPackageSpecs(
+    ctx: *Context,
+    specs: []const generation.PackageSpec,
+    client: download.TransferClient,
+    mode: LockMode,
+) !generation.GenerationManifest {
+    if (specs.len == 0) {
+        return ctx.fail(error.InvalidInput, "package", "no package specs provided");
+    }
+    const config = ctx.configuration orelse {
+        return ctx.fail(error.InvalidConfig, "configuration", "no configuration loaded");
+    };
+    config.validate() catch {
+        return ctx.fail(error.InvalidConfig, "configuration", "invalid repository configuration");
+    };
+
+    var repocaches = try repo_sources.createCaches(ctx, &config);
+    defer {
+        for (repocaches.items) |rc| {
+            rc.deinit();
+            ctx.allocator.destroy(rc);
+        }
+        repocaches.deinit(ctx.allocator);
+    }
+    try repo_sources.requireRepositories(ctx, repocaches.items);
+
+    var requirements = switch (mode) {
+        .reproduce => try specsToInstallRequirements(ctx.allocator, specs),
+        .update => try specsToIntentRequirements(ctx.allocator, specs),
+    };
+    defer deinitInstallRootRequirements(ctx.allocator, &requirements);
+    const resolver_requirements = try installRequirementsToResolverRequirements(ctx.allocator, requirements.items);
+    defer ctx.allocator.free(resolver_requirements);
+
+    var resolution = try resolveProfile(ctx, repocaches.items, resolver_requirements, &.{}, client, .automatic);
+    defer resolution.deinit();
+    resolution.setRequirementIntent(requirements.items);
+
+    var locked = generation.GenerationManifest.initRoot(ctx.allocator);
+    errdefer locked.deinit();
+    for (resolution.plan.sorted) |resolved| {
+        const pkg = resolved.pkg;
+        try locked.addPackageWithIntent(
+            pkg.name orelse continue,
+            pkg.version orelse "",
+            pkg.release orelse 0,
+            pkg.arch orelse "",
+            "",
+            pkg.content_hash,
+            resolved.requested,
+            resolved.constraint_expr,
+        );
+    }
+    return locked;
+}
+
 pub fn upgradePackagesFromConfig(
     ctx: *Context,
     pkg_names: []const []const u8,
@@ -6535,6 +6623,97 @@ test "refreshing a profile from specs moves unlocked entries and holds locked on
     env.capture.clear();
     _ = try refreshProfileFromSpecs(ctx, &mixed, env.client(), "shell-x");
     try std.testing.expect(env.capture.contains("profile is already up to date"));
+}
+
+fn lockedEntry(locked: *const generation.GenerationManifest, name: []const u8) ?generation.PackageEntry {
+    for (locked.packages.items) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) return entry;
+    }
+    return null;
+}
+
+fn relock(ctx: *Context, client: download.TransferClient, encoded: []const u8, mode: LockMode) !generation.GenerationManifest {
+    const specs = try generation.parseProfilePackageSpecs(ctx.allocator, encoded);
+    defer {
+        for (specs) |*spec| spec.deinit(ctx.allocator);
+        ctx.allocator.free(specs);
+    }
+    return lockPackageSpecs(ctx, specs, client, mode);
+}
+
+test "locking a profile file records state and keeps intent through reproduce and update" {
+    const env = try DryRunTestEnv.init();
+    defer env.deinit();
+    const ctx = env.context();
+
+    try env.repo.addPackage("B", "1.0.0", &.{});
+    try env.repo.addPackage("A", "1.0.0", &.{"B"});
+    try env.repo.addPackage("C", "1.0.0", &.{});
+    try env.repo.publish();
+
+    const specs = [_]generation.PackageSpec{
+        .{ .name = "A", .constraint_expr = ">=1" },
+        .{ .name = "C", .version = "1.0.0" },
+    };
+    var first = try lockPackageSpecs(ctx, &specs, env.client(), .reproduce);
+    defer first.deinit();
+
+    const a = lockedEntry(&first, "A").?;
+    try std.testing.expect(a.requested);
+    try std.testing.expectEqualStrings(">=1", a.constraint_expr.?);
+    try std.testing.expectEqualStrings("1.0.0", a.version);
+    try std.testing.expectEqual(@as(usize, 64), a.content_hash.len);
+    const b = lockedEntry(&first, "B").?;
+    try std.testing.expect(!b.requested);
+    try std.testing.expectEqual(@as(?[]const u8, null), b.constraint_expr);
+    // A bare version is recorded as the pin it is, so an update keeps it.
+    try std.testing.expectEqualStrings("==1.0.0", lockedEntry(&first, "C").?.constraint_expr.?);
+
+    const encoded = try first.encodeLock(ctx.allocator);
+    defer ctx.allocator.free(encoded);
+    try std.testing.expect(std.mem.indexOf(u8, encoded, "created-at") == null);
+
+    try env.repo.addPackage("A", "2.0.0", &.{"B"});
+    try env.repo.addPackage("C", "2.0.0", &.{});
+    try env.repo.publish();
+
+    // Reproducing a locked file selects exactly what it names, byte for byte.
+    var again = try relock(ctx, env.client(), encoded, .reproduce);
+    defer again.deinit();
+    const encoded_again = try again.encodeLock(ctx.allocator);
+    defer ctx.allocator.free(encoded_again);
+    try std.testing.expectEqualStrings(encoded, encoded_again);
+
+    // Updating resolves from intent: A moves within >=1, C stays pinned.
+    var updated = try relock(ctx, env.client(), encoded, .update);
+    defer updated.deinit();
+    try std.testing.expectEqualStrings("2.0.0", lockedEntry(&updated, "A").?.version);
+    try std.testing.expectEqualStrings(">=1", lockedEntry(&updated, "A").?.constraint_expr.?);
+    try std.testing.expectEqualStrings("1.0.0", lockedEntry(&updated, "C").?.version);
+    try std.testing.expect(!lockedEntry(&updated, "B").?.requested);
+}
+
+test "updating a lock drops dependencies no requested package needs" {
+    const env = try DryRunTestEnv.init();
+    defer env.deinit();
+    const ctx = env.context();
+
+    try env.repo.addPackage("B", "1.0.0", &.{});
+    try env.repo.addPackage("A", "1.0.0", &.{"B"});
+    try env.repo.publish();
+    const specs = [_]generation.PackageSpec{.{ .name = "A" }};
+    var first = try lockPackageSpecs(ctx, &specs, env.client(), .reproduce);
+    defer first.deinit();
+    try std.testing.expect(lockedEntry(&first, "B") != null);
+
+    try env.repo.addPackage("A", "2.0.0", &.{});
+    try env.repo.publish();
+    const encoded = try first.encodeLock(ctx.allocator);
+    defer ctx.allocator.free(encoded);
+    var updated = try relock(ctx, env.client(), encoded, .update);
+    defer updated.deinit();
+    try std.testing.expectEqualStrings("2.0.0", lockedEntry(&updated, "A").?.version);
+    try std.testing.expectEqual(@as(?generation.PackageEntry, null), lockedEntry(&updated, "B"));
 }
 
 // Regression for #121: install --dry-run used to realize the profile anyway,

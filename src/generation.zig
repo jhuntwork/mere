@@ -349,6 +349,33 @@ pub const GenerationManifest = struct {
             try append(&buffer, a, line);
         }
 
+        try self.encodePackages(&buffer, a);
+
+        try append(&buffer, a, "}\n");
+
+        return buffer.toOwnedSlice(a) catch return GenerationError.OutOfMemory;
+    }
+
+    /// The form `mere profile lock` writes into a user's file: the schema
+    /// version and the packages, without generation numbers, timestamps or
+    /// names, so locking the same resolution twice gives identical bytes.
+    pub fn encodeLock(self: *const GenerationManifest, allocator: std.mem.Allocator) GenerationError![]u8 {
+        var buffer: std.ArrayList(u8) = .empty;
+        errdefer buffer.deinit(allocator);
+        const header = allocator.print("profile {{\n    schema-version {d}\n", .{self.schema_version}) catch return GenerationError.OutOfMemory;
+        defer allocator.free(header);
+        buffer.appendSlice(allocator, header) catch return GenerationError.OutOfMemory;
+        try self.encodePackages(&buffer, allocator);
+        buffer.appendSlice(allocator, "}\n") catch return GenerationError.OutOfMemory;
+        return buffer.toOwnedSlice(allocator) catch return GenerationError.OutOfMemory;
+    }
+
+    fn encodePackages(self: *const GenerationManifest, buffer: *std.ArrayList(u8), a: std.mem.Allocator) GenerationError!void {
+        const append = struct {
+            fn f(buf: *std.ArrayList(u8), alloc: std.mem.Allocator, s: []const u8) GenerationError!void {
+                buf.appendSlice(alloc, s) catch return GenerationError.OutOfMemory;
+            }
+        }.f;
         // Sort packages by name for canonical output
         const sorted = a.alloc(PackageEntry, self.packages.items.len) catch return GenerationError.OutOfMemory;
         defer a.free(sorted);
@@ -360,9 +387,9 @@ pub const GenerationManifest = struct {
         }.lessThan);
 
         for (sorted) |pkg| {
-            try append(&buffer, a, "    package \"");
-            try append(&buffer, a, pkg.name);
-            try append(&buffer, a, "\"");
+            try append(buffer, a, "    package \"");
+            try append(buffer, a, pkg.name);
+            try append(buffer, a, "\"");
 
             const props = a.print(" version=\"{s}\" release={d} content-hash=\"{s}\" requested=#{s}", .{
                 pkg.version,
@@ -371,18 +398,14 @@ pub const GenerationManifest = struct {
                 if (pkg.requested) "true" else "false",
             }) catch return GenerationError.OutOfMemory;
             defer a.free(props);
-            try append(&buffer, a, props);
+            try append(buffer, a, props);
             if (pkg.constraint_expr) |constraint| {
-                try append(&buffer, a, " constraint=\"");
-                try append(&buffer, a, constraint);
-                try append(&buffer, a, "\"");
+                try append(buffer, a, " constraint=\"");
+                try append(buffer, a, constraint);
+                try append(buffer, a, "\"");
             }
-            try append(&buffer, a, "\n");
+            try append(buffer, a, "\n");
         }
-
-        try append(&buffer, a, "}\n");
-
-        return buffer.toOwnedSlice(a) catch return GenerationError.OutOfMemory;
     }
 
     pub fn parse(allocator: std.mem.Allocator, store_root: []const u8, input: []const u8) GenerationError!GenerationManifest {
