@@ -94,6 +94,7 @@ This contract is a design commitment, and Mere does not yet meet all of it. Know
 - **Concurrency granularity.** All mutating operations serialize on one exclusive lock per root. This is correct but coarse: unrelated work blocks, and there is no way to express "apply only if the profile is still at generation N".
 - **Self-description.** The command surface is machine-readable via `mere describe`. The schemas of on-disk artifacts are not, and the gap is uneven. A generation's `profile.kdl` (§6) is KDL, so a consumer can read which packages a generation selected and at which content hashes without being told anything. A package manifest (§17) and a realization manifest are hand-rolled binary encodings behind `MEREMFST` and `MERERLZ1` headers, and neither can be read without being told its shape out of band.
 - **No record of action.** Mere keeps no account of what it did, so a consumer cannot reconstruct its own prior operations, and an operator cannot audit another consumer's.
+- **Profile files.** `mere shell` reuses the shell it built for a `profile.kdl` without resolving the file's unlocked entries again (§15.12), so a loose file never picks up newer packages. `mere profile lock` (§15.13) does not exist yet. `mere profile apply` adds the file's requested packages to the profile's existing ones instead of making the profile match the file (§15.9).
 - **Failure identity.** Errors that reach a command boundary without a record, or whose name is not in the classification table, still return 1. A layer that replaces an error with a different one leaves the lower record behind as stale; the boundary drops it, and the failure falls back to the new error's generic message and class.
 
 One deliberate exception to "state is inspectable via filesystem": scratch ownership (§4.3) is an `flock` held on a directory, which is process state rather than on-disk state and is therefore not visible to `ls`. This is accepted because the alternative — a marker file — either enters a store object's payload and changes its identity, or becomes debris needing its own reclamation. Liveness is a property of a running process, and encoding it on disk misrepresents it.
@@ -490,6 +491,22 @@ The profile manifest uses KDL format, consistent with the recipe format used
 throughout Mere. It serves as both the **authoritative record** of a realized
 generation and as a **declarative input** for constructing new generations.
 
+One file can serve both roles because each package entry keeps two kinds of
+fact in separate fields:
+
+- **Intent**: what was asked for. `requested` says whether the package was
+  asked for or is present only as a dependency, and `constraint` says which
+  versions are acceptable. An entry asked for with no constraint means "the
+  newest available".
+- **State**: what was selected. `version`, `release` and `content-hash` name
+  the exact artifact.
+
+An entry that has a `content-hash` is **locked**: its state is fixed. A file
+whose entries are all locked is a lock in the usual sense, and it still says
+what was asked for, so it can be resolved again without losing that. Neither
+kind of fact is ever inferred from the other: resolving fills in state and
+leaves intent as it was, and a selected version never becomes a constraint.
+
 #### Bidirectional usage
 
 The same `profile.kdl` format flows in both directions — from user to system
@@ -497,12 +514,13 @@ and from system back to user — but the user's file and the generation's file
 are separate instances with different lifecycles.
 
 - **User's file**: Lives in a project directory or is passed to
-  `mere profile apply`. Owned by the user. Contains package names and optional
-  version/release pins. Never written to by the system.
+  `mere profile apply`. Owned by the user. Contains package names with optional
+  constraints or version pins, and, once locked, their resolved state. The
+  system writes to it only when asked to by `mere profile lock` (§15.13).
 - **Generation's file**: Lives in the generation directory, managed by the
   system. Contains the full resolved state — versions, releases, content
-  hashes. Written after resolution. Read back by activation, verification,
-  gc, and profile projection.
+  hashes — and the intent it was resolved from. Written after resolution. Read
+  back by activation, verification, gc, upgrade, and profile projection.
 
 Feeding a generation's `profile.kdl` back as input reproduces the exact
 system on the same architecture, because the content hashes drive exact
@@ -519,20 +537,33 @@ directory with a fully resolved `profile.kdl`.
 
 #### Input resolution gradient
 
-When `profile.kdl` is used as input, each `package` node is resolved
-according to what fields are present:
+A file is used as input in one of two ways:
 
-1. **content-hash present** → look in local store; fetch by hash if missing.
-   Version/release are human-readable labels only. Enters the resolver as a
-   hard constraint.
-2. **version (and optionally release) present, no hash** → resolve from repo
-   with version constraint. Compute hash from fetched content.
-3. **name only** → resolve latest from repo. Compute hash from fetched content.
+- **Reproduce** (the default for `mere profile apply` and `mere shell`): use
+  state where the file has it. Each `package` node is resolved according to
+  what fields are present:
+  1. **content-hash present** (locked) → look in local store; fetch by hash if
+     missing. Version/release are labels, used only as a fallback constraint
+     on another architecture. Enters the resolver as a hard constraint.
+  2. **version (and optionally release) present, no hash** → an exact pin:
+     resolve that version (and release) from the repository. The entry's
+     intent is the constraint `==version` (or `==version-release`) unless it
+     names its own `constraint`.
+  3. **constraint present, no version or hash** → resolve the newest version
+     that satisfies the constraint.
+  4. **name only** → resolve the newest version.
+- **Update** (`mere profile lock --update`, and `mere upgrade` for a profile's
+  own generation): ignore state and resolve every requested entry from its
+  intent, as in cases 2–4.
 
-When a profile mixes hashed and unhashed packages, the resolver handles the
-full set. Hashed packages enter as hard constraints (strongest possible pin).
+When a profile mixes locked and unlocked packages, the resolver handles the
+full set. Locked packages enter as hard constraints (strongest possible pin).
 The resolver checks consistency across all packages and fails early if
 constraints conflict.
+
+Entries with `requested=#false` are dependencies. They are carried so that a
+locked file reproduces the whole closure; resolving never treats one as asked
+for, and an update drops any dependency that no requested package needs.
 
 #### Schema
 
@@ -547,17 +578,22 @@ constraints conflict.
 
 Each `package` node's first argument is the package name (string).
 
-| Property       | Type    | On input (user-specifiable)            | On output (system-resolved)  |
-| -------------- | ------- | -------------------------------------- | ---------------------------- |
-| `version`      | string  | Optional version constraint            | Always present               |
-| `release`      | integer | Optional exact build pin               | Always present               |
-| `content-hash` | string  | Optional, 64 hex chars, exact artifact | Always present, 64 hex chars |
+| Property       | Kind   | Type    | On input (user-specifiable)                         | On output (system-resolved)              |
+| -------------- | ------ | ------- | --------------------------------------------------- | ---------------------------------------- |
+| `version`      | state  | string  | Optional exact version pin                          | Always present                           |
+| `release`      | state  | integer | Optional exact build pin                            | Always present                           |
+| `content-hash` | state  | string  | Optional, 64 hex chars, exact artifact              | Always present, 64 hex chars             |
+| `requested`    | intent | boolean | Optional, default `#true`                           | Always present                           |
+| `constraint`   | intent | string  | Optional version constraint, requested entries only | Present when the request had a constraint |
 
 On input, all properties are optional. When `content-hash` is present, it
 takes precedence — the system fetches the exact artifact by hash, and
 `version`/`release` are treated as labels. When only `version` (and
-optionally `release`) is present, the resolver uses them as constraints.
-When only the name is present, the resolver picks the latest version.
+optionally `release`) is present, the resolver selects exactly that version.
+When only `constraint` is present, the resolver selects the newest version
+that satisfies it. When only the name is present, the resolver picks the
+latest version. A `constraint` on an entry with `requested=#false` is
+invalid.
 
 **Not in the format:**
 
@@ -587,10 +623,13 @@ profile {
     notes "weekly update"
 
     package "busybox" version="1.37.0" release=5 \
-        content-hash="ab3f...64chars..."
+        content-hash="ab3f...64chars..." requested=#true
 
     package "llvm-dev" version="1.0-beta" release=1 \
-        content-hash="9f2c...64chars..."
+        content-hash="9f2c...64chars..." requested=#true constraint=">=1.0-beta"
+
+    package "zlib" version="1.3.1" release=2 \
+        content-hash="4d7e...64chars..." requested=#false
 }
 ```
 
@@ -603,14 +642,17 @@ profile {
 }
 ```
 
-**Input example (version-pinned):**
+**Input example (pinned and constrained):**
 ```kdl
 profile {
-    package "llvm-dev" version="1.0-beta"
+    package "llvm-dev" constraint=">=1.0-beta"
     package "busybox" version="1.37.0" release=5
     package "curl"
 }
 ```
+
+Here `llvm-dev` takes the newest version from 1.0-beta on, `busybox` exactly
+1.37.0 release 5, and `curl` the newest version.
 
 **Canonical form**: When emitting `profile.kdl`, `mere` MUST write packages in
 sorted order by name, use consistent quoting, and omit comments. This ensures
@@ -1686,12 +1728,14 @@ generation directories and named profile roots, and as the **declarative input**
 for building new profiles. There is no separate "requested set" or lockfile.
 
 **User's file** (input): Lives in a project directory or is passed to
-`mere profile apply`. Contains package names and optional version/release pins.
-The system never writes to the user's file.
+`mere profile apply`. Contains package names with optional constraints or
+version pins, and, once locked, their resolved state. The system writes to the
+user's file only when asked to by `mere profile lock` (§15.13).
 
 **Generation's file** (output): Lives in the generation directory or named
 profile `root/`. Contains the full resolved state — versions, releases, content
-hashes. Store paths are not stored; they are derived from content-hash + name +
+hashes — and the intent it was resolved from (`requested`, `constraint`).
+Store paths are not stored; they are derived from content-hash + name +
 version per spec #1.
 
 **Bidirectional loop**: A generation's `profile.kdl` is a valid input. When fed
@@ -1706,11 +1750,13 @@ for the target architecture.
 - `package "vim" version="9.1.0"` → resolve with version constraint
 - `package "vim" version="9.1.0" release=1 content-hash="e5f6..."` → exact artifact
 
-**Install/uninstall semantics**: `mere install <pkg>` reads the current
-generation's `profile.kdl`, extracts the package name list, adds the new
-package, resolves the full set, and builds a new generation. `mere uninstall`
-does the same but removes a name. The realized `profile.kdl` is always the
-source of truth for what is installed — no separate bookkeeping file.
+**Install/uninstall/upgrade semantics**: `mere install <pkg>` reads the
+current generation's `profile.kdl`, takes its requested packages and their
+constraints, adds the new package, resolves the full set, and builds a new
+generation. `mere uninstall` does the same but removes a requested package.
+`mere upgrade` resolves the requested packages again from their intent. The
+realized `profile.kdl` is always the source of truth for what is installed and
+for what was asked for — no separate bookkeeping file.
 
 **Project-local discovery**: A `profile.kdl` placed in any directory serves as
 a declarative environment specification for `mere shell` (see §15.12).
@@ -1818,7 +1864,9 @@ Retention applies to the **system profile generation history**.
   name only → latest from repo
 - Resolves the full set through the resolver (hashed packages enter as hard
   constraints, unhashed packages resolve normally)
-- Builds a new generation (system) or replaces `root/` (named)
+- Builds a new generation (system) or replaces `root/` (named) whose requested
+  packages are exactly the file's: a requested package the file does not list
+  is removed
 - The resulting `profile.kdl` in the new generation/root is the fully resolved output
 - Targets system profile by default; use `--profile <name>` for named profiles
 
@@ -1860,16 +1908,23 @@ If none of these resolve, `mere shell` exits with an error.
 
 **Project-local `profile.kdl`**: A `profile.kdl` placed in any directory serves as a declarative environment specification. When `mere shell` discovers it:
 1. Read the file and parse package specifications
-2. Compute a BLAKE3 hash of the file content
-3. If a cached named profile keyed on that hash exists, reuse it
-4. Otherwise, resolve packages per the input gradient (spec #6), build a new
-   named profile, and cache it under `/mere/profiles/shell-<hash-prefix>/`
+2. Compute a BLAKE3 hash of the file content; the shell's profile is
+   `/mere/profiles/shell-<hash-prefix>/`
+3. If every entry is locked and that profile has a realized `root/`, reuse it
+4. Otherwise, resolve the file in reproduce mode (spec #6) under the usual
+   repository refresh policy. If the profile has no `root/`, or the
+   resolution selects different artifacts from the ones its `root/` holds,
+   realize the resolution as that profile's new `root/`
 5. Enter the namespace with the resolved profile
 
-**Caching**: Resolved project-local profiles are cached as named profiles
-keyed by a hash of the `profile.kdl` file content. Editing the file produces
-a different hash and triggers a fresh resolve/build. Cached profiles are
-subject to normal GC.
+**Caching**: A shell's profile is named after the file's content, so editing
+the file selects a different profile. What the profile holds follows the
+file's precision: a fully locked file always gets exactly its artifacts and is
+never resolved again, while an unlocked entry tracks the repository, so a
+shell built for `package "zig"` moves to a newer zig once the repository
+offers one. When a shell's packages change this way, `mere shell` reports
+each change on stderr. To keep a project's environment fixed, lock its file
+(§15.13). Shell profiles are subject to normal GC.
 
 **Example workflow**:
 ```
@@ -1884,6 +1939,32 @@ $ mere shell
 # → resolves packages, builds/caches profile, enters namespace
 # go, protobuf, grpcurl are available
 ```
+
+#### 15.13 `mere profile lock`
+
+`mere profile lock [file] [--update]` writes a file's resolved state back into
+the file, so one committed `profile.kdl` holds both what a project asks for
+and exactly what it gets. `file` defaults to `profile.kdl` in the current
+directory.
+
+- **Without `--update`**: resolve the file in reproduce mode. Locked entries
+  keep their state; every other requested entry is resolved and gains
+  `version`, `release` and `content-hash`; dependencies are added with
+  `requested=#false`. Locking an already locked file changes nothing.
+- **With `--update`**: resolve the file in update mode, ignoring its state, and
+  replace every entry's state with the new resolution. Dependencies no longer
+  needed are removed.
+- Intent is preserved exactly: `requested` and `constraint` are written as
+  the file stated them, with an entry that had only a `version` recording
+  `constraint="==<version>"` so its pin survives an update.
+- The file is written in canonical form (§6) with `schema-version` and no
+  other top-level properties, so locking the same resolution twice produces
+  identical bytes. Comments and formatting in the file are not preserved.
+- The file is replaced atomically. Locking only resolves: it installs nothing
+  and does not change any profile.
+
+A locked file is the project's lock and its specification at once, so an
+upgrade appears as a diff of that one file.
 
 **System activation / rollback** (`mere store generation activate <N>`): Same atomic procedure, different target. System activation also applies system-specific host integration such as `/etc` template processing.
 
