@@ -686,7 +686,12 @@ fn performLock(ctx: *mere.Context, file_path: []const u8, mode: mere.install.Loc
     defer manifest.deinit();
     const encoded = try manifest.encodeLock(ctx.allocator);
     defer ctx.allocator.free(encoded);
-    try replaceFile(ctx, file_path, target, original, encoded);
+    replaceFile(ctx, file_path, target, original, encoded) catch |err| switch (err) {
+        error.OutOfMemory, error.InvalidInput => return err,
+        // The file changed size between the stat and the read.
+        error.FileChanged => return ctx.fail(error.InvalidInput, file_path, "the profile file changed while it was being locked; it was left as it is, run the command again"),
+        else => return ctx.fail(error.FileSystem, file_path, "the locked profile file could not be written; the original was left as it is"),
+    };
 
     const count = try std.fmt.allocPrint(ctx.allocator, "{d}", .{manifest.packages.items.len});
     defer ctx.allocator.free(count);

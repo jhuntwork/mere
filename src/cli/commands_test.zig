@@ -11,6 +11,7 @@ const repeat = mere.repeat;
 const types = @import("types.zig");
 const pin_cmd = @import("commands/pin.zig");
 const profile_cmd = @import("commands/profile.zig");
+const shell_cmd = @import("commands/shell.zig");
 const install_cmd = @import("commands/install.zig");
 const upgrade_cmd = @import("commands/upgrade.zig");
 const uninstall_cmd = @import("commands/uninstall.zig");
@@ -49,6 +50,12 @@ const CaptureEmitter = struct {
         if (event.severity == .info) self.info_lines += 1;
         const owned = line.toOwnedSlice(self.allocator) catch return;
         self.lines.append(self.allocator, owned) catch self.allocator.free(owned);
+    }
+
+    fn clear(self: *CaptureEmitter) void {
+        for (self.lines.items) |line| self.allocator.free(line);
+        self.lines.clearRetainingCapacity();
+        self.info_lines = 0;
     }
 
     fn contains(self: *const CaptureEmitter, needle: []const u8) bool {
@@ -678,4 +685,85 @@ test "profile lock leaves a file alone that changed while it was being resolved"
     var names: usize = 0;
     while (try it.next(io)) |_| names += 1;
     try testing.expectEqual(@as(usize, 1), names);
+}
+
+fn expectShellSelects(ctx: *mere.Context, profile_name: []const u8, version: []const u8) !void {
+    const selection = (try mere.install.test_support.profileSelection(ctx, profile_name, "A")) orelse return error.TestUnexpectedResult;
+    defer ctx.allocator.free(selection.version);
+    defer ctx.allocator.free(selection.content_hash);
+    try std.testing.expectEqualStrings(version, selection.version);
+}
+
+test "mere shell refreshes unlocked files, reuses locked ones, and falls back when it cannot refresh" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    defer mere.install.test_support.releaseRoot(&ctx);
+    ctx.home_dir = ctx.root_path;
+
+    var repo = try mere.install.test_support.Repo.init(&ctx);
+    defer repo.deinit();
+    try repo.addPackage("A", "1.0.0", &.{});
+    try repo.publish();
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.custom_emitter = &capture.emitter;
+    defer ctx.custom_emitter = null;
+
+    var project = testing.tmpDir(.{});
+    defer project.cleanup();
+    var project_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const project_len = try project.dir.realPath(io, &project_buf);
+    const loose_path = try std.fs.path.join(testing.allocator, &.{ project_buf[0..project_len], "loose.kdl" });
+    defer testing.allocator.free(loose_path);
+    const locked_path = try std.fs.path.join(testing.allocator, &.{ project_buf[0..project_len], "locked.kdl" });
+    defer testing.allocator.free(locked_path);
+    try project.dir.writeFile(io, .{ .sub_path = "loose.kdl", .data = "profile {\n    package \"A\"\n}\n" });
+
+    // A loose file is built, then follows the repository on the next entry.
+    const loose = try shell_cmd.buildProfileFromFile(&ctx, loose_path);
+    defer testing.allocator.free(loose);
+    try expectShellSelects(&ctx, loose, "1.0.0");
+    const first = (try mere.install.test_support.profileSelection(&ctx, loose, "A")).?;
+    defer testing.allocator.free(first.version);
+    defer testing.allocator.free(first.content_hash);
+
+    try repo.addPackage("A", "2.0.0", &.{});
+    try repo.publish();
+    testing.allocator.free(try shell_cmd.buildProfileFromFile(&ctx, loose_path));
+    try expectShellSelects(&ctx, loose, "2.0.0");
+
+    // A file locked to the first artifact is built with it.
+    const locked_content = try std.fmt.allocPrint(testing.allocator, "profile {{\n    package \"A\" content-hash=\"{s}\"\n}}\n", .{first.content_hash});
+    defer testing.allocator.free(locked_content);
+    try project.dir.writeFile(io, .{ .sub_path = "locked.kdl", .data = locked_content });
+    const locked = try shell_cmd.buildProfileFromFile(&ctx, locked_path);
+    defer testing.allocator.free(locked);
+    try expectShellSelects(&ctx, locked, "1.0.0");
+
+    // With the repository unreachable, the locked shell is entered without
+    // resolving, and the loose one falls back with a warning that names the
+    // failure.
+    const config = &ctx.configuration.?;
+    const reachable = config.repos.items[0].url;
+    config.repos.items[0].url = "file:///nonexistent/mere-fixture-repo";
+    defer config.repos.items[0].url = reachable;
+
+    capture.clear();
+    testing.allocator.free(try shell_cmd.buildProfileFromFile(&ctx, locked_path));
+    try testing.expect(!capture.contains("could not refresh"));
+    try expectShellSelects(&ctx, locked, "1.0.0");
+
+    testing.allocator.free(try shell_cmd.buildProfileFromFile(&ctx, loose_path));
+    try testing.expect(capture.contains("could not refresh the shell for"));
+    try testing.expect(capture.contains("using the shell built earlier"));
+    try testing.expect(capture.contains("\"fixture\" - repository synchronization failed"));
+    try testing.expect(ctx.diagnostic_context == null);
+    try expectShellSelects(&ctx, loose, "2.0.0");
 }
