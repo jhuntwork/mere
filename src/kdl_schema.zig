@@ -477,6 +477,7 @@ const recipe_meta_children = [_]NodeSpec{
         } },
     },
     .{ .name = "needs-root", .args = .{ .kind = .boolean, .min = 1, .max = 1, .label = "value" } },
+    .{ .name = "needs-network", .args = .{ .kind = .boolean, .min = 1, .max = 1, .label = "value" } },
     recipe_env_node,
 };
 

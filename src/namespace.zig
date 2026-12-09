@@ -90,6 +90,9 @@ pub const EnvOptions = struct {
     // Bind-mounted into the namespace so store symlinks resolve.
     // Defaults to "/mere"; set to "{root}/mere" when using --root.
     mere_root: []const u8 = "/mere",
+    // Run the command in its own network namespace, which has only a loopback
+    // interface. Outbound connections fail with ENETUNREACH. Build mode only.
+    no_network: bool = false,
 };
 
 pub const OutputHandler = struct {
@@ -207,6 +210,7 @@ pub const EnvError = Std.OutOfMemory || Std.FileSystem || Std.PermissionDenied |
     ExecError,
     UidMapError,
     GidMapError,
+    NetworkSetupError, // loopback setup failed inside the isolated network namespace
     ForkError,
     MknodError,
 };
@@ -222,6 +226,10 @@ pub fn enterEnv(ctx: *Context, mode: EnvMode, opts: EnvOptions) EnvError!void {
 
     try createUserNamespace(ctx);
     try writeIdMappings(ctx, original_uid, original_gid, identity);
+    if (opts.no_network) {
+        try createNetworkNamespace(ctx);
+        try bringUpLoopback(ctx);
+    }
     try createMountNamespace(ctx);
     try createPidNamespace(ctx);
     try makeMountsPrivate();
@@ -495,6 +503,9 @@ fn validateInputs(opts: EnvOptions, mode: EnvMode) EnvError!void {
         }
     }
 
+    // A shell is interactive and `mere install` needs the network from inside it.
+    if (mode == .shell and opts.no_network) return EnvError.InvalidInput;
+
     if (mode == .build) {
         if (opts.workspace) |ws| {
             std.Io.Dir.accessAbsolute(path_mod.currentIo(), ws, .{}) catch |err| {
@@ -604,6 +615,35 @@ fn writeIdMappings(ctx: *Context, uid: linux.uid_t, gid: linux.gid_t, identity: 
         };
         try writeIdMapFile(ctx, "/proc/self/gid_map", id_map, EnvError.GidMapError);
     }
+}
+
+/// A new network namespace holds only a loopback interface, and it is down.
+/// Nothing outside the namespace is reachable from it.
+fn createNetworkNamespace(ctx: *Context) EnvError!void {
+    return unshareNamespace(ctx, linux.CLONE.NEWNET, "network namespace");
+}
+
+fn reportLoopbackFailure(ctx: *Context, operation: []const u8, errno_value: std.posix.E) EnvError {
+    return failNamespaceSetup(ctx, EnvError.NetworkSetupError, "lo", operation, std.enums.tagName(std.posix.E, errno_value) orelse "unknown errno", false);
+}
+
+/// Bring `lo` up so a phase can still talk to itself (test suites, build
+/// servers). The interface flags are per network namespace.
+fn bringUpLoopback(ctx: *Context) EnvError!void {
+    const sock_rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    const sock_errno = linux.errno(sock_rc);
+    if (sock_errno != .SUCCESS) return reportLoopbackFailure(ctx, "socket", sock_errno);
+    const sock: linux.fd_t = @intCast(sock_rc);
+    defer _ = linux.close(sock);
+
+    var req = std.mem.zeroes(linux.ifreq);
+    @memcpy(req.ifrn.name[0..2], "lo");
+
+    const get_errno = linux.errno(linux.ioctl(sock, linux.SIOCGIFFLAGS, @intFromPtr(&req)));
+    if (get_errno != .SUCCESS) return reportLoopbackFailure(ctx, "SIOCGIFFLAGS", get_errno);
+    req.ifru.flags.UP = true;
+    const set_errno = linux.errno(linux.ioctl(sock, linux.SIOCSIFFLAGS, @intFromPtr(&req)));
+    if (set_errno != .SUCCESS) return reportLoopbackFailure(ctx, "SIOCSIFFLAGS", set_errno);
 }
 
 fn createMountNamespace(ctx: *Context) EnvError!void {
@@ -1943,12 +1983,13 @@ test "EnvError covers all error cases" {
         EnvError.ExecError,
         EnvError.UidMapError,
         EnvError.GidMapError,
+        EnvError.NetworkSetupError,
         EnvError.ForkError,
         EnvError.MknodError,
     };
 
     // Just verify we can iterate through all error types
-    try std.testing.expectEqual(@as(usize, 28), all_errors.len);
+    try std.testing.expectEqual(@as(usize, 29), all_errors.len);
 }
 
 test "buildEnvBasePath uses explicit XDG runtime dir when provided" {

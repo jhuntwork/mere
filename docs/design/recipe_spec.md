@@ -123,6 +123,7 @@ The `recipe` node defines package metadata. All properties are specified as chil
 | `archs` | string(s) | ["x86_64"] | Supported architectures | `archs "aarch64" "x86_64"` |
 | `depends` | string(s) | [] | Build dependencies; repeatable entries may use `arch` to select a target architecture | `depends "make" "llvm"` |
 | `env` | properties | {} | Environment variables for all phases | `env CC="clang"` |
+| `needs-network` | boolean | false | The `prepare`, `build`, `check` and `install` phases need network access. Without it, `mere dev build --no-network` runs them with no network. Declare it for a recipe that downloads during a phase, and keep what it fetches pinned (for example `cargo build --locked`). | `needs-network true` |
 
 **Example:**
 

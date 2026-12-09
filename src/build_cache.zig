@@ -278,18 +278,22 @@ pub fn computePhaseStepKey(
     source_tree_hash: []const u8,
     profile_tree_hash: []const u8,
     ns_working_dir: []const u8,
+    network_denied: bool,
 ) CacheError![]const u8 {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     var out_buf: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
     const out = &out_buf.writer;
 
-    out.writeAll("phase-step-v1\n") catch return error.OutOfMemory;
+    // A result produced with network access must not be replayed for a run that
+    // denies it: the restored phase would hide a download the run cannot make.
+    out.writeAll("phase-step-v2\n") catch return error.OutOfMemory;
     out.print("phase={s}\n", .{phase_name}) catch return error.OutOfMemory;
     out.print("script={s}\n", .{script}) catch return error.OutOfMemory;
     out.print("source_tree={s}\n", .{source_tree_hash}) catch return error.OutOfMemory;
     out.print("profile_tree={s}\n", .{profile_tree_hash}) catch return error.OutOfMemory;
     out.print("working_dir={s}\n", .{ns_working_dir}) catch return error.OutOfMemory;
+    out.print("network={s}\n", .{if (network_denied) "deny" else "allow"}) catch return error.OutOfMemory;
     try appendKvList(out, "recipe_env", recipe_env);
     try appendKvList(out, "phase_env", phase_env);
 
@@ -1528,6 +1532,23 @@ fn computeSigningKeyHash(ctx: *mere.Context) CacheError![]const u8 {
     return hash.calculateFileHash(ctx, key_path) catch |err| {
         return mapHashError(err);
     };
+}
+
+test "computePhaseStepKey separates phases run with and without network access" {
+    const allocator = std.testing.allocator;
+    const args = .{ "build", "make", &[_]recipe.KV{}, &[_]recipe.KV{}, "src-hash", "profile-hash", "/work/build-src" };
+
+    const allowed = try @call(.auto, computePhaseStepKey, .{allocator} ++ args ++ .{false});
+    defer allocator.free(allowed);
+    const denied = try @call(.auto, computePhaseStepKey, .{allocator} ++ args ++ .{true});
+    defer allocator.free(denied);
+    const denied_again = try @call(.auto, computePhaseStepKey, .{allocator} ++ args ++ .{true});
+    defer allocator.free(denied_again);
+
+    // A phase restored from a run that had network access would hide a download
+    // that a no-network run cannot make.
+    try std.testing.expect(!std.mem.eql(u8, allowed, denied));
+    try std.testing.expectEqualStrings(denied, denied_again);
 }
 
 test "computePackageArchiveKey reports a missing signing key distinctly" {

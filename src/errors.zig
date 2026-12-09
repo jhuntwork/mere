@@ -322,6 +322,7 @@ pub fn getUserFriendlyMessage(err: anyerror) []const u8 {
         error.MknodError => "failed to create a device node in the namespace",
         error.UidMapError => "failed to set up the user namespace uid mapping",
         error.GidMapError => "failed to set up the user namespace gid mapping",
+        error.NetworkSetupError => "failed to set up the isolated network namespace",
 
         // Convert module errors
         error.PkginfoNotFound => ".PKGINFO file not found in package",

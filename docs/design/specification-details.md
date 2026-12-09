@@ -1531,6 +1531,7 @@ The process environment MUST be re-established for each phase. Shell process sta
 
 - `mere dev build <recipe>` executes a build in a fresh scratch workspace.
 - `mere dev build --no-cache <recipe>` MUST skip build-cache reads for that run while still writing newly produced cache artifacts.
+- `mere dev build --no-network <recipe>` MUST run the `prepare`, `build`, `check` and `install` phases of a recipe without network access (§14.1.0), unless the recipe sets `needs-network true`.
 
 **Build outputs and lifecycle**:
 
@@ -1557,6 +1558,14 @@ Session directories are created under `$XDG_RUNTIME_DIR/mere-env/<session-id>/`,
 The session base directory (`mere-env` / `mere-env-<uid>`) MUST be a directory owned by the invoking user with no group or other access. Mere creates it mode `0700` and, if it already exists, MUST verify ownership and mode before use — refusing to proceed rather than reusing a base that is a symlink, is owned by another user, or is group/world accessible. The base is uid-scoped rather than a single shared name because it lives in a world-writable parent: a shared name belongs to whichever user creates it first, which both locks other users out and lets that user choose where another user's session tree — including the overlayfs upperdir backing `/etc` inside `mere shell` — is stored.
 
 The mounts inside a session tree are private to its mount namespace and disappear when that namespace exits. The **directories do not**: they are reclaimed under the scratch ownership protocol (§4.3), not by namespace teardown.
+
+#### 14.1.0 Phase Network Isolation
+
+With `--no-network`, each `prepare`, `build`, `check` and `install` phase runs in its own network namespace, created after the user namespace. That namespace holds only a loopback interface, which Mere brings up so a phase can still talk to itself. Any other connection fails with `ENETUNREACH`. Source fetching, dependency realization, split staging and package archive creation run outside the phase namespaces and keep their network access. `mere shell` is never network isolated.
+
+A recipe that must download during a phase declares `needs-network true`; the declaration overrides `--no-network` for that recipe. The phase cache key (`phase-step-v2`) records whether network access was denied, so a phase restored from a run that had network access is never replayed for a run that denies it. When a phase fails with network access denied, Mere prints a hint naming `needs-network`.
+
+The flag makes phase network use visible and reviewable. It does not show that what a declared recipe fetches is pinned.
 
 #### 14.1.1 Build Workspace Root
 
