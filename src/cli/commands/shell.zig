@@ -204,6 +204,12 @@ fn buildProfileFromFile(ctx: *mere.Context, file_path: []const u8) ![]const u8 {
     defer ctx.allocator.free(root_path);
 
     std.Io.Dir.accessAbsolute(io, root_path, .{}) catch {
+        // The shell's stdout belongs to the command it runs: report the
+        // build on stderr so `mere shell profile.kdl -- cmd` prints only
+        // what cmd prints.
+        ctx.routeOutputToStderr(true);
+        defer ctx.routeOutputToStderr(false);
+
         const segments = [_]mere.ui.Segment{
             .{ .text = "building shell profile from ", .kind = .normal },
             .{ .text = file_path, .kind = .detail },
