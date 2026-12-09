@@ -7,6 +7,7 @@
 ///
 /// If the init system changes, this module is replaced.
 const std = @import("std");
+const builtin = @import("builtin");
 const path_mod = @import("path.zig");
 
 fn io() std.Io {
@@ -315,14 +316,33 @@ fn succeeds(allocator: std.mem.Allocator, argv: []const []const u8) !bool {
 
 // ── Helpers ───────────────────────────────────────────────────────
 
+/// What `report` wrote in a test build. Tests never write these messages to
+/// the process's stderr: when any test fails, the Zig build runner prints all
+/// of the test binary's stderr beside the failure, and an expected
+/// "dinitctl reload failed" there reads like the cause. A test that expects a
+/// report checks it here with `expectReports`.
+var test_reports: [4096]u8 = undefined;
+var test_reports_len: usize = 0;
+
+/// Tell the person running mere that a dinitctl step failed, on stderr.
+fn report(comptime fmt: []const u8, args: anytype) void {
+    if (builtin.is_test) {
+        var writer: std.Io.Writer = .fixed(test_reports[test_reports_len..]);
+        writer.print(fmt, args) catch {};
+        test_reports_len += writer.end;
+        return;
+    }
+    var buf: [256]u8 = undefined;
+    var writer = std.Io.File.stderr().writer(io(), &buf);
+    writer.interface.print(fmt, args) catch {};
+    writer.interface.flush() catch {};
+}
+
 /// Like `exec`, but names the failing step so a refused reload is not
 /// mistaken for a failed start.
 fn execStep(allocator: std.mem.Allocator, step: []const u8, argv: []const []const u8) !void {
     exec(allocator, argv) catch |err| {
-        var buf: [256]u8 = undefined;
-        var writer = std.Io.File.stderr().writer(io(), &buf);
-        writer.interface.print("dinitctl {s} failed for '{s}'\n", .{ step, argv[argv.len - 1] }) catch {};
-        writer.interface.flush() catch {};
+        report("dinitctl {s} failed for '{s}'\n", .{ step, argv[argv.len - 1] });
         return err;
     };
 }
@@ -332,13 +352,7 @@ fn exec(allocator: std.mem.Allocator, argv: []const []const u8) !void {
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
     if (result.term != .exited or result.term.exited != 0) {
-        if (result.stderr.len > 0) {
-            const stderr = std.Io.File.stderr();
-            var buf: [4096]u8 = undefined;
-            var writer = stderr.writer(io(), &buf);
-            writer.interface.writeAll(result.stderr) catch {};
-            writer.interface.flush() catch {};
-        }
+        if (result.stderr.len > 0) report("{s}", .{result.stderr});
         return error.ProcessFailed;
     }
 }
@@ -431,6 +445,11 @@ fn resetRecording() void {
     recorded.clearAndFree(std.testing.allocator);
     canned_status = "";
     canned_failures = &.{};
+    test_reports_len = 0;
+}
+
+fn expectReports(expected: []const u8) !void {
+    try std.testing.expectEqualStrings(expected, test_reports[0..test_reports_len]);
 }
 
 fn expectCalls(expected: []const []const u8) !void {
@@ -489,6 +508,8 @@ test "boot intent start stops before starting when the reload is refused" {
     canned_failures = &.{"dinitctl reload"};
     try std.testing.expectError(error.ProcessFailed, startService(std.testing.allocator, "worker"));
     try expectCalls(&.{ "dinitctl status worker", "dinitctl reload worker" });
+    // dinitctl's own message, then which step it came from.
+    try expectReports("refused\ndinitctl reload failed for 'worker'\n");
 }
 
 test "boot intent restart reloads then restarts and stops if the reload fails" {
@@ -498,11 +519,13 @@ test "boot intent restart reloads then restarts and stops if the reload fails" {
     resetRecording();
     try restartService(std.testing.allocator, "worker");
     try expectCalls(&.{ "dinitctl reload worker", "dinitctl restart worker" });
+    try expectReports("");
 
     resetRecording();
     canned_failures = &.{"dinitctl reload"};
     try std.testing.expectError(error.ProcessFailed, restartService(std.testing.allocator, "worker"));
     try expectCalls(&.{"dinitctl reload worker"});
+    try expectReports("refused\ndinitctl reload failed for 'worker'\n");
 }
 
 test "boot intent template ownership matches instances only of a template" {
