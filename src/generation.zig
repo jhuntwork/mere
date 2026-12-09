@@ -387,9 +387,8 @@ pub const GenerationManifest = struct {
         }.lessThan);
 
         for (sorted) |pkg| {
-            try append(buffer, a, "    package \"");
-            try append(buffer, a, pkg.name);
-            try append(buffer, a, "\"");
+            try append(buffer, a, "    package ");
+            try appendKdlString(buffer, a, pkg.name);
 
             const props = a.print(" version=\"{s}\" release={d} content-hash=\"{s}\" requested=#{s}", .{
                 pkg.version,
@@ -400,9 +399,8 @@ pub const GenerationManifest = struct {
             defer a.free(props);
             try append(buffer, a, props);
             if (pkg.constraint_expr) |constraint| {
-                try append(buffer, a, " constraint=\"");
-                try append(buffer, a, constraint);
-                try append(buffer, a, "\"");
+                try append(buffer, a, " constraint=");
+                try appendKdlString(buffer, a, constraint);
             }
             try append(buffer, a, "\n");
         }
@@ -515,6 +513,30 @@ pub const GenerationManifest = struct {
 
 /// Read a profile.kdl file from disk and return package specifications.
 /// Returns owned PackageSpec slice — caller must deinit each spec and free the slice.
+/// Append `value` as a quoted KDL string, escaping what KDL requires so a
+/// name or constraint can never end the string or add properties.
+fn appendKdlString(buffer: *std.ArrayList(u8), a: std.mem.Allocator, value: []const u8) GenerationError!void {
+    buffer.append(a, '"') catch return GenerationError.OutOfMemory;
+    for (value) |c| {
+        const escaped: ?[]const u8 = switch (c) {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            else => null,
+        };
+        if (escaped) |e| {
+            buffer.appendSlice(a, e) catch return GenerationError.OutOfMemory;
+        } else if (c < 0x20 or c == 0x7f) {
+            buffer.print(a, "\\u{{{x}}}", .{c}) catch return GenerationError.OutOfMemory;
+        } else {
+            buffer.append(a, c) catch return GenerationError.OutOfMemory;
+        }
+    }
+    buffer.append(a, '"') catch return GenerationError.OutOfMemory;
+}
+
 pub fn readProfilePackageSpecs(allocator: std.mem.Allocator, file_path: []const u8) GenerationError![]PackageSpec {
     const io = path_mod.currentIo();
     var file = path_mod.openExistingFile(file_path) catch return GenerationError.FileSystem;
@@ -1564,4 +1586,21 @@ test "getNextGenerationNumber handles gaps in sequence" {
     // Next should be 6 (max(1,5) + 1), not 2 (gap-filling)
     const next = try getNextGenerationNumber(profile_dir);
     try std.testing.expectEqual(@as(u32, 6), next);
+}
+
+test "encodeLock escapes names and constraints so they read back unchanged" {
+    const allocator = std.testing.allocator;
+    var manifest = GenerationManifest.init(allocator, 1);
+    defer manifest.deinit();
+    try manifest.addPackageWithIntent("we\"ird\\name", "1.0", 1, "x86_64", "/mere/store/abc-weird", "abc", true, ">=1\" injected=\"x\n");
+    const encoded = try manifest.encodeLock(allocator);
+    defer allocator.free(encoded);
+    const specs = try parseProfilePackageSpecs(allocator, encoded);
+    defer {
+        for (specs) |*spec| @constCast(spec).deinit(allocator);
+        allocator.free(specs);
+    }
+    try std.testing.expectEqual(@as(usize, 1), specs.len);
+    try std.testing.expectEqualStrings("we\"ird\\name", specs[0].name);
+    try std.testing.expectEqualStrings(">=1\" injected=\"x\n", specs[0].constraint_expr.?);
 }

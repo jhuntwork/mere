@@ -653,11 +653,30 @@ pub fn handleLock(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
 }
 
 fn performLock(ctx: *mere.Context, file_path: []const u8, mode: mere.install.LockMode) !types.CommandResult {
-    const specs = try generation_mod.readProfilePackageSpecs(ctx.allocator, file_path);
+    const io = path.currentIo();
+    const cwd = std.Io.Dir.cwd();
+    // Write through a symlink to the file it names, so a profile.kdl linked
+    // from elsewhere is updated rather than replaced by a copy.
+    const target = cwd.realPathFileAlloc(io, file_path, ctx.allocator) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return ctx.fail(error.InvalidInput, file_path, "the profile file could not be found or opened");
+    };
+    defer ctx.allocator.free(target);
+    const original = readWholeFile(ctx, target) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return ctx.fail(error.InvalidInput, file_path, "the profile file could not be read");
+    };
+    defer ctx.allocator.free(original);
+
+    const specs = generation_mod.parseProfilePackageSpecs(ctx.allocator, original) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return ctx.fail(error.InvalidInput, file_path, "the profile file is not a valid profile.kdl");
+    };
     defer {
         for (specs) |*s| @constCast(s).deinit(ctx.allocator);
         ctx.allocator.free(specs);
     }
+    if (specs.len == 0) return ctx.fail(error.InvalidInput, file_path, "the profile file names no packages");
 
     _ = try ctx.getConfig();
     var http_client = try mere.download.HttpTransferClient.init(ctx, command.user_agent);
@@ -667,7 +686,7 @@ fn performLock(ctx: *mere.Context, file_path: []const u8, mode: mere.install.Loc
     defer manifest.deinit();
     const encoded = try manifest.encodeLock(ctx.allocator);
     defer ctx.allocator.free(encoded);
-    try writeFileAtomically(ctx, file_path, encoded);
+    try replaceFile(ctx, file_path, target, original, encoded);
 
     const count = try std.fmt.allocPrint(ctx.allocator, "{d}", .{manifest.packages.items.len});
     defer ctx.allocator.free(count);
@@ -683,23 +702,59 @@ fn performLock(ctx: *mere.Context, file_path: []const u8, mode: mere.install.Loc
     return types.CommandResult.createSuccessSegments(ctx.allocator, &segments);
 }
 
-/// Replace `file_path` with `bytes` by writing a sibling temporary file and
-/// renaming it over the original, so a reader never sees a partial file.
-fn writeFileAtomically(ctx: *mere.Context, file_path: []const u8, bytes: []const u8) !void {
+fn readWholeFile(ctx: *mere.Context, absolute_path: []const u8) ![]u8 {
     const io = path.currentIo();
+    var file = try std.Io.Dir.openFileAbsolute(io, absolute_path, .{});
+    defer file.close(io);
+    const stat = try file.stat(io);
+    const content = try ctx.allocator.alloc(u8, @intCast(stat.size));
+    errdefer ctx.allocator.free(content);
+    if (try file.readPositionalAll(io, content, 0) != stat.size) return error.FileChanged;
+    return content;
+}
+
+/// Replace the file at `target` (absolute, symlinks resolved) with `bytes`
+/// so that, even across a crash, it holds either the old or the new content:
+/// write a sibling temporary file with the original's permissions, sync it,
+/// rename it over the original and sync the directory. If the file no longer
+/// holds `original`, someone edited it while it was being resolved, and it is
+/// left alone.
+pub fn replaceFile(ctx: *mere.Context, file_path: []const u8, target: []const u8, original: []const u8, bytes: []const u8) !void {
+    const io = path.currentIo();
+    const dir_path = std.fs.path.dirname(target) orelse "/";
+    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    const base = std.fs.path.basename(target);
+
+    const permissions = blk: {
+        var file = try dir.openFile(io, base, .{});
+        defer file.close(io);
+        break :blk (try file.stat(io)).permissions;
+    };
+
     var nonce: [8]u8 = undefined;
     io.random(&nonce);
-    const tmp_path = try std.fmt.allocPrint(ctx.allocator, "{s}.lock-{x}", .{ file_path, nonce });
-    defer ctx.allocator.free(tmp_path);
-    const cwd = std.Io.Dir.cwd();
+    const tmp_name = try std.fmt.allocPrint(ctx.allocator, ".{s}.lock-{x}", .{ base, nonce });
+    defer ctx.allocator.free(tmp_name);
     {
-        var file = try cwd.createFile(io, tmp_path, .{ .exclusive = true });
+        var file = try dir.createFile(io, tmp_name, .{ .exclusive = true });
         defer file.close(io);
-        errdefer ctx.ignore(cwd.deleteFile(io, tmp_path), "removing a partial lock file");
+        errdefer ctx.ignore(dir.deleteFile(io, tmp_name), "removing a partial lock file");
         try file.writeStreamingAll(io, bytes);
+        try file.setPermissions(io, permissions);
+        try file.sync(io);
     }
-    errdefer ctx.ignore(cwd.deleteFile(io, tmp_path), "removing an unused lock file");
-    try std.Io.Dir.rename(cwd, tmp_path, cwd, file_path, io);
+    errdefer ctx.ignore(dir.deleteFile(io, tmp_name), "removing an unused lock file");
+
+    const current = try readWholeFile(ctx, target);
+    defer ctx.allocator.free(current);
+    if (!std.mem.eql(u8, current, original)) {
+        return ctx.fail(error.InvalidInput, file_path, "the profile file changed while it was being locked; it was left as it is, run the command again");
+    }
+
+    try std.Io.Dir.rename(dir, tmp_name, dir, base, io);
+    const dir_file = std.Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+    try dir_file.sync(io);
 }
 
 /// Create the profile command with its subcommands
