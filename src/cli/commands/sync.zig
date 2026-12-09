@@ -63,11 +63,29 @@ fn handleSync(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types
     if (failures > 0) {
         return .{
             .success = false,
-            .exit_code = 1,
+            .exit_code = failureClass(sync_result.outcomes.items).exitCode(),
             .message = try ctx.allocator.print("repository synchronization failed for {d} requested source(s)", .{failures}),
         };
     }
     return .{ .success = true };
+}
+
+/// The exit class shared by every failed source, or `failed` when they
+/// differ: a script can retry a sync that failed only on the network, and
+/// must not retry one that failed a signature check.
+fn failureClass(outcomes: anytype) mere.errors.ExitClass {
+    var shared: ?mere.errors.ExitClass = null;
+    for (outcomes) |outcome| {
+        const class: mere.errors.ExitClass = switch (outcome.status) {
+            .ready => continue,
+            .failed => mere.errors.Code.of(outcome.failure.?).class(),
+            .not_found => .usage,
+        };
+        if (shared) |previous| {
+            if (previous != class) return .failed;
+        } else shared = class;
+    }
+    return shared orelse .failed;
 }
 
 pub fn createCommand(allocator: std.mem.Allocator) !*command.Command {
