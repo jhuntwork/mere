@@ -338,15 +338,15 @@ pub const GenerationManifest = struct {
         }
 
         if (self.notes) |notes| {
-            const line = a.print("    notes \"{s}\"\n", .{notes}) catch return GenerationError.OutOfMemory;
-            defer a.free(line);
-            try append(&buffer, a, line);
+            try append(&buffer, a, "    notes ");
+            try appendKdlString(&buffer, a, notes);
+            try append(&buffer, a, "\n");
         }
 
         if (self.selected_profile) |prof| {
-            const line = a.print("    profile-name \"{s}\"\n", .{prof}) catch return GenerationError.OutOfMemory;
-            defer a.free(line);
-            try append(&buffer, a, line);
+            try append(&buffer, a, "    profile-name ");
+            try appendKdlString(&buffer, a, prof);
+            try append(&buffer, a, "\n");
         }
 
         try self.encodePackages(&buffer, a);
@@ -390,14 +390,13 @@ pub const GenerationManifest = struct {
             try append(buffer, a, "    package ");
             try appendKdlString(buffer, a, pkg.name);
 
-            const props = a.print(" version=\"{s}\" release={d} content-hash=\"{s}\" requested=#{s}", .{
-                pkg.version,
-                pkg.release,
-                pkg.content_hash,
-                if (pkg.requested) "true" else "false",
-            }) catch return GenerationError.OutOfMemory;
-            defer a.free(props);
-            try append(buffer, a, props);
+            try append(buffer, a, " version=");
+            try appendKdlString(buffer, a, pkg.version);
+            const release = a.print(" release={d} content-hash=", .{pkg.release}) catch return GenerationError.OutOfMemory;
+            defer a.free(release);
+            try append(buffer, a, release);
+            try appendKdlString(buffer, a, pkg.content_hash);
+            try append(buffer, a, if (pkg.requested) " requested=#true" else " requested=#false");
             if (pkg.constraint_expr) |constraint| {
                 try append(buffer, a, " constraint=");
                 try appendKdlString(buffer, a, constraint);
@@ -511,10 +510,8 @@ pub const GenerationManifest = struct {
     }
 };
 
-/// Read a profile.kdl file from disk and return package specifications.
-/// Returns owned PackageSpec slice — caller must deinit each spec and free the slice.
 /// Append `value` as a quoted KDL string, escaping what KDL requires so a
-/// name or constraint can never end the string or add properties.
+/// value can never end the string or add properties.
 fn appendKdlString(buffer: *std.ArrayList(u8), a: std.mem.Allocator, value: []const u8) GenerationError!void {
     buffer.append(a, '"') catch return GenerationError.OutOfMemory;
     for (value) |c| {
@@ -537,6 +534,8 @@ fn appendKdlString(buffer: *std.ArrayList(u8), a: std.mem.Allocator, value: []co
     buffer.append(a, '"') catch return GenerationError.OutOfMemory;
 }
 
+/// Read a profile.kdl file from disk and return package specifications.
+/// Returns owned PackageSpec slice — caller must deinit each spec and free the slice.
 pub fn readProfilePackageSpecs(allocator: std.mem.Allocator, file_path: []const u8) GenerationError![]PackageSpec {
     const io = path_mod.currentIo();
     var file = path_mod.openExistingFile(file_path) catch return GenerationError.FileSystem;

@@ -907,6 +907,31 @@ fn collectCandidates(
     return candidates;
 }
 
+/// The content-hash locks a candidate must satisfy: the requirement's own
+/// lock, and any lock on the candidate's package name. The second matters
+/// when a dependency names a provision (a soname, say) that a locked package
+/// supplies: the requirement's name is not the locked one, but the package
+/// that would be selected is.
+const LockFilter = struct {
+    graph: *const DependencyGraph,
+    requirement_hash: ?[]const u8,
+
+    fn admits(self: LockFilter, candidate: Candidate) bool {
+        return self.rejection(candidate) == null;
+    }
+
+    /// Why the locks rule `candidate` out, or null if they admit it.
+    fn rejection(self: LockFilter, candidate: Candidate) ?[]const u8 {
+        if (self.requirement_hash) |hash| {
+            if (!std.mem.eql(u8, candidate.pkg.content_hash, hash)) return "not the requested content hash";
+        }
+        if (self.graph.lockedHash(candidate.pkg.name.?)) |hash| {
+            if (!std.mem.eql(u8, candidate.pkg.content_hash, hash)) return "the profile locks this package to a different artifact";
+        }
+        return null;
+    }
+};
+
 fn collectAndRankCandidates(
     ctx: *Context,
     pkg_name: []const u8,
@@ -914,6 +939,7 @@ fn collectAndRankCandidates(
     target_arch: []const u8,
     allocator: std.mem.Allocator,
     enforce_unique_top_rank: bool,
+    locks: ?LockFilter,
 ) ResolverError!std.ArrayList(Candidate) {
     var candidates = try collectCandidates(ctx, pkg_name, repocaches, target_arch, allocator);
     errdefer {
@@ -927,19 +953,29 @@ fn collectAndRankCandidates(
         return ctx.fail(ResolverError.PackageNotFound, pkg_name, null);
     }
 
-    // Sort candidates by version, release, and priority
+    // Sort candidates by version, release, and priority, with the ones the
+    // locks admit first: two artifacts of the same rank are ambiguous only
+    // if a lock does not already name one of them.
     const sort_ctx = struct {
         target_arch: []const u8,
+        locks: ?LockFilter,
 
         fn lessThan(ctx2: @This(), a: Candidate, b: Candidate) bool {
+            if (ctx2.locks) |filter| {
+                const a_admitted = filter.admits(a);
+                if (a_admitted != filter.admits(b)) return a_admitted;
+            }
             return compareCandidates(ctx2.target_arch, a, b);
         }
-    }{ .target_arch = target_arch };
+    }{ .target_arch = target_arch, .locks = locks };
     std.mem.sort(Candidate, candidates.items, sort_ctx, @TypeOf(sort_ctx).lessThan);
 
     if (enforce_unique_top_rank and candidates.items.len > 1) {
         var tied: usize = 1;
         while (tied < candidates.items.len) : (tied += 1) {
+            if (locks) |filter| {
+                if (!filter.admits(candidates.items[tied])) break;
+            }
             if (!sameRank(target_arch, candidates.items[0], candidates.items[tied])) break;
         }
         if (tied > 1) {
@@ -1280,6 +1316,7 @@ fn resolveRequirement(
     // top-level lock on the same name. Its own hash supersedes its version
     // constraint; a dependency's constraint must still hold for the lock.
     const locked_hash = requirement.content_hash orelse graph.lockedHash(requirement.name);
+    const locks = LockFilter{ .graph = graph, .requirement_hash = locked_hash };
     const constraint = if (requirement.content_hash == null) requirement.constraint_expr else null;
     const requirement_label = if (requirement.content_hash) |hash|
         allocator.print("{s}@{s}", .{ requirement.name, hash }) catch return ResolverError.OutOfMemory
@@ -1351,6 +1388,7 @@ fn resolveRequirement(
                     currentTargetArch(),
                     allocator,
                     false,
+                    null,
                 ) catch break :skip_preferred;
                 defer {
                     for (all_candidates.items) |*c| c.deinit();
@@ -1371,12 +1409,10 @@ fn resolveRequirement(
 
             // A content hash names the exact artifact and supersedes any
             // version constraint.
-            if (locked_hash) |hash| {
-                if (!std.mem.eql(u8, candidate.pkg.content_hash, hash)) {
-                    const reason = allocator.dupe(u8, "not the requested content hash") catch return ResolverError.OutOfMemory;
-                    try appendDecision(allocator, &decisions, candidate_label, reason);
-                    continue;
-                }
+            if (locks.rejection(candidate.*)) |why| {
+                const reason = allocator.dupe(u8, why) catch return ResolverError.OutOfMemory;
+                try appendDecision(allocator, &decisions, candidate_label, reason);
+                continue;
             }
             if (constraint) |expr| {
                 const matches = version_constraint.matchesConstraintExpr(
@@ -1417,6 +1453,7 @@ fn resolveRequirement(
         currentTargetArch(),
         allocator,
         maybe_pin == null,
+        locks,
     );
     defer {
         for (candidates.items) |*c| {
@@ -1432,12 +1469,10 @@ fn resolveRequirement(
 
         // A content hash names the exact artifact and supersedes any
         // version constraint.
-        if (locked_hash) |hash| {
-            if (!std.mem.eql(u8, candidate.pkg.content_hash, hash)) {
-                const reason = allocator.dupe(u8, "not the requested content hash") catch return ResolverError.OutOfMemory;
-                try appendDecision(allocator, &decisions, candidate_label, reason);
-                continue;
-            }
+        if (locks.rejection(candidate.*)) |why| {
+            const reason = allocator.dupe(u8, why) catch return ResolverError.OutOfMemory;
+            try appendDecision(allocator, &decisions, candidate_label, reason);
+            continue;
         }
         if (constraint) |expr| {
             const matches = version_constraint.matchesConstraintExpr(
@@ -2150,6 +2185,114 @@ test "resolve selects the exact artifact a content-hash requirement names" {
         ResolverError.UnsatisfiableDependencies,
         withRequirements(ctx, &missing, repocaches[0..], &.{}, allocator),
     );
+}
+
+/// Insert one artifact with an explicit content hash, optionally providing
+/// `provision` and depending on `dependency` with `constraint`.
+fn insertTestArtifact(
+    ctx: *Context,
+    repo: *RepoCache,
+    name: []const u8,
+    version: []const u8,
+    content_hash: []const u8,
+    provision: ?[]const u8,
+    dependency: ?[]const u8,
+    constraint: ?[]const u8,
+) !void {
+    var pkg = package.Package.init(ctx);
+    defer pkg.deinit();
+    pkg.name = try ctx.allocator.dupe(u8, name);
+    pkg.version = try ctx.allocator.dupe(u8, version);
+    pkg.release = 1;
+    pkg.arch = try ctx.allocator.dupe(u8, currentTargetArch());
+    pkg.signature = try ctx.allocator.dupe(u8, "sig");
+    pkg.content_hash = try ctx.allocator.dupe(u8, content_hash);
+    pkg.archive_hash = try ctx.allocator.dupe(u8, repeat("c", 64));
+    if (provision) |p| try pkg.addProvision(p, .elf_soname);
+    if (dependency) |d| try pkg.addDependencyWithConstraint(d, try package.DependencyType.fromString("elf-needed"), constraint);
+    _ = try repo.repository.?.db.insertPackageTransaction(&pkg, null);
+}
+
+test "a lock holds for dependencies that name the locked package or a provision it supplies" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const repo_url = try allocator.print("file://{s}/repo-lock-deps", .{test_env.path});
+    defer allocator.free(repo_url);
+    var repocache = try RepoCache.init(ctx, "repo-lock-deps", repo_url, &.{}, 100);
+    defer repocache.deinit();
+    try initTestRepository(&repocache);
+    var repocaches = [_]*RepoCache{&repocache};
+
+    try insertTestArtifact(ctx, &repocache, "L", "1.0.0", "hash-L-1", "libl.so.1", null, null);
+    try insertTestArtifact(ctx, &repocache, "L", "2.0.0", "hash-L-2", "libl.so.1", null, null);
+    // N needs L itself at 2.0; P needs the soname L provides, at 2.0.
+    try insertTestArtifact(ctx, &repocache, "N", "1.0.0", "hash-N-1", null, "L", ">=2.0.0");
+    try insertTestArtifact(ctx, &repocache, "P", "1.0.0", "hash-P-1", null, "libl.so.1", ">=2.0.0");
+
+    // With L locked to 1.0, neither dependency may add L 2.0 beside it.
+    const by_name = [_]Requirement{ .{ .name = "L", .content_hash = "hash-L-1" }, .{ .name = "N" } };
+    try std.testing.expectError(
+        ResolverError.UnsatisfiableDependencies,
+        withRequirements(ctx, &by_name, repocaches[0..], &.{}, allocator),
+    );
+    const by_provision = [_]Requirement{ .{ .name = "L", .content_hash = "hash-L-1" }, .{ .name = "P" } };
+    try std.testing.expectError(
+        ResolverError.UnsatisfiableDependencies,
+        withRequirements(ctx, &by_provision, repocaches[0..], &.{}, allocator),
+    );
+
+    // Unlocked, the same files resolve to L 2.0.
+    const unlocked = [_]Requirement{ .{ .name = "L" }, .{ .name = "P" } };
+    var result = try withRequirements(ctx, &unlocked, repocaches[0..], &.{}, allocator);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 2), result.packages.len);
+    for (result.packages) |resolved| {
+        if (std.mem.eql(u8, resolved.pkg.name.?, "L")) try std.testing.expectEqualStrings("2.0.0", resolved.pkg.version.?);
+    }
+}
+
+test "a lock chooses between equal artifacts from two repositories of the same priority" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const url_one = try allocator.print("file://{s}/repo-one", .{test_env.path});
+    defer allocator.free(url_one);
+    const url_two = try allocator.print("file://{s}/repo-two", .{test_env.path});
+    defer allocator.free(url_two);
+    var repo_one = try RepoCache.init(ctx, "repo-one", url_one, &.{}, 100);
+    defer repo_one.deinit();
+    var repo_two = try RepoCache.init(ctx, "repo-two", url_two, &.{}, 100);
+    defer repo_two.deinit();
+    try initTestRepository(&repo_one);
+    try initTestRepository(&repo_two);
+    try insertTestArtifact(ctx, &repo_one, "A", "1.0.0", "hash-A-one", null, null, null);
+    try insertTestArtifact(ctx, &repo_two, "A", "1.0.0", "hash-A-two", null, null, null);
+    var repocaches = [_]*RepoCache{ &repo_one, &repo_two };
+
+    // Without a lock the choice is ambiguous.
+    const loose = [_]Requirement{.{ .name = "A" }};
+    try std.testing.expectError(
+        ResolverError.ConflictingProvisions,
+        withRequirements(ctx, &loose, repocaches[0..], &.{}, allocator),
+    );
+
+    // A lock names one of them.
+    const locked = [_]Requirement{.{ .name = "A", .content_hash = "hash-A-two" }};
+    var result = try withRequirements(ctx, &locked, repocaches[0..], &.{}, allocator);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.packages.len);
+    try std.testing.expectEqualStrings("hash-A-two", result.packages[0].pkg.content_hash);
 }
 
 test "resolve prefers current selection when it is already the latest" {

@@ -5769,6 +5769,20 @@ pub const test_support = struct {
         }
     };
 
+    /// The version and content hash a named profile's current state selects
+    /// for `name`, or null if it selects none. Both are owned by the caller.
+    pub fn profileSelection(ctx: *Context, profile_name: []const u8, name: []const u8) !?struct { version: []u8, content_hash: []u8 } {
+        var state = (try loadProfileState(ctx, profile_name)) orelse return null;
+        defer state.deinit();
+        for (state.packages.items) |pkg| {
+            if (!std.mem.eql(u8, pkg.name, name)) continue;
+            const version = try ctx.allocator.dupe(u8, pkg.version);
+            errdefer ctx.allocator.free(version);
+            return .{ .version = version, .content_hash = try ctx.allocator.dupe(u8, pkg.content_hash) };
+        }
+        return null;
+    }
+
     /// Everything under `<root>/mere`: the store, profiles and generations,
     /// `current` selections, GC roots, and caches. Each entry records its kind,
     /// mode, size, and modification time, plus the content digest of files and
