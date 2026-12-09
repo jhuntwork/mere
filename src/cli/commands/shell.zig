@@ -173,7 +173,7 @@ fn resolveProfileName(ctx: *mere.Context, args: *const types.ParsedArgs) ![]cons
     return buildProfileFromFile(ctx, "profile.kdl");
 }
 
-fn buildProfileFromFile(ctx: *mere.Context, file_path: []const u8) ![]const u8 {
+pub fn buildProfileFromFile(ctx: *mere.Context, file_path: []const u8) ![]const u8 {
     const io = path.currentIo();
 
     // Read file once — used for both parsing and hashing
@@ -203,12 +203,10 @@ fn buildProfileFromFile(ctx: *mere.Context, file_path: []const u8) ![]const u8 {
     defer ctx.allocator.free(root_path);
     const realized = if (std.Io.Dir.accessAbsolute(io, root_path, .{})) |_| true else |_| false;
 
-    // A requested entry without a content hash tracks the repository, so a
-    // realized shell is refreshed for it. A fully locked file names exact
-    // artifacts and its realized shell is reused as is.
-    const unlocked = try unlockedPackages(ctx.allocator, specs);
-    defer ctx.allocator.free(unlocked);
-    if (realized and unlocked.len == 0) return profile_name;
+    // An entry without a content hash tracks the repository, so a realized
+    // shell is refreshed for it. A fully locked file names exact artifacts
+    // and its realized shell is reused as is.
+    if (realized and !hasUnlockedEntry(specs)) return profile_name;
 
     // The shell's stdout belongs to the command it runs: report the build
     // on stderr so `mere shell profile.kdl -- cmd` prints only what cmd
@@ -230,12 +228,18 @@ fn buildProfileFromFile(ctx: *mere.Context, file_path: []const u8) ![]const u8 {
     // for example offline: say so and enter the shell built earlier.
     refreshShell(ctx, specs, profile_name) catch |err| {
         if (err == error.OutOfMemory) return err;
+        // Say why, with the record the failure left (which repository,
+        // which file), then drop the record: the command goes on and must
+        // not report it if something later fails.
+        const reason = try failureText(ctx, err);
+        defer ctx.allocator.free(reason);
+        ctx.diagnostic_context = null;
         const segments = [_]mere.ui.Segment{
             .{ .text = "could not refresh the shell for ", .kind = .normal },
             .{ .text = file_path, .kind = .detail },
-            .{ .text = " (", .kind = .normal },
-            .{ .text = @errorName(err), .kind = .detail },
-            .{ .text = "); using the shell built earlier", .kind = .normal },
+            .{ .text = ": ", .kind = .normal },
+            .{ .text = reason, .kind = .detail },
+            .{ .text = "; using the shell built earlier", .kind = .normal },
         };
         emit.logSegmentsSeverity(ctx, .shell, .warn, &segments);
     };
@@ -252,28 +256,38 @@ fn refreshShell(ctx: *mere.Context, specs: []const mere.generation.PackageSpec, 
 
 /// Names of the requested entries that have no content hash. The returned
 /// slice borrows the names from `specs`.
-fn unlockedPackages(allocator: std.mem.Allocator, specs: []const mere.generation.PackageSpec) ![]const []const u8 {
-    var names: std.ArrayList([]const u8) = .empty;
-    errdefer names.deinit(allocator);
+/// Whether any entry, requested or not, has no content hash and so tracks
+/// the repository.
+fn hasUnlockedEntry(specs: []const mere.generation.PackageSpec) bool {
     for (specs) |spec| {
-        if (spec.requested and spec.content_hash == null) try names.append(allocator, spec.name);
+        if (spec.content_hash == null) return true;
     }
-    return names.toOwnedSlice(allocator);
+    return false;
 }
 
-test "only requested entries without a content hash are unlocked" {
-    const specs = [_]mere.generation.PackageSpec{
-        .{ .name = "zig" },
-        .{ .name = "make", .version = "4.4.1", .constraint_expr = "==4.4.1" },
+/// The failure as the command boundary would describe it: the user-facing
+/// message with the subject and details its record holds.
+fn failureText(ctx: *mere.Context, err: anyerror) ![]const u8 {
+    const message = mere.errors.getUserFriendlyMessage(err);
+    if (ctx.diagnostic_context) |record| {
+        if (record.explains(err)) return record.toErrorContext().formatWithMessage(ctx.allocator, message);
+    }
+    return ctx.allocator.dupe(u8, message);
+}
+
+test "a file is fully locked only when every entry, requested or not, has a content hash" {
+    const locked = [_]mere.generation.PackageSpec{
         .{ .name = "busybox", .version = "1.37.0", .release = 12, .content_hash = "aaaa" },
         .{ .name = "zlib", .content_hash = "bbbb", .requested = false },
+    };
+    try std.testing.expect(!hasUnlockedEntry(&locked));
+    const loose_dependency = [_]mere.generation.PackageSpec{
+        .{ .name = "busybox", .content_hash = "aaaa" },
         .{ .name = "musl", .requested = false },
     };
-    const names = try unlockedPackages(std.testing.allocator, &specs);
-    defer std.testing.allocator.free(names);
-    try std.testing.expectEqual(@as(usize, 2), names.len);
-    try std.testing.expectEqualStrings("zig", names[0]);
-    try std.testing.expectEqualStrings("make", names[1]);
+    try std.testing.expect(hasUnlockedEntry(&loose_dependency));
+    const pinned_version = [_]mere.generation.PackageSpec{.{ .name = "make", .version = "4.4.1", .constraint_expr = "==4.4.1" }};
+    try std.testing.expect(hasUnlockedEntry(&pinned_version));
 }
 
 fn resolveProfileRoot(allocator: std.mem.Allocator, root_path: []const u8, profile_name: []const u8) ![]const u8 {
