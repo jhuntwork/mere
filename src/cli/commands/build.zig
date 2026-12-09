@@ -21,6 +21,12 @@ const build_meta = command.CommandMeta{
             .description = "Disable build cache reads for this run; fresh results still update cache",
             .flag_type = .bool,
         },
+        .{
+            .name = "no-network",
+            .short = null,
+            .description = "Run the prepare, build, check and install phases without network access, unless the recipe sets needs-network",
+            .flag_type = .bool,
+        },
     },
 };
 
@@ -31,6 +37,7 @@ fn handleBuild(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!type
     }
     const recipe_path = args.positional[0];
     const cache = !args.getBool("no-cache");
+    const no_network = args.getBool("no-network");
 
     // Validate user-supplied path at CLI boundary
     if (!path.isValidInputPath(recipe_path)) {
@@ -104,6 +111,7 @@ fn handleBuild(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!type
     request.recipe_dir = recipe_dir;
     request.download_client = client;
     request.cache = cache;
+    request.no_network = no_network;
 
     var result = build.executeBuild(ctx, request) catch |err| {
         // Use existing diagnostic context; only add fallback if empty.

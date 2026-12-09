@@ -193,6 +193,7 @@ pub const RestoreRequest = union(enum) {
         source_tree_hash: []const u8,
         profile_tree_hash: []const u8,
         ns_working_dir: []const u8,
+        network_denied: bool,
         phase_output_dir: []const u8,
     },
     split_stage: struct {
@@ -250,6 +251,7 @@ pub const PersistRequest = union(enum) {
         source_tree_hash: []const u8,
         profile_tree_hash: []const u8,
         ns_working_dir: []const u8,
+        network_denied: bool,
         phase_output_dir: []const u8,
     },
     split_stage: struct {
@@ -372,6 +374,7 @@ pub fn restorePhaseOutputRequest(
     source_tree_hash: []const u8,
     profile_tree_hash: []const u8,
     ns_working_dir: []const u8,
+    network_denied: bool,
     phase_output_dir: []const u8,
 ) RestoreRequest {
     return .{
@@ -384,6 +387,7 @@ pub fn restorePhaseOutputRequest(
             .source_tree_hash = source_tree_hash,
             .profile_tree_hash = profile_tree_hash,
             .ns_working_dir = ns_working_dir,
+            .network_denied = network_denied,
             .phase_output_dir = phase_output_dir,
         },
     };
@@ -397,6 +401,7 @@ pub fn persistPhaseOutputRequest(
     source_tree_hash: []const u8,
     profile_tree_hash: []const u8,
     ns_working_dir: []const u8,
+    network_denied: bool,
     phase_output_dir: []const u8,
 ) PersistRequest {
     return .{
@@ -408,6 +413,7 @@ pub fn persistPhaseOutputRequest(
             .source_tree_hash = source_tree_hash,
             .profile_tree_hash = profile_tree_hash,
             .ns_working_dir = ns_working_dir,
+            .network_denied = network_denied,
             .phase_output_dir = phase_output_dir,
         },
     };
@@ -582,7 +588,7 @@ pub fn restore(
             RestoreResult{ .node = node }
         else
             null,
-        .phase_output => |req| if (try restorePhaseOutput(allocator, ctx, req.cache, req.phase_name, req.phase_script, req.global_env, req.phase_env, req.source_tree_hash, req.profile_tree_hash, req.ns_working_dir, req.phase_output_dir)) |node|
+        .phase_output => |req| if (try restorePhaseOutput(allocator, ctx, req.cache, req.phase_name, req.phase_script, req.global_env, req.phase_env, req.source_tree_hash, req.profile_tree_hash, req.ns_working_dir, req.network_denied, req.phase_output_dir)) |node|
             RestoreResult{ .node = node }
         else
             null,
@@ -612,7 +618,7 @@ pub fn persist(
         .source_fetch => |req| persistFetchedSources(allocator, ctx, req.recipe_dir, req.parsed_recipe, req.workspace_sources_dir),
         .source_unpack => |req| persistUnpackedSources(allocator, ctx, req.recipe_dir, req.parsed_recipe, req.workspace_src_dir, req.actual_src_dir),
         .profile_tree => |req| persistProfileTree(allocator, ctx, req.parsed_recipe, req.cfg, req.profile_root, req.resolved_deps),
-        .phase_output => |req| persistPhaseOutput(allocator, ctx, req.phase_name, req.phase_script, req.global_env, req.phase_env, req.source_tree_hash, req.profile_tree_hash, req.ns_working_dir, req.phase_output_dir),
+        .phase_output => |req| persistPhaseOutput(allocator, ctx, req.phase_name, req.phase_script, req.global_env, req.phase_env, req.source_tree_hash, req.profile_tree_hash, req.ns_working_dir, req.network_denied, req.phase_output_dir),
         .split_stage => |req| persistSplitStage(allocator, ctx, req.parsed_recipe, req.destdir, req.recipe_root, req.staged_packages),
         .package_archive => |req| {
             const key_hex = try packageArchiveKey(allocator, ctx, req.parsed_recipe, req.artifact, req.staging_dir, req.injected_dependencies);
@@ -857,11 +863,12 @@ fn restorePhaseOutput(
     source_tree_hash: []const u8,
     profile_tree_hash: []const u8,
     ns_working_dir: []const u8,
+    network_denied: bool,
     phase_output_dir: []const u8,
 ) build_cache.CacheError!?SolvedNodeOutput {
     if (!cache) return null;
 
-    const key_hex = try phaseOutputKey(allocator, phase_name, phase_script, global_env, phase_env, source_tree_hash, profile_tree_hash, ns_working_dir);
+    const key_hex = try phaseOutputKey(allocator, phase_name, phase_script, global_env, phase_env, source_tree_hash, profile_tree_hash, ns_working_dir, network_denied);
     errdefer allocator.free(key_hex);
 
     var restored = try build_cache.restoreDirectoryForKey(allocator, ctx, .phase_run, key_hex, phase_output_dir);
@@ -891,9 +898,10 @@ fn persistPhaseOutput(
     source_tree_hash: []const u8,
     profile_tree_hash: []const u8,
     ns_working_dir: []const u8,
+    network_denied: bool,
     phase_output_dir: []const u8,
 ) build_cache.CacheError!SolvedNodeOutput {
-    const key_hex = try phaseOutputKey(allocator, phase_name, phase_script, global_env, phase_env, source_tree_hash, profile_tree_hash, ns_working_dir);
+    const key_hex = try phaseOutputKey(allocator, phase_name, phase_script, global_env, phase_env, source_tree_hash, profile_tree_hash, ns_working_dir, network_denied);
     errdefer allocator.free(key_hex);
 
     var stored = try build_cache.storeDirectoryForKey(allocator, ctx, .phase_run, key_hex, phase_output_dir, null);
@@ -1078,6 +1086,7 @@ fn phaseOutputKey(
     source_tree_hash: []const u8,
     profile_tree_hash: []const u8,
     ns_working_dir: []const u8,
+    network_denied: bool,
 ) build_cache.CacheError![]const u8 {
     return build_cache.computePhaseStepKey(
         allocator,
@@ -1088,6 +1097,7 @@ fn phaseOutputKey(
         source_tree_hash,
         profile_tree_hash,
         ns_working_dir,
+        network_denied,
     );
 }
 

@@ -507,6 +507,8 @@ pub const BuildExecutionState = struct {
     recipe_dir: []const u8,
     download_client: ?download.TransferClient,
     cache: bool,
+    /// Deny network access to the build phases of recipes that do not set needs-network.
+    no_network: bool,
     cache_dir: ?[]const u8,
     progress_cb: ?*ProgressCallback,
     failure_policy: FailurePolicy,
@@ -537,6 +539,7 @@ pub const BuildExecutionState = struct {
             .recipe_dir = request.recipe_dir,
             .download_client = request.download_client,
             .cache = request.cache,
+            .no_network = request.no_network,
             .cache_dir = request.cache_dir,
             .progress_cb = request.progress_callback,
             .failure_policy = request.failure_policy,
@@ -673,6 +676,7 @@ pub const BuildRequest = struct {
     recipe_dir: []const u8,
     download_client: ?download.TransferClient = null,
     cache: bool = true,
+    no_network: bool = false,
     cache_dir: ?[]const u8,
     progress_callback: ?*ProgressCallback = null,
     failure_policy: FailurePolicy = FailurePolicy.StopOnError,
@@ -682,6 +686,7 @@ pub const BuildRequest = struct {
             .recipe_dir = "",
             .download_client = null,
             .cache = true,
+            .no_network = false,
             .cache_dir = null,
             .progress_callback = null,
             .failure_policy = FailurePolicy.StopOnError,
@@ -1734,6 +1739,7 @@ fn executePreparedPhases(
                 source_tree_hash,
                 profile_tree_hash,
                 exec_ctx.ns_working_dir,
+                phaseNetworkDenied(state, parsed_recipe),
                 phase_output_dir,
             ),
         ) catch |err| {
@@ -1762,6 +1768,7 @@ fn executePreparedPhases(
                 source_tree_hash,
                 profile_tree_hash,
                 exec_ctx.ns_working_dir,
+                phaseNetworkDenied(state, parsed_recipe),
                 phase_output_dir,
             ),
         ) catch |err| {
@@ -1839,6 +1846,12 @@ fn prepareNamespaceExecution(
     };
 }
 
+/// Whether the prepare, build, check and install phases run without network
+/// access: requested for the build and not declared by the recipe.
+fn phaseNetworkDenied(state: *const BuildExecutionState, parsed_recipe: *const recipe.Recipe) bool {
+    return state.no_network and !parsed_recipe.needs_network;
+}
+
 fn runOneNamespacePhase(
     state: *BuildExecutionState,
     parsed_recipe: *const recipe.Recipe,
@@ -1907,6 +1920,7 @@ fn runOneNamespacePhase(
             .handleFn = ScriptOutputCapture.handleChunk,
         },
         .mere_root = mere_root_path,
+        .no_network = phaseNetworkDenied(state, parsed_recipe),
     };
 
     const details_before = state.ctx.getDiagnosticContext().details;
@@ -1926,11 +1940,21 @@ fn runOneNamespacePhase(
 
     if (exit_code != 0) {
         phase_step_open = false;
+        if (opts.no_network) emitNetworkDeniedHint(exec_ctx.ctx);
         return handlePhaseFailure(state, workspace, exec_ctx.ctx, phase_name, exit_code);
     }
 
     emit.stepEnd(exec_ctx.ctx, .build, phase_name, true);
     phase_step_open = false;
+}
+
+/// A failed phase that ran without network access may have failed because of it.
+fn emitNetworkDeniedHint(ctx: *mere.Context) void {
+    const segments = [_]ui.Segment{
+        .{ .text = "network access was disabled for this phase (--no-network); ", .kind = .normal },
+        .{ .text = "if the recipe must download, set needs-network true", .kind = .detail },
+    };
+    emit.logSegmentsSeverity(ctx, .build, .warn, &segments);
 }
 
 fn handlePhaseFailure(
@@ -3620,6 +3644,118 @@ test "runOneNamespacePhase includes the specific namespace error name in its dia
 
     const diag = test_env.ctx.getDiagnosticContext();
     try std.testing.expect(std.mem.indexOf(u8, diag.details.?, "MknodError") != null);
+}
+
+var recorded_no_network: ?bool = null;
+
+fn recordingNamespaceRunner(ctx: *mere.Context, mode: namespace.EnvMode, opts: namespace.EnvOptions) anyerror!u8 {
+    recorded_no_network = opts.no_network;
+    return @import("test_helpers.zig").hostNamespaceRunner(ctx, mode, opts);
+}
+
+fn expectPhaseNoNetwork(recipe_text: []const u8, request_no_network: bool, expected: bool) !void {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    var repo_setup = try th.setupBusyboxRepo(test_env);
+    defer repo_setup.deinit();
+
+    var dummy = th.DummyClient.init(test_env.ctx.allocator);
+    defer dummy.deinit();
+    var vt: download.TransferClient.VTable = .{ .download_file = th.dummy_download_file };
+    const client = download.TransferClient{ .ptr = @ptrCast(&dummy), .vtable = &vt };
+
+    var request = try makeHermeticTestBuildRequest(test_env, recipe_text, client);
+    defer test_env.ctx.allocator.free(request.cache_dir.?);
+    request.cache = false;
+    request.no_network = request_no_network;
+
+    recorded_no_network = null;
+    var plan = try planBuild(&test_env.ctx, request);
+    defer plan.deinit();
+    plan.state.namespace_runner = &recordingNamespaceRunner;
+    var result = try plan.execute();
+    defer result.deinit();
+
+    try std.testing.expectEqual(@as(?bool, expected), recorded_no_network);
+}
+
+fn failingRecordingNamespaceRunner(_: *mere.Context, _: namespace.EnvMode, opts: namespace.EnvOptions) anyerror!u8 {
+    recorded_no_network = opts.no_network;
+    return 1;
+}
+
+fn expectNetworkHint(recipe_text: []const u8, request_no_network: bool, expect_hint: bool) !void {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    var repo_setup = try th.setupBusyboxRepo(test_env);
+    defer repo_setup.deinit();
+
+    var dummy = th.DummyClient.init(test_env.ctx.allocator);
+    defer dummy.deinit();
+    var vt: download.TransferClient.VTable = .{ .download_file = th.dummy_download_file };
+    const client = download.TransferClient{ .ptr = @ptrCast(&dummy), .vtable = &vt };
+
+    var request = try makeHermeticTestBuildRequest(test_env, recipe_text, client);
+    defer test_env.ctx.allocator.free(request.cache_dir.?);
+    request.cache = false;
+    request.no_network = request_no_network;
+
+    var capture = CaptureEmitter.init(test_env.ctx.allocator);
+    defer capture.deinit();
+    test_env.ctx.setEmitter(&capture.emitter);
+
+    var plan = try planBuild(&test_env.ctx, request);
+    defer plan.deinit();
+    plan.state.namespace_runner = &failingRecordingNamespaceRunner;
+    try std.testing.expectError(BuildError.PhaseExecutionFailed, plan.execute());
+
+    try std.testing.expectEqual(expect_hint, capture.contains("set needs-network true"));
+}
+
+test "a failed phase hints at needs-network only when it ran without network" {
+    const recipe_text = no_network_recipe_head ++ "\n" ++ no_network_recipe_tail;
+    try expectNetworkHint(recipe_text, true, true);
+    try expectNetworkHint(recipe_text, false, false);
+    try expectNetworkHint(no_network_recipe_head ++ "\n    needs-network true\n" ++ no_network_recipe_tail, true, false);
+}
+
+const no_network_recipe_head =
+    \\recipe {
+    \\    name "net-policy"
+    \\    version "1.0"
+    \\    release 1
+    \\    depends "busybox"
+    \\    archs "x86_64" "aarch64"
+;
+
+const no_network_recipe_tail =
+    \\}
+    \\build {
+    \\    script "mkdir -p dummy && printf built > dummy/hello.txt"
+    \\}
+    \\install {
+    \\    script "mkdir -p $DESTDIR/dummy && cp dummy/hello.txt $DESTDIR/dummy/"
+    \\}
+    \\package "net-policy" {
+    \\    files "dummy/hello.txt"
+    \\}
+;
+
+test "build phases run without network only when requested and not declared" {
+    // Not requested: network stays available whatever the recipe says.
+    try expectPhaseNoNetwork(no_network_recipe_head ++ "\n" ++ no_network_recipe_tail, false, false);
+    // Requested and not declared: the phase is denied the network.
+    try expectPhaseNoNetwork(no_network_recipe_head ++ "\n" ++ no_network_recipe_tail, true, true);
+    // Requested but the recipe declares needs-network: the declaration wins.
+    try expectPhaseNoNetwork(no_network_recipe_head ++ "\n    needs-network true\n" ++ no_network_recipe_tail, true, false);
 }
 
 fn makeHermeticTestBuildRequest(

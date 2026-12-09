@@ -208,6 +208,10 @@ fn parseKdlRecipeNode(allocator: std.mem.Allocator, node: *const kdl.Node, recip
         recipe.needs_root = needs_root;
     }
 
+    if (node.getChildBool("needs-network")) |needs_network| {
+        recipe.needs_network = needs_network;
+    }
+
     // Array fields from child nodes with multiple arguments
     // licenses "MIT" "Apache-2.0" or multiple license nodes
     if (node.findChild("licenses")) |licenses_node| {
@@ -728,6 +732,9 @@ pub const Recipe = struct {
     check: ?[]const u8,
     install_phase: ?[]const u8,
     needs_root: bool,
+    /// The prepare, build, check and install phases need network access, so
+    /// `mere dev build --no-network` leaves it on for this recipe.
+    needs_network: bool,
 
     pub fn init(allocator: std.mem.Allocator, ctx: ?*mere.Context) !Recipe {
         const supported_archs = try std.ArrayList([]const u8).initCapacity(allocator, 0);
@@ -762,6 +769,7 @@ pub const Recipe = struct {
             .check = null,
             .install_phase = null,
             .needs_root = false,
+            .needs_network = false,
         };
     }
 
@@ -1422,6 +1430,7 @@ test "parse: simple recipe with required fields" {
     try std.testing.expectEqualStrings("1.2.3", r.version);
     try std.testing.expectEqual(@as(u32, 1), r.release);
     try std.testing.expectEqual(false, r.needs_root);
+    try std.testing.expectEqual(false, r.needs_network);
     try std.testing.expectEqual(@as(usize, 1), r.packages.items.len);
     try std.testing.expectEqualStrings("hello", r.packages.items[0].name);
 }
@@ -1445,6 +1454,7 @@ test "parse: full recipe with all fields" {
         \\    archs "x86_64" "aarch64"
         \\    depends "cmake" "ninja"
         \\    needs-root true
+        \\    needs-network true
         \\}
         \\
         \\vars {
@@ -1490,6 +1500,7 @@ test "parse: full recipe with all fields" {
     try std.testing.expectEqualStrings("LLVM compiler infrastructure", r.description);
     try std.testing.expectEqualStrings("https://llvm.org", r.url.?);
     try std.testing.expectEqual(true, r.needs_root);
+    try std.testing.expectEqual(true, r.needs_network);
 
     // Arrays
     try std.testing.expectEqual(@as(usize, 1), r.licenses.items.len);
