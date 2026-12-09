@@ -19,6 +19,8 @@ pub const ProgressEmitter = struct {
     last_render_lines: usize = 0,
     active_line: bool = false,
     active_install_id: ?u64 = null,
+    /// The stdout writer while output is routed to stderr.
+    saved_out: ?render_default.Writer = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -36,8 +38,27 @@ pub const ProgressEmitter = struct {
             .options = options,
             .downloads = .empty,
         };
-        self.emitter = .{ .emitFn = emit };
+        self.emitter = .{ .emitFn = emit, .routeFn = route };
         return self;
+    }
+
+    fn route(emitter: *ui.Emitter, to_stderr: bool) anyerror!void {
+        const self: *ProgressEmitter = @fieldParentPtr("emitter", emitter);
+        const flushed = self.renderer.out.flush();
+        defer self.swapOut(to_stderr);
+        return flushed;
+    }
+
+    fn swapOut(self: *ProgressEmitter, to_stderr: bool) void {
+        if (to_stderr) {
+            if (self.saved_out == null) {
+                self.saved_out = self.renderer.out;
+                self.renderer.out = self.renderer.err;
+            }
+        } else if (self.saved_out) |out| {
+            self.renderer.out = out;
+            self.saved_out = null;
+        }
     }
 
     pub fn deinit(self: *ProgressEmitter) void {
@@ -555,6 +576,33 @@ test "progress emitter formats completion line" {
 
     emitter.emitter.emit(event);
     try std.testing.expect(std.mem.containsAtLeast(u8, out_buf.written(), 1, "file.tar.gz"));
+}
+
+test "progress emitter can route stdout output to stderr and back" {
+    var out_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out_buf.deinit();
+    var err_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err_buf.deinit();
+
+    var emitter = ProgressEmitter.init(std.testing.allocator, &out_buf.writer, &err_buf.writer, .{
+        .tty = false,
+    });
+    defer emitter.deinit();
+
+    var event = ui.Event.init(1, .download_complete);
+    event.subject = .{ .url = "http://example.com/routed.tar.gz" };
+    event.data = .{ .download_complete = .{ .download_id = 1, .bytes_total = 1024 } };
+
+    try emitter.emitter.routeOutputToStderr(true);
+    emitter.emitter.emit(event);
+    try std.testing.expect(std.mem.containsAtLeast(u8, err_buf.written(), 1, "routed.tar.gz"));
+    try std.testing.expectEqual(@as(usize, 0), out_buf.written().len);
+
+    try emitter.emitter.routeOutputToStderr(false);
+    event.subject = .{ .url = "http://example.com/back.tar.gz" };
+    emitter.emitter.emit(event);
+    try std.testing.expect(std.mem.containsAtLeast(u8, out_buf.written(), 1, "back.tar.gz"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, err_buf.written(), 1, "back.tar.gz"));
 }
 
 test "tty download error clears active stdout line and writes error to stderr" {

@@ -490,6 +490,14 @@ pub const Context = struct {
         self.custom_emitter = emitter;
     }
 
+    /// Sends output that normally goes to stdout to stderr until called
+    /// again with `false`, for work whose stdout belongs to something else.
+    pub fn routeOutputToStderr(self: *Context, to_stderr: bool) void {
+        if (self.custom_emitter) |emitter| {
+            self.ignore(emitter.routeOutputToStderr(to_stderr), "flushing output before switching it between stdout and stderr");
+        }
+    }
+
     pub fn nextEventId(self: *Context) u64 {
         self.event_counter += 1;
         return self.event_counter;
