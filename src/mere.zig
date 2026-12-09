@@ -449,6 +449,26 @@ pub const Context = struct {
         return error_value;
     }
 
+    /// Drop the error in `result`, if any, on purpose. `why` says why it
+    /// does not matter; the drop is logged under --verbose. This is the
+    /// approved form of `catch {}`: see src/tools/error_drops.zig.
+    pub fn ignore(self: *Context, result: anytype, comptime why: []const u8) void {
+        if (result) |_| {} else |failure| self.debug("ignored {s} while " ++ why, .{@errorName(failure)});
+    }
+
+    /// Return `to` in place of `from`, keeping the record that explains
+    /// `from` so the error message printed for the command still includes
+    /// its subject and details. The approved form of
+    /// `catch return error.X`: see src/tools/error_drops.zig.
+    pub fn remap(self: *Context, from: anyerror, to: anytype) @TypeOf(to) {
+        if (self.diagnostic_context) |*record| {
+            if (record.err) |bound| {
+                if (bound == from) record.err = to;
+            }
+        }
+        return to;
+    }
+
     fn bindDiagnostic(self: *Context, failure: anyerror, code: ?errors.Code, hint: ?[]const u8) void {
         const record = if (self.diagnostic_context) |*d| d else return;
         record.err = failure;
@@ -860,6 +880,26 @@ test "Context diagnostic context retrieval reliability" {
         // Verify that getDiagnosticContext never fails (this test would not compile if it could fail)
         // The method signature guarantees it returns a DiagnosticContext, not an error union
     }
+}
+
+test "remap keeps the record for the new error; ignore drops an error quietly" {
+    const testing = std.testing;
+    var ctx = Context.init(testing.allocator, "/test");
+    defer ctx.deinit();
+
+    const lower = ctx.fail(error.FileNotFound, "/test/a", "missing");
+    const upper = ctx.remap(lower, error.FileSystem);
+    try testing.expectEqual(error.FileSystem, upper);
+    try testing.expect(ctx.getDiagnosticContext().explains(error.FileSystem));
+    try testing.expectEqualStrings("/test/a", ctx.getDiagnosticContext().subject.?);
+
+    // A remap of some other error leaves an unrelated record alone.
+    try testing.expectEqual(error.PermissionDenied, ctx.remap(error.AccessDenied, error.PermissionDenied));
+    try testing.expect(!ctx.getDiagnosticContext().explains(error.PermissionDenied));
+
+    const failing: anyerror!void = error.FileNotFound;
+    ctx.ignore(failing, "testing ignore");
+    ctx.ignore(@as(anyerror!u8, 1), "testing ignore");
 }
 
 test "Context diagnostic context to ErrorContext conversion" {

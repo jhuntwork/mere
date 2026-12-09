@@ -309,6 +309,38 @@ pub fn build(b: *std.Build) void {
     const all_tests_run = createTestStep(b, .{ .name = "all", .path = "src/all_tests.zig" }, target, optimize, sqlite_lib, ckdl_lib, vendored, c_modules, mere_module, zon_module);
     test_step.dependOn(&all_tests_run.step);
 
+    // Error-drop check: each source file has a recorded count of `catch {}`,
+    // `catch null` and the other patterns src/tools/error_drops.zig looks
+    // for, and the test step fails if a file's count changes in either
+    // direction. The run step has no outputs, so it runs every time rather
+    // than being cached.
+    const error_drops = b.addExecutable(.{
+        .name = "error_drops",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tools/error_drops.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const error_drops_baseline = "src/tools/error_drops.baseline";
+    const check_error_drops = b.addRunArtifact(error_drops);
+    check_error_drops.addArg("check");
+    check_error_drops.addDirectoryArg(b.path("src"));
+    check_error_drops.addFileArg(b.path(error_drops_baseline));
+    test_step.dependOn(&check_error_drops.step);
+    const error_drops_tests = b.addTest(.{ .root_module = error_drops.root_module });
+    test_step.dependOn(&b.addRunArtifact(error_drops_tests).step);
+
+    const update_error_drops = b.addRunArtifact(error_drops);
+    update_error_drops.addArg("update");
+    update_error_drops.addDirectoryArg(b.path("src"));
+    update_error_drops.addFileArg(b.path(error_drops_baseline));
+    b.step("update-error-drops", "Rewrite the error-drop baseline after removing sites").dependOn(&update_error_drops.step);
+
+    const list_error_drops = b.addRunArtifact(error_drops);
+    list_error_drops.addArg("list");
+    list_error_drops.addDirectoryArg(b.path("src"));
+    b.step("error-drops", "List every error-dropping site the error-drop check counts").dependOn(&list_error_drops.step);
+
     // Individual test steps for running specific module tests. Files under
     // src/cli/ import the library as the "mere" module, so all_tests.zig
     // cannot reach them; the main step runs those roots separately.

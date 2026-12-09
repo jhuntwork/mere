@@ -1,6 +1,6 @@
 # Contributing
 
-Mere requires [Zig](https://ziglang.org/) 0.16.
+Mere requires [Zig](https://ziglang.org/) 0.17.
 
 ```sh
 zig build          # build
@@ -18,13 +18,21 @@ Errors carry their cause to the person reading the message. Nothing along the
 path from the failing call to the CLI may discard it.
 
 - Return failures with `ctx.fail` or `ctx.failFmt` so each one sets a subject
-  and details. Do not return a bare error tag, or `catch return Tag`, on a path
-  a user can reach.
+  and details. The record is bound to the error returned; one left behind for a
+  different error is not shown. Use `ctx.failWith` when the error name alone
+  gives the wrong exit class or no hint, and `ctx.addContext` to say what a
+  layer above was doing. Do not return a bare error tag on a path a user can
+  reach.
 - Keep the cause in the details: the operation that failed, the path or other
   subject, and the underlying error or errno name. Details must say more than
   the error tag already does.
-- Do not discard an error with `catch {}`. When ignoring one is correct, a
-  comment says why.
+- Do not discard an error with `catch {}`, `catch null`, `catch return;`,
+  `catch continue` or `catch break`, or replace it with `catch return error.X`.
+  When dropping one is correct, use `ctx.ignore(result, "why")`; when changing
+  it is, `return ctx.remap(err, error.X)`, which keeps the lower record.
+  `zig build test` counts the old patterns per file and fails if a file gains
+  one (`zig build error-drops` lists them). After removing some, lock the lower
+  count in with `zig build update-error-drops`.
 - Propagate allocation failure as `OutOfMemory`. Do not turn it into a
   successful result with less data.
 - Compose a module's error set from `errors.StandardErrors`, and map to the

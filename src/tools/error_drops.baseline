@@ -1,0 +1,66 @@
+# Error-dropping sites per file, outside tests: catch {}, catch null,
+# catch return;, catch continue, catch break, and catch return error.X
+# other than OutOfMemory. See src/tools/error_drops.zig.
+#
+# A count may only go down. After removing sites, run
+#   zig build update-error-drops
+8 activation.zig
+2 archive.zig
+3 build_cache.zig
+20 build_orchestrator.zig
+3 build_orchestrator/packaging.zig
+10 cli/cli.zig
+1 cli/commands/gc.zig
+5 cli/commands/generation.zig
+1 cli/commands/install.zig
+2 cli/commands/search.zig
+13 cli/commands/service.zig
+5 cli/commands/shell.zig
+1 cli/commands/uninstall.zig
+1 cli/commands/upgrade.zig
+2 cli/commands/verify.zig
+8 cli/help.zig
+3 cli/main.zig
+8 dinit.zig
+5 download.zig
+7 elf.zig
+3 errors.zig
+2 etc.zig
+1 extract.zig
+11 gc.zig
+2 gcroots.zig
+5 generation.zig
+5 import.zig
+23 install.zig
+1 manpage_compress.zig
+5 mere.zig
+17 namespace.zig
+2 package.zig
+2 path.zig
+11 performance_baseline.zig
+3 pin.zig
+3 profile.zig
+8 publish.zig
+5 release.zig
+13 repo_history.zig
+1 repo_snapshot.zig
+2 repo_sources.zig
+4 repocache.zig
+7 repodb.zig
+2 resolver.zig
+9 s6rc.zig
+1 scratch.zig
+3 service_reconcile.zig
+9 services.zig
+6 sign.zig
+3 sign_crypto.zig
+2 sign_io.zig
+16 store.zig
+1 tools/error_drops.zig
+2 transfer.zig
+2 ui/emit.zig
+2 ui/render_default.zig
+2 ui/render_progress.zig
+1 version.zig
+4 version_constraint.zig
+3 workspace_manager.zig
