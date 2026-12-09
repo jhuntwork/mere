@@ -142,7 +142,7 @@ fn countTree(gpa: std.mem.Allocator, io: std.Io, src_path: []const u8) !Counts {
         const source = try dir.readFileAllocOptions(io, entry.path, gpa, .limited(64 << 20), .of(u8), 0);
         defer gpa.free(source);
         const sites = findSites(gpa, source) catch |err| {
-            std.debug.print("{s}/{s}: {s}\n", .{ src_path, entry.path, @errorName(err) });
+            std.debug.print("error: {s}/{s}: cannot parse: {s}\n", .{ src_path, entry.path, @errorName(err) });
             return err;
         };
         defer gpa.free(sites);
@@ -200,25 +200,33 @@ fn writeBaseline(io: std.Io, path: []const u8, counts: *const Counts) !void {
     try w.flush();
 }
 
-/// Compare current counts with the baseline. Returns how many files differ,
-/// after printing what to do about each.
-fn compare(current: *const Counts, baseline: *const Counts, src_path: []const u8, report: bool) usize {
-    var problems: usize = 0;
+/// How many files have more error-dropping sites than the baseline allows,
+/// and how many have fewer than it records.
+const Differences = struct {
+    over: usize = 0,
+    under: usize = 0,
+};
+
+/// Compare current counts with the baseline, printing what to do about each
+/// file that differs. Each line starts with "error: ", as build-step failures
+/// do, so whoever reads the build output can find it among the rest.
+fn compare(current: *const Counts, baseline: *const Counts, src_path: []const u8, report: bool) Differences {
+    var differences: Differences = .{};
     for (current.keys(), current.values()) |key, value| {
         const allowed = baseline.get(key) orelse 0;
         if (value > allowed) {
-            problems += 1;
-            if (report) std.debug.print("{s}/{s}: {d} error-dropping sites, baseline allows {d}\n", .{ src_path, key, value, allowed });
+            differences.over += 1;
+            if (report) std.debug.print("error: {s}/{s}: {d} error-dropping sites, baseline allows {d}\n", .{ src_path, key, value, allowed });
         }
     }
     for (baseline.keys(), baseline.values()) |key, allowed| {
         const value = current.get(key) orelse 0;
         if (value < allowed) {
-            problems += 1;
-            if (report) std.debug.print("{s}/{s}: {d} error-dropping sites, down from {d}; lock it in with 'zig build update-error-drops'\n", .{ src_path, key, value, allowed });
+            differences.under += 1;
+            if (report) std.debug.print("error: {s}/{s}: {d} error-dropping sites, down from {d}; lock it in with 'zig build update-error-drops'\n", .{ src_path, key, value, allowed });
         }
     }
-    return problems;
+    return differences;
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -259,7 +267,8 @@ pub fn main(init: std.process.Init) !void {
     defer gpa.free(text);
     var baseline = try parseBaseline(gpa, text);
     defer freeCounts(gpa, &baseline);
-    if (compare(&current, &baseline, src_path, true) > 0) {
+    const differences = compare(&current, &baseline, src_path, true);
+    if (differences.over > 0) {
         std.debug.print(
             \\
             \\New sites need Context.ignore (an error that does not matter, and why)
@@ -267,12 +276,12 @@ pub fn main(init: std.process.Init) !void {
             \\'zig build error-drops' lists every site.
             \\
         , .{});
-        std.process.exit(1);
     }
+    if (differences.over + differences.under > 0) std.process.exit(1);
 }
 
 fn usage() void {
-    std.debug.print("usage: error_drops check|update <src-dir> <baseline>\n       error_drops list <src-dir>\n", .{});
+    std.debug.print("error: usage: error_drops check|update <src-dir> <baseline>\n       error_drops list <src-dir>\n", .{});
     std.process.exit(2);
 }
 
@@ -338,8 +347,8 @@ test "compare fails a file over its baseline and one under it" {
     defer freeCounts(gpa, &baseline);
     var same = try parseBaseline(gpa, "2 a.zig\n2 b.zig\n");
     defer freeCounts(gpa, &same);
-    try std.testing.expectEqual(@as(usize, 0), compare(&same, &baseline, "src", false));
+    try std.testing.expectEqual(Differences{}, compare(&same, &baseline, "src", false));
     var changed = try parseBaseline(gpa, "3 a.zig\n1 b.zig\n1 new.zig\n");
     defer freeCounts(gpa, &changed);
-    try std.testing.expectEqual(@as(usize, 3), compare(&changed, &baseline, "src", false));
+    try std.testing.expectEqual(Differences{ .over = 2, .under = 1 }, compare(&changed, &baseline, "src", false));
 }
