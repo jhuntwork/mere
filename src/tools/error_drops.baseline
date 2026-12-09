@@ -21,7 +21,7 @@
 2 cli/commands/verify.zig
 8 cli/help.zig
 3 cli/main.zig
-8 dinit.zig
+7 dinit.zig
 5 download.zig
 7 elf.zig
 3 errors.zig
