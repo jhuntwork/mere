@@ -97,6 +97,14 @@ const GraphNode = struct {
 const DependencyGraph = struct {
     nodes: std.StringHashMap(GraphNode),
     allocator: std.mem.Allocator,
+    /// Package name to the content hash a top-level requirement locks it
+    /// to. Every requirement for that name, including dependencies reached
+    /// while resolving another package, must select that artifact.
+    locked_hashes: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    fn lockedHash(self: *const DependencyGraph, name: []const u8) ?[]const u8 {
+        return self.locked_hashes.get(name);
+    }
 
     fn init(allocator: std.mem.Allocator) DependencyGraph {
         return .{
@@ -106,6 +114,7 @@ const DependencyGraph = struct {
     }
 
     fn deinit(self: *DependencyGraph) void {
+        self.locked_hashes.deinit(self.allocator);
         var iter = self.nodes.iterator();
         while (iter.next()) |entry| {
             var node = entry.value_ptr;
@@ -1106,6 +1115,16 @@ fn tryResolveCandidate(
 
     if (graph.nodes.contains(pkg_key)) {
         const existing = graph.nodes.getPtr(pkg_key) orelse return ResolverError.PackageNotFound;
+        // The same name, version, release and arch can come from two
+        // repositories as different artifacts; a lock names only one.
+        if (graph.lockedHash(candidate.pkg.name.?)) |hash| {
+            const existing_hash = if (existing.pkg) |pkg| pkg.content_hash else "";
+            if (!std.mem.eql(u8, existing_hash, hash)) {
+                const reason = allocator.dupe(u8, "already selected as a different artifact than the locked one") catch return ResolverError.OutOfMemory;
+                try appendDecision(allocator, decisions, candidate_label, reason);
+                return null;
+            }
+        }
         return existing.pkg_key;
     }
 
@@ -1254,7 +1273,17 @@ fn resolveRequirement(
     depth: usize,
     txn: ?*GraphTxn,
 ) ResolverError![]const u8 {
-    const requirement_label = if (requirement.constraint_expr) |expr|
+    // The label keys the resolved-requirement cache, so it must say
+    // everything that narrows the choice: a locked requirement can never be
+    // answered by an earlier unlocked resolution of the same name.
+    // A requirement is locked by its own hash or, for a dependency, by a
+    // top-level lock on the same name. Its own hash supersedes its version
+    // constraint; a dependency's constraint must still hold for the lock.
+    const locked_hash = requirement.content_hash orelse graph.lockedHash(requirement.name);
+    const constraint = if (requirement.content_hash == null) requirement.constraint_expr else null;
+    const requirement_label = if (requirement.content_hash) |hash|
+        allocator.print("{s}@{s}", .{ requirement.name, hash }) catch return ResolverError.OutOfMemory
+    else if (requirement.constraint_expr) |expr|
         allocator.print("{s}{s}", .{ requirement.name, expr }) catch return ResolverError.OutOfMemory
     else
         allocator.dupe(u8, requirement.name) catch return ResolverError.OutOfMemory;
@@ -1340,7 +1369,16 @@ fn resolveRequirement(
                 }
             }
 
-            if (requirement.constraint_expr) |expr| {
+            // A content hash names the exact artifact and supersedes any
+            // version constraint.
+            if (locked_hash) |hash| {
+                if (!std.mem.eql(u8, candidate.pkg.content_hash, hash)) {
+                    const reason = allocator.dupe(u8, "not the requested content hash") catch return ResolverError.OutOfMemory;
+                    try appendDecision(allocator, &decisions, candidate_label, reason);
+                    continue;
+                }
+            }
+            if (constraint) |expr| {
                 const matches = version_constraint.matchesConstraintExpr(
                     expr,
                     candidate.pkg.version.?,
@@ -1392,7 +1430,16 @@ fn resolveRequirement(
         const candidate_label = try formatCandidateLabel(allocator, candidate.*);
         defer allocator.free(candidate_label);
 
-        if (requirement.constraint_expr) |expr| {
+        // A content hash names the exact artifact and supersedes any
+        // version constraint.
+        if (locked_hash) |hash| {
+            if (!std.mem.eql(u8, candidate.pkg.content_hash, hash)) {
+                const reason = allocator.dupe(u8, "not the requested content hash") catch return ResolverError.OutOfMemory;
+                try appendDecision(allocator, &decisions, candidate_label, reason);
+                continue;
+            }
+        }
+        if (constraint) |expr| {
             const matches = version_constraint.matchesConstraintExpr(
                 expr,
                 candidate.pkg.version.?,
@@ -1462,6 +1509,23 @@ pub fn withRequirements(
     defer pins.deinit();
 
     for (requirements) |requirement| {
+        const hash = requirement.content_hash orelse continue;
+        const entry = graph.locked_hashes.getOrPut(allocator, requirement.name) catch return ResolverError.OutOfMemory;
+        if (entry.found_existing and !std.mem.eql(u8, entry.value_ptr.*, hash)) {
+            return ctx.fail(ResolverError.UnsatisfiableDependencies, requirement.name, "locked to two different content hashes");
+        }
+        entry.value_ptr.* = hash;
+    }
+
+    // Locked requirements go first: a dependency on the same package that
+    // is resolved later then finds the locked artifact already chosen,
+    // instead of choosing the newest one and conflicting with the lock.
+    for (requirements) |requirement| {
+        if (requirement.content_hash == null) continue;
+        _ = try resolveRequirement(ctx, &graph, &resolved_requirements, repocaches, pins.pins.items, preferred_selections, requirement, allocator, 0, null);
+    }
+    for (requirements) |requirement| {
+        if (requirement.content_hash != null) continue;
         _ = try resolveRequirement(ctx, &graph, &resolved_requirements, repocaches, pins.pins.items, preferred_selections, requirement, allocator, 0, null);
     }
 
@@ -2018,6 +2082,74 @@ test "resolve prefers current exact selection over newer version" {
     // Preferred selection should NOT hold back upgrades — newer version wins
     try std.testing.expectEqual(@as(usize, 1), result.packages.len);
     try std.testing.expectEqualStrings("2.0.0", result.packages[0].pkg.version.?);
+}
+
+test "resolve selects the exact artifact a content-hash requirement names" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const repo_url = try allocator.print("file://{s}/repo-locked", .{test_env.path});
+    defer allocator.free(repo_url);
+    var repocache = try RepoCache.init(ctx, "repo-locked", repo_url, &.{}, 100);
+    defer repocache.deinit();
+    try initTestRepository(&repocache);
+
+    try insertVersionedTestPackage(ctx, &repocache, "A", "1.0.0", &.{});
+    try insertVersionedTestPackage(ctx, &repocache, "A", "2.0.0", &.{});
+    var repocaches = [_]*RepoCache{&repocache};
+
+    // An older artifact named by hash is selected over the newest version.
+    const locked = [_]Requirement{.{ .name = "A", .content_hash = "hash-A-1.0.0" }};
+    var result = try withRequirements(ctx, &locked, repocaches[0..], &.{}, allocator);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.packages.len);
+    try std.testing.expectEqualStrings("1.0.0", result.packages[0].pkg.version.?);
+
+    // A dependency on A listed before the locked requirement for A must not
+    // settle A first and hand the newest version to the locked requirement.
+    var dep_on_a = try package.Dependency.initWithConstraint(allocator, "A", try package.DependencyType.fromString("elf-needed"), ">=1.0");
+    defer dep_on_a.deinit(allocator);
+    try insertVersionedTestPackage(ctx, &repocache, "B", "1.0.0", &.{dep_on_a});
+    const dependency_first = [_]Requirement{
+        .{ .name = "B" },
+        .{ .name = "A", .content_hash = "hash-A-1.0.0" },
+    };
+    var with_dependency = try withRequirements(ctx, &dependency_first, repocaches[0..], &.{}, allocator);
+    defer with_dependency.deinit();
+    try std.testing.expectEqual(@as(usize, 2), with_dependency.packages.len);
+    for (with_dependency.packages) |resolved| {
+        if (std.mem.eql(u8, resolved.pkg.name.?, "A")) {
+            try std.testing.expectEqualStrings("1.0.0", resolved.pkg.version.?);
+        }
+    }
+
+    // In a fully locked file the dependent can come first: its dependency on
+    // A must still take the locked A, not the newest.
+    const all_locked = [_]Requirement{
+        .{ .name = "B", .content_hash = "hash-B-1.0.0" },
+        .{ .name = "A", .content_hash = "hash-A-1.0.0" },
+    };
+    var locked_result = try withRequirements(ctx, &all_locked, repocaches[0..], &.{}, allocator);
+    defer locked_result.deinit();
+    try std.testing.expectEqual(@as(usize, 2), locked_result.packages.len);
+    for (locked_result.packages) |resolved| {
+        if (std.mem.eql(u8, resolved.pkg.name.?, "A")) {
+            try std.testing.expectEqualStrings("1.0.0", resolved.pkg.version.?);
+        }
+    }
+
+    // A hash no candidate has is unsatisfiable, not a reason to pick another.
+    const missing = [_]Requirement{.{ .name = "A", .content_hash = "hash-A-9.9.9" }};
+    try std.testing.expectError(
+        ResolverError.UnsatisfiableDependencies,
+        withRequirements(ctx, &missing, repocaches[0..], &.{}, allocator),
+    );
 }
 
 test "resolve prefers current selection when it is already the latest" {
