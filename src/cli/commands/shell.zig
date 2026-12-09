@@ -251,7 +251,7 @@ fn refreshShell(ctx: *mere.Context, specs: []const mere.generation.PackageSpec, 
     _ = try ctx.getConfig();
     var http_client = try mere.download.HttpTransferClient.init(ctx, command.user_agent);
     defer mere.download.HttpTransferClient.cleanupFn(ctx, http_client);
-    _ = try mere.install.refreshProfileFromSpecs(ctx, specs, http_client.client(), profile_name);
+    _ = try mere.install.applyProfileSpecs(ctx, specs, http_client.client(), profile_name);
 }
 
 /// Whether any entry, requested or not, has no content hash and so tracks

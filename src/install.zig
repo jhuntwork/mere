@@ -572,102 +572,14 @@ fn isResolvedPackageInStore(ctx: *Context, resolved: *const resolver.ResolvedPac
     return true;
 }
 
-/// Install packages from PackageSpec entries (from profile.kdl input).
-/// Converts version/release/content-hash into resolver constraints.
-pub fn installPackageSpecsFromConfig(
-    ctx: *Context,
-    specs: []const generation.PackageSpec,
-    client: download.TransferClient,
-    reinstall: bool,
-    verify_store: bool,
-    force_sync: bool,
-    profile_name: ?[]const u8,
-) !InstallCommandOutcome {
-    if (specs.len == 0) {
-        return ctx.fail(error.InvalidInput, "package", "no package specs provided");
-    }
-
-    const config = ctx.configuration orelse {
-        return ctx.fail(error.InvalidConfig, "configuration", "no configuration loaded");
-    };
-    config.validate() catch {
-        return ctx.fail(error.InvalidConfig, "configuration", "invalid repository configuration");
-    };
-
-    const phase_name: []const u8 = if (specs.len == 1) specs[0].name else "multiple";
-    emit.phaseStart(ctx, .install, .{ .name = phase_name });
-    errdefer emit.phaseEnd(ctx, .install, false);
-
-    var repocaches = try repo_sources.createCaches(ctx, &config);
-    defer {
-        for (repocaches.items) |rc| {
-            rc.deinit();
-            ctx.allocator.destroy(rc);
-        }
-        repocaches.deinit(ctx.allocator);
-    }
-    try repo_sources.requireRepositories(ctx, repocaches.items);
-
-    // Convert specs to install root requirements with constraints
-    var input_requirements = try specsToInstallRequirements(ctx.allocator, specs);
-    defer deinitInstallRootRequirements(ctx.allocator, &input_requirements);
-
-    var resolver_requirements: []resolver.Requirement = &.{};
-    var owned_resolver_requirements: ?[]resolver.Requirement = null;
-    defer if (owned_resolver_requirements) |items| ctx.allocator.free(items);
-    var preferred_selections_state: ?PreferredSelectionsState = null;
-    defer if (preferred_selections_state) |*state| state.deinit();
-    var preferred_selections: []const resolver.PreferredSelection = &.{};
-
-    var requested_state: ?RequestedRootsState = null;
-    defer if (requested_state) |*state| state.deinit(ctx.allocator);
-
-    const target_behavior = determineInstallTargetBehavior(profile_name, null, store.isPrivileged());
-
-    var initial_profile_state: ?generation.GenerationManifest = null;
-    defer if (initial_profile_state) |*state_manifest| state_manifest.deinit();
-    if (profile_name != null) {
-        initial_profile_state = try loadProfileState(ctx, profile_name.?);
-    }
-    const expected_profile_state = if (initial_profile_state) |*state_manifest| state_manifest else null;
-
-    if (target_behavior == .activate_profile and profile_name != null) {
-        requested_state = try buildRequestedRootsAfterAdd(ctx, profile_name.?, input_requirements.items);
-        owned_resolver_requirements = try buildProfileResolverRequirements(
-            ctx.allocator,
-            input_requirements.items,
-            requested_state.?.packages.items,
-        );
-        resolver_requirements = owned_resolver_requirements.?;
-        preferred_selections_state = try loadCurrentGenerationPreferences(ctx, profile_name.?);
-        preferred_selections = preferred_selections_state.?.selections;
-    } else {
-        owned_resolver_requirements = try installRequirementsToResolverRequirements(ctx.allocator, input_requirements.items);
-        resolver_requirements = owned_resolver_requirements.?;
-    }
-
-    // Resolve
-    var resolution = try resolveProfile(ctx, repocaches.items, resolver_requirements, preferred_selections, client, if (force_sync) .force else .automatic);
-    defer resolution.deinit();
-    // Without this every package would be recorded as a dependency, and the
-    // profile could not later be upgraded.
-    if (requested_state) |*state| resolution.setRequestedIntent(state.packages.items);
-    const result_behavior = try realizeProfile(ctx, &resolution, client, reinstall, verify_store, profile_name, null, .install, expected_profile_state);
-
-    emit.phaseEnd(ctx, .install, true);
-    return switch (result_behavior) {
-        .store_only_system_deferred => .store_only_system_activation_deferred,
-        .store_only_requested, .activate_profile => .completed,
-    };
-}
-
-/// Realize a named profile from profile-file specs exactly as written:
+/// Realize a profile from profile-file specs exactly as written, for
+/// `mere profile apply` and `mere shell` (specification §15.9, §15.12):
 /// locked entries select the artifacts they name, the rest resolve to the
 /// newest versions their constraints allow, and the profile's current
 /// selections are not preferred. The profile's requested packages become the
 /// file's, so this does not depend on intent recorded by an earlier build.
 /// An unchanged resolution leaves the profile as it is.
-pub fn refreshProfileFromSpecs(
+pub fn applyProfileSpecs(
     ctx: *Context,
     specs: []const generation.PackageSpec,
     client: download.TransferClient,
@@ -6565,7 +6477,7 @@ const DryRunTestEnv = struct {
     }
 };
 
-test "installing from profile specs records the requested packages and their constraints" {
+test "applying profile specs records the requested packages and their constraints" {
     const env = try DryRunTestEnv.init();
     defer env.deinit();
     const ctx = env.context();
@@ -6575,7 +6487,7 @@ test "installing from profile specs records the requested packages and their con
     try env.repo.publish();
 
     const specs = [_]generation.PackageSpec{.{ .name = "A", .constraint_expr = ">=1" }};
-    _ = try installPackageSpecsFromConfig(ctx, &specs, env.client(), false, false, false, "work");
+    _ = try applyProfileSpecs(ctx, &specs, env.client(), "work");
 
     var state = try loadRequestedRootsState(ctx, "work");
     defer state.deinit(ctx.allocator);
@@ -6605,7 +6517,28 @@ fn profileHash(ctx: *Context, profile_name: []const u8, name: []const u8) ![]u8 
     return error.TestUnexpectedResult;
 }
 
-test "refreshing a profile from specs moves unlocked entries and holds locked ones" {
+test "applying profile specs makes the requested packages exactly the file's" {
+    const env = try DryRunTestEnv.init();
+    defer env.deinit();
+    const ctx = env.context();
+
+    try env.repo.addPackage("A", "1.0.0", &.{});
+    try env.repo.addPackage("B", "1.0.0", &.{});
+    try env.repo.publish();
+    _ = try installPackagesFromConfig(ctx, &.{ "A", "B" }, env.client(), "work", .{});
+
+    // B is requested by the profile but not by the file, so it goes.
+    const only_a = [_]generation.PackageSpec{.{ .name = "A" }};
+    _ = try applyProfileSpecs(ctx, &only_a, env.client(), "work");
+    var state = try loadRequestedRootsState(ctx, "work");
+    defer state.deinit(ctx.allocator);
+    try std.testing.expectEqual(@as(usize, 1), state.packages.items.len);
+    try std.testing.expectEqualStrings("A", state.packages.items[0].name);
+    const b = try env.profileVersion("work", "B");
+    try std.testing.expect(b == null);
+}
+
+test "applying profile specs moves unlocked entries and holds locked ones" {
     const env = try DryRunTestEnv.init();
     defer env.deinit();
     const ctx = env.context();
@@ -6615,7 +6548,7 @@ test "refreshing a profile from specs moves unlocked entries and holds locked on
     try env.repo.publish();
 
     const loose = [_]generation.PackageSpec{ .{ .name = "A" }, .{ .name = "B" } };
-    _ = try refreshProfileFromSpecs(ctx, &loose, env.client(), "shell-x");
+    _ = try applyProfileSpecs(ctx, &loose, env.client(), "shell-x");
     const b_hash = try profileHash(ctx, "shell-x", "B");
     defer ctx.allocator.free(b_hash);
 
@@ -6625,7 +6558,7 @@ test "refreshing a profile from specs moves unlocked entries and holds locked on
 
     // A tracks the repository; B is locked to the artifact first selected.
     const mixed = [_]generation.PackageSpec{ .{ .name = "A" }, .{ .name = "B", .content_hash = b_hash } };
-    _ = try refreshProfileFromSpecs(ctx, &mixed, env.client(), "shell-x");
+    _ = try applyProfileSpecs(ctx, &mixed, env.client(), "shell-x");
     try expectProfileVersion(env, "shell-x", "A", "2.0.0");
     try expectProfileVersion(env, "shell-x", "B", "1.0.0");
 
@@ -6635,7 +6568,7 @@ test "refreshing a profile from specs moves unlocked entries and holds locked on
 
     // Nothing changed: the profile is left as it is.
     env.capture.clear();
-    _ = try refreshProfileFromSpecs(ctx, &mixed, env.client(), "shell-x");
+    _ = try applyProfileSpecs(ctx, &mixed, env.client(), "shell-x");
     try std.testing.expect(env.capture.contains("profile is already up to date"));
 }
 

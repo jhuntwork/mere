@@ -2235,7 +2235,10 @@ test "a lock holds for dependencies that name the locked package or a provision 
     try insertTestArtifact(ctx, &repocache, "N", "1.0.0", "hash-N-1", null, "L", ">=2.0.0");
     try insertTestArtifact(ctx, &repocache, "P", "1.0.0", "hash-P-1", null, "libl.so.1", ">=2.0.0");
 
-    // With L locked to 1.0, neither dependency may add L 2.0 beside it.
+    // With L locked to 1.0, neither dependency may add L 2.0 beside it. A
+    // dependency naming L itself was already held by the lock on the
+    // requirement's name; it stays here as a regression guard. Only the
+    // provision case depends on checking each candidate's own name.
     const by_name = [_]Requirement{ .{ .name = "L", .content_hash = "hash-L-1" }, .{ .name = "N" } };
     try std.testing.expectError(
         ResolverError.UnsatisfiableDependencies,
