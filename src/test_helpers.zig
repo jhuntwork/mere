@@ -20,7 +20,9 @@ const Repository = repository.Repository;
 
 pub const host_arch = @tagName(@import("builtin").cpu.arch);
 
-fn makeWritable(dir_path: []const u8) void {
+/// Adds owner write permission to `dir_path` and everything under it, so a
+/// test can delete a root whose store objects were finalized read-only.
+pub fn makeWritable(dir_path: []const u8) void {
     const io = path.currentIo();
     var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return;
     defer dir.close(io);

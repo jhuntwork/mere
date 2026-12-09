@@ -5485,6 +5485,15 @@ fn createSignedTestPackage(
 /// Test fixtures shared with the CLI command tests. Not part of the supported
 /// library API.
 pub const test_support = struct {
+    /// Lets a test delete a root it built with a raw `std.testing.tmpDir`:
+    /// clears any immutable flag store hardening set and makes everything
+    /// writable again. Without this, finalized store objects survive
+    /// `tmp.cleanup()` and are left behind under `.zig-cache/tmp`.
+    pub fn releaseRoot(ctx: *Context) void {
+        _ = store.clearImmutable(ctx, ctx.root_path);
+        @import("test_helpers.zig").makeWritable(ctx.root_path);
+    }
+
     /// A signed `file://` repository registered in `ctx.configuration`. Its
     /// files live under `<root>/fixture-repo`, outside `<root>/mere`, so a
     /// `StateSnapshot` of the root never includes them.
@@ -5924,13 +5933,9 @@ test "setDirectoryReadOnly reports traversal permission failures" {
         defer restricted.close(path.currentIo());
         try restricted.setPermissions(path.currentIo(), .fromMode(0o000));
     }
-    defer {
-        if (tmp.dir.openDir(path.currentIo(), "restricted", .{ .iterate = true })) |restricted| {
-            var dir_handle = restricted;
-            defer dir_handle.close(path.currentIo());
-            dir_handle.setPermissions(path.currentIo(), .fromMode(0o755)) catch {};
-        } else |_| {}
-    }
+    // Restore through the parent: a mode-000 directory cannot itself be
+    // opened to change its mode, so it would outlive tmp.cleanup().
+    defer tmp.dir.setFilePermissions(path.currentIo(), "restricted", .fromMode(0o755), .{}) catch {};
 
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const root_path_len = try tmp.dir.realPath(path.currentIo(), &buf);
