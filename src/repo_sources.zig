@@ -59,14 +59,12 @@ pub fn requireRepositories(ctx: *Context, caches: []const *RepoCache) error{NoRe
         return ctx.fail(error.NoRepositories, config_path, "this configuration names no enabled repository; add one to it");
     }
 
-    var init_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
-    const init_command = storeInitCommand(&init_buf, ctx.root_path);
     const store_path = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store" }) catch return ctx.fail(error.NoRepositories, config_path, fallback);
     defer ctx.allocator.free(store_path);
     if (!entryExists(store_path)) {
-        return ctx.failFmt(error.NoRepositories, ctx.root_path, "this root has not been initialized; run '{s}'", .{init_command});
+        return ctx.failWith(error.NoRepositories, .{ .code = .root_not_initialized, .subject = ctx.root_path }, "this root has not been initialized", .{});
     }
-    return ctx.failFmt(error.NoRepositories, config_path, "this root has no repository configuration; run '{s}' to add the official repository", .{init_command});
+    return ctx.failWith(error.NoRepositories, .{ .code = .root_not_initialized, .subject = config_path }, "this root has no repository configuration; 'store init' adds the official repository", .{});
 }
 
 /// True when something exists at `path`. An entry that cannot be checked
@@ -74,26 +72,6 @@ pub fn requireRepositories(ctx: *Context, caches: []const *RepoCache) error{NoRe
 fn entryExists(path: []const u8) bool {
     std.Io.Dir.accessAbsolute(path_mod.currentIo(), path, .{}) catch |err| return err != error.FileNotFound;
     return true;
-}
-
-/// The command that initializes `root`, as a user would type it: no --root
-/// for the default root, and the path quoted when the shell would split it.
-fn storeInitCommand(buf: []u8, root: []const u8) []const u8 {
-    if (std.mem.eql(u8, root, "/")) return "mere store init";
-    const plain = for (root) |c| {
-        if (!(std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "/._-+,:@", c) != null)) break false;
-    } else true;
-    if (plain) return std.mem.print(buf, "mere --root {s} store init", .{root}) catch "mere --root <PATH> store init";
-    if (std.mem.indexOfScalar(u8, root, '\'') != null) return "mere --root <PATH> store init";
-    return std.mem.print(buf, "mere --root '{s}' store init", .{root}) catch "mere --root <PATH> store init";
-}
-
-test "storeInitCommand names the root only when it is not the default" {
-    var buf: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("mere store init", storeInitCommand(&buf, "/"));
-    try std.testing.expectEqualStrings("mere --root /tmp/r store init", storeInitCommand(&buf, "/tmp/r"));
-    try std.testing.expectEqualStrings("mere --root '/tmp/my root' store init", storeInitCommand(&buf, "/tmp/my root"));
-    try std.testing.expectEqualStrings("mere --root <PATH> store init", storeInitCommand(&buf, "/tmp/it's"));
 }
 
 test "requireRepositories explains an uninitialized root, a missing config and an empty one" {
@@ -111,7 +89,8 @@ test "requireRepositories explains an uninitialized root, a missing config and a
     var diag = ctx.getDiagnosticContext();
     try testing.expectEqualStrings(root, diag.subject.?);
     try testing.expect(std.mem.indexOf(u8, diag.details.?, "has not been initialized") != null);
-    try testing.expect(std.mem.indexOf(u8, diag.details.?, "store init") != null);
+    try testing.expectEqual(@as(?anyerror, error.NoRepositories), diag.err);
+    try testing.expectEqual(mere.errors.Code.root_not_initialized, diag.code.?);
 
     const store_path = try std.fs.path.join(testing.allocator, &.{ root, "mere", "store" });
     defer testing.allocator.free(store_path);

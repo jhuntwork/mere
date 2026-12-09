@@ -365,6 +365,8 @@ pub const Context = struct {
     /// Use this when the source strings may be freed before CLI reads the context.
     /// Silently fails on allocation error (diagnostic context is best-effort).
     pub fn setDiagnosticContext(self: *Context, subject: []const u8, details: ?[]const u8) void {
+        // A record that fails to allocate must not leave an older one behind.
+        self.diagnostic_context = null;
         const arena_alloc = self.getDiagArena();
 
         const subject_owned = arena_alloc.dupe(u8, subject) catch return;
@@ -382,6 +384,8 @@ pub const Context = struct {
     /// Set diagnostic context with formatted details allocated from the diagnostic arena.
     /// Silently fails on allocation error (diagnostic context is best-effort).
     pub fn setDiagnosticContextFmt(self: *Context, subject: []const u8, comptime fmt: []const u8, args: anytype) void {
+        // A record that fails to allocate must not leave an older one behind.
+        self.diagnostic_context = null;
         const arena_alloc = self.getDiagArena();
 
         const subject_owned = arena_alloc.dupe(u8, subject) catch return;
@@ -395,18 +399,61 @@ pub const Context = struct {
             .withDetails(details_owned);
     }
 
-    /// Set diagnostic context and return the provided error value.
-    /// Use this in module error returns to enforce context enrichment.
+    /// Record what failed and return `error_value`. The record is bound to
+    /// that error: if a different error reaches the command boundary, the
+    /// record is stale and is not shown.
     pub fn fail(self: *Context, error_value: anytype, subject: []const u8, details: ?[]const u8) @TypeOf(error_value) {
         self.setDiagnosticContext(subject, details);
+        self.bindDiagnostic(error_value, null, null);
         return error_value;
     }
 
-    /// Set diagnostic context with formatted details and return the provided error value.
-    /// Use this when detail formatting is required on an error path.
+    /// `fail` with formatted details.
     pub fn failFmt(self: *Context, error_value: anytype, subject: []const u8, comptime fmt: []const u8, args: anytype) @TypeOf(error_value) {
         self.setDiagnosticContextFmt(subject, fmt, args);
+        self.bindDiagnostic(error_value, null, null);
         return error_value;
+    }
+
+    pub const FailOptions = struct {
+        /// The failure's identity, when `Code.of(error_value)` would be wrong.
+        code: ?errors.Code = null,
+        /// The thing that failed: a path, package, profile or URL.
+        subject: []const u8,
+        /// The command to run next, overriding the code's default hint.
+        hint: ?[]const u8 = null,
+    };
+
+    /// `failFmt` that also records the failure's code and a hint.
+    pub fn failWith(self: *Context, error_value: anytype, options: FailOptions, comptime fmt: []const u8, args: anytype) @TypeOf(error_value) {
+        self.setDiagnosticContextFmt(options.subject, fmt, args);
+        self.bindDiagnostic(error_value, options.code, options.hint);
+        return error_value;
+    }
+
+    /// Add what this layer was doing to the record explaining `error_value`,
+    /// and return it. The leaf's record is never replaced; a stale one, made
+    /// for another error, is.
+    pub fn addContext(self: *Context, error_value: anytype, comptime fmt: []const u8, args: anytype) @TypeOf(error_value) {
+        const failure: anyerror = error_value;
+        if (self.diagnostic_context == null or !self.diagnostic_context.?.explains(failure)) {
+            self.diagnostic_context = .{ .err = failure };
+        }
+        const record = &self.diagnostic_context.?;
+        if (record.frame_count < errors.DiagnosticContext.max_frames) {
+            if (self.getDiagArena().print(fmt, args)) |frame| {
+                record.frames[record.frame_count] = frame;
+                record.frame_count += 1;
+            } else |_| {}
+        }
+        return error_value;
+    }
+
+    fn bindDiagnostic(self: *Context, failure: anyerror, code: ?errors.Code, hint: ?[]const u8) void {
+        const record = if (self.diagnostic_context) |*d| d else return;
+        record.err = failure;
+        record.code = code;
+        if (hint) |text| record.hint = self.getDiagArena().dupe(u8, text) catch null;
     }
 
     /// Reset diagnostic context and free arena memory.

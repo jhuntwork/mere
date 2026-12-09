@@ -145,6 +145,9 @@ pub const CommandResult = struct {
     exit_code: u8 = 0,
     message: ?[]const u8 = null,
     segments: ?[]const ui.Segment = null,
+    /// Lines after a failure's error line: what each layer was doing, then
+    /// the command to run next. Allocated with the message.
+    notes: []const []const u8 = &.{},
 
     /// Create error result with formatted message
     pub fn createError(allocator: std.mem.Allocator, exit_code: u8, comptime fmt: []const u8, args: anytype) !CommandResult {

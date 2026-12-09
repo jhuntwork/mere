@@ -87,6 +87,23 @@ fn activationFailure(ctx: *mere.Context, _: *const types.ParsedArgs) mere.errors
     return ctx.fail(mere.errors.MereError.CorruptData, "generation 7", "store content hash mismatch during activation");
 }
 
+fn notReadyFailure(ctx: *mere.Context, _: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
+    return ctx.failWith(mere.errors.MereError.FileSystem, .{ .code = .root_not_initialized, .subject = "/test" }, "this root has not been initialized", .{});
+}
+
+fn layeredFailure(ctx: *mere.Context, _: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
+    const leaf = ctx.failWith(mere.errors.MereError.Network, .{ .subject = "https://repo.example/repo.db", .hint = "check the mirror" }, "connection refused", .{});
+    return ctx.addContext(ctx.addContext(leaf, "refreshing repository {s}", .{"main"}), "installing {s}", .{"jq"});
+}
+
+fn staleRecordFailure(ctx: *mere.Context, _: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
+    // A lower layer failed, recorded it, and was recovered from; the command
+    // then fails for an unrelated reason that recorded nothing.
+    const recovered = ctx.fail(mere.errors.MereError.Network, "https://stale.example", "recovered from");
+    std.debug.assert(recovered == mere.errors.MereError.Network);
+    return mere.errors.MereError.PermissionDenied;
+}
+
 fn unreachableHandler(_: *mere.Context, _: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
     return error.Internal;
 }
@@ -264,10 +281,34 @@ test "final command boundary preserves category and diagnostics for representati
     try expectCommandFailure(inputFailure, 2, "recipe.kdl", "invalid package field");
     try expectCommandFailure(permissionFailure, 13, "/etc/mere", "permission denied writing configuration");
     try expectCommandFailure(filesystemFailure, 1, "/mere/store/object", "failed to open store object");
-    try expectCommandFailure(networkFailure, 1, "https://repo.example/index", "connection timed out");
-    try expectCommandFailure(integrityFailure, 1, "/tmp/package.mere", "archive hash mismatch");
+    try expectCommandFailure(networkFailure, 5, "https://repo.example/index", "connection timed out");
+    try expectCommandFailure(integrityFailure, 4, "/tmp/package.mere", "archive hash mismatch");
     try expectCommandFailure(resourceFailure, 12, "/mere/store", "insufficient space for admission");
-    try expectCommandFailure(activationFailure, 1, "generation 7", "store content hash mismatch during activation");
+    try expectCommandFailure(activationFailure, 4, "generation 7", "store content hash mismatch during activation");
+    try expectCommandFailure(notReadyFailure, 6, "this root has not been initialized", "fix: mere --root /test store init");
+}
+
+test "final command boundary shows each layer's context and the leaf's hint" {
+    try expectCommandFailure(layeredFailure, 5, "https://repo.example/repo.db", "connection refused");
+    try expectCommandFailure(layeredFailure, 5, "while refreshing repository main", "while installing jq");
+    try expectCommandFailure(layeredFailure, 5, "fix: check the mirror", "fix: check the mirror");
+}
+
+test "final command boundary leaves out a record made for a different error" {
+    var ctx = mere.Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    var capture = CaptureEmitter.init(std.testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    var cli = cli_mod.CLI.init(std.testing.allocator, "mere", &.{});
+    defer cli.deinit();
+    var probe = command.Command.init(std.testing.allocator, .{ .name = "probe", .description = "stale record" }, staleRecordFailure);
+    defer probe.deinit();
+    try cli.registerCommand(&probe);
+
+    try std.testing.expectEqual(@as(u8, 13), cli.execute(&.{ "mere", "probe" }, &ctx));
+    try std.testing.expect(capture.contains("permission denied"));
+    try std.testing.expect(!capture.contains("stale.example"));
 }
 
 test "pin add fails without ever touching gc-roots when the store lock can't be acquired" {

@@ -89,7 +89,11 @@ fn handleShell(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!type
     ctx.withDiagnosticContext(diag_ctx);
 
     std.Io.Dir.accessAbsolute(path.currentIo(), profile_root, .{}) catch |err| {
-        return try command.errorResult(ctx, err, "profile not found");
+        const failure = switch (err) {
+            error.FileNotFound => ctx.failWith(err, .{ .code = .profile_not_found, .subject = profile_name }, "{s} does not exist", .{profile_root}),
+            else => ctx.fail(err, profile_root, null),
+        };
+        return try command.errorResult(ctx, failure, "profile not found");
     };
 
     const mere_root_path = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere" }) catch |err| {

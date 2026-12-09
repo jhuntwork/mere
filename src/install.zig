@@ -835,6 +835,8 @@ pub fn uninstallPackagesFromConfig(
             var dependents: std.ArrayList(u8) = .empty;
             defer dependents.deinit(ctx.allocator);
             for (resolution.plan.sorted) |resolved| {
+                // A package that provides its own name is not its own dependent.
+                if (std.mem.eql(u8, resolved.pkg.name orelse "", removed_name)) continue;
                 for (resolved.dependency_names) |dep_name| {
                     if (std.mem.eql(u8, dep_name, removed_name)) {
                         if (dependents.items.len > 0) try dependents.appendSlice(ctx.allocator, ", ");
@@ -845,12 +847,10 @@ pub fn uninstallPackagesFromConfig(
             }
 
             if (!cascade) {
-                const msg = try ctx.allocator.print(
-                    "cannot uninstall '{s}': it is required by {s}. Use --cascade to remove dependent packages.",
-                    .{ removed_name, dependents.items },
-                );
-                emit.phaseEnd(ctx, .uninstall, false);
-                return msg;
+                return ctx.failWith(error.RequiredByDependents, .{
+                    .subject = removed_name,
+                    .hint = "add --cascade to remove the packages that need it as well",
+                }, "required by {s}", .{dependents.items});
             }
 
             // Cascade: find requested roots that transitively depend on the removed package
@@ -5846,6 +5846,15 @@ test "uninstallPackagesFromConfig cascade handles multiple independently-require
         defer before.deinit();
         try std.testing.expectEqual(@as(usize, 4), before.packages.items.len);
     }
+
+    // Without cascade the uninstall is refused, naming the dependent and
+    // recording a refusal with a hint.
+    try std.testing.expectError(error.RequiredByDependents, uninstallPackagesFromConfig(ctx, &.{"A"}, client, false, .automatic, "testprofile", false, true));
+    const refusal = ctx.getDiagnosticContext();
+    try std.testing.expectEqualStrings("A", refusal.subject.?);
+    try std.testing.expectEqualStrings("required by E", refusal.details.?);
+    try std.testing.expectEqual(mere.errors.Code.required_by_dependents, mere.errors.Code.of(refusal.err.?));
+    try std.testing.expect(std.mem.indexOf(u8, refusal.hint.?, "--cascade") != null);
 
     // Uninstall A and C with cascade. Both E (depends on A) and F (depends
     // on C) must be cascaded away too - not just whichever is checked first.

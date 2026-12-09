@@ -125,7 +125,7 @@ pub fn searchPackagesWithPolicy(
     }
 
     if (searchable_repositories == 0) {
-        return ctx.fail(SearchError.FileSystem, term, "no repository has usable verified metadata");
+        return ctx.failWith(SearchError.FileSystem, .{ .code = .no_metadata, .subject = ctx.root_path }, "every repository was skipped; see the warnings above", .{});
     }
 
     return results;

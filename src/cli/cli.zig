@@ -358,6 +358,11 @@ pub const CLI = struct {
             mere.ui.emit.logFmtSeverity(ctx, commandPhase(args.command_path), .err, "error: {s} failed", .{name});
         }
 
+        if (!result.success) {
+            for (result.notes) |note| {
+                mere.ui.emit.logFmtSeverity(ctx, commandPhase(args.command_path), .err, "  {s}", .{note});
+            }
+        }
         return result.exit_code;
     }
 

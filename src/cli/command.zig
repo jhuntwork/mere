@@ -241,13 +241,10 @@ pub const CommandRegistry = struct {
     }
 };
 
-pub fn exitCodeForError(err: MereError) u8 {
-    return switch (err) {
-        MereError.InvalidInput, MereError.MissingArgument => 2,
-        MereError.PermissionDenied => 13,
-        MereError.OutOfMemory, MereError.OutOfDisk, MereError.TooManyFiles => 12,
-        else => 1,
-    };
+/// The exit status for an error that reached a command boundary without a
+/// record of its own.
+pub fn exitCodeForError(err: anyerror) u8 {
+    return mere.errors.Code.of(err).class().exitCode();
 }
 
 /// Acquire the store lock for a mutating command. On success returns null
@@ -261,27 +258,46 @@ pub fn acquireStoreLockOrResult(ctx: *mere.Context) !?types.CommandResult {
     return null;
 }
 
-/// Map an error caught at a CLI command boundary into a failed CommandResult
-/// with a consistent exit code and a diagnostic-context-aware message.
+/// Map an error caught at a CLI command boundary into a failed CommandResult.
 ///
-/// `message_override`, if non-null, replaces the generic
-/// `getUserFriendlyMessage(err)` text for this error - use it for
-/// domain-specific errors the generic table doesn't know about (e.g.
-/// "generation not found"). Either way, whatever diagnostic context
-/// (subject/details) the failing call already set via `ctx.fail`/
-/// `ctx.setDiagnosticContext` is folded into the final message, and the
-/// exit code always goes through `exitCodeForError` rather than being
-/// hardcoded per call site.
+/// The message is `message_override`, or the generic text for `err`, followed
+/// by the subject and details the failing call recorded with `ctx.fail` or
+/// `ctx.setDiagnosticContext`. A record bound to a different error is stale
+/// and left out. The exit status comes from the record's code, else from
+/// `Code.of(err)`, so it never depends on which command surfaced the error.
+/// Notes carry the frames added with `ctx.addContext` and a hint.
 pub fn errorResult(ctx: *mere.Context, err: anyerror, message_override: ?[]const u8) !types.CommandResult {
-    const mapped_error = mere.errors.ErrorMapping.mapZigError(err);
-    const user_message = message_override orelse mere.errors.getUserFriendlyMessage(err);
-    const error_ctx = ctx.getDiagnosticContext().toErrorContext();
-    const formatted = error_ctx.formatWithMessage(ctx.allocator, user_message) catch user_message;
-    const message = if (formatted.ptr != user_message.ptr) formatted else try ctx.allocator.dupe(u8, formatted);
+    const record: mere.errors.DiagnosticContext = blk: {
+        const d = ctx.diagnostic_context orelse break :blk .{};
+        if (d.explains(err)) break :blk d;
+        ctx.debug("dropping a stale diagnostic recorded for {s}; the command failed with {s}", .{ @errorName(d.err.?), @errorName(err) });
+        break :blk .{};
+    };
+    const code = record.code orelse mere.errors.Code.of(err);
+
+    const user_message = message_override orelse
+        (if (record.code) |recorded| recorded.summary() else null) orelse
+        mere.errors.getUserFriendlyMessage(err);
+    const message = try record.toErrorContext().formatWithMessage(ctx.allocator, user_message);
+    errdefer ctx.allocator.free(message);
+
+    // Notes live in the diagnostic arena, which outlives rendering, so every
+    // caller can keep freeing only the message.
+    const arena = ctx.getDiagArena();
+    var notes: std.ArrayList([]const u8) = .empty;
+    for (record.frameSlice()) |frame| {
+        try notes.append(arena, try arena.print("while {s}", .{frame}));
+    }
+    var hint_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
+    var root_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+    const hint = record.hint orelse code.hint(&hint_buf, mere.errors.rootFlag(&root_buf, ctx.root_path));
+    if (hint) |text| try notes.append(arena, try arena.print("fix: {s}", .{text}));
+
     return types.CommandResult{
         .success = false,
-        .exit_code = exitCodeForError(mapped_error),
+        .exit_code = code.class().exitCode(),
         .message = message,
+        .notes = notes.items,
     };
 }
 
@@ -316,6 +332,19 @@ test "errorResult folds existing diagnostic context into the message" {
 
     try testing.expect(std.mem.indexOf(u8, result.message.?, "my-package") != null);
     try testing.expect(std.mem.indexOf(u8, result.message.?, "extra detail") != null);
+}
+
+test "errorResult takes the exit status from a recorded code over the error's own" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/r");
+    defer ctx.deinit();
+
+    const err = ctx.failWith(error.FileSystem, .{ .code = .profile_not_found, .subject = "work" }, "no such profile", .{});
+    const result = try errorResult(&ctx, err, null);
+    defer ctx.allocator.free(result.message.?);
+    try testing.expectEqual(@as(u8, 6), result.exit_code);
+    try testing.expectEqual(@as(usize, 1), result.notes.len);
+    try testing.expectEqualStrings("fix: mere --root /r profile list", result.notes[0]);
 }
 
 test "errorResult uses message_override for errors the generic table doesn't know" {

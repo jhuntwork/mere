@@ -45,49 +45,88 @@ pub const StandardErrors = struct {
     pub const Internal = error{Internal};
 };
 
-/// Error mapping utilities for CLI-boundary integration.
-pub const ErrorMapping = struct {
-    /// Map common Zig errors to standard vocabulary
-    pub fn mapZigError(err: anyerror) MereError {
-        return switch (err) {
-            // Preserve Mere's standard vocabulary when it crosses a boundary.
-            error.InvalidInput => MereError.InvalidInput,
-            error.MissingArgument => MereError.MissingArgument,
-            error.Network => MereError.Network,
-            error.FileSystem => MereError.FileSystem,
-            error.PermissionDenied => MereError.PermissionDenied,
-            error.CorruptData => MereError.CorruptData,
-            error.SignatureInvalid => MereError.SignatureInvalid,
-            error.OutOfMemory => MereError.OutOfMemory,
-            error.OutOfDisk => MereError.OutOfDisk,
-            error.TooManyFiles => MereError.TooManyFiles,
-            error.Internal => MereError.Internal,
+/// What a failure tells a caller that only sees the exit status: whether the
+/// invocation was wrong, whether retrying can help, and whether something
+/// must be fixed first. The value is the exit status.
+pub const ExitClass = enum(u8) {
+    /// Failed, and nothing more specific applies.
+    failed = 1,
+    /// The invocation was wrong. Retrying the same command cannot help.
+    usage = 2,
+    /// The request is understood but cannot be carried out as asked.
+    refused = 3,
+    /// A signature, key or hash did not verify. Never retry blindly.
+    trust = 4,
+    /// Worth retrying: the network, or another process holding a lock.
+    transient = 5,
+    /// A precondition is missing; the hint says how to provide it.
+    not_ready = 6,
+    /// Memory, disk space or file descriptors ran out (ENOMEM).
+    resources = 12,
+    /// Permission was denied (EACCES).
+    permission = 13,
+    /// Interrupted before finishing (128 + SIGINT).
+    interrupted = 130,
 
-            // Translate common Zig and module errors into that vocabulary.
-            error.ConnectionTimeout,
-            error.ConnectionTimedOut,
-            error.ConnectionRefused,
-            error.ConnectionResetByPeer,
-            error.NetworkUnreachable,
-            error.NetworkSubsystemFailed,
-            error.HostLookupFailed,
-            error.RepositoryUnavailable,
-            => MereError.Network,
-            error.AccessDenied,
-            error.OperationNotPermitted,
-            error.ReadOnlyFileSystem,
-            => MereError.PermissionDenied,
-            error.FileNotFound,
-            error.IsDir,
-            error.NotDir,
-            error.PathAlreadyExists,
-            error.ProcessFailed,
-            error.NoLogDirectory,
-            error.NoLogFile,
-            error.NoActiveGeneration,
-            error.LockFailed,
-            error.Locked,
-            => MereError.FileSystem,
+    pub fn exitCode(class: ExitClass) u8 {
+        return @backingInt(class);
+    }
+};
+
+/// A failure's stable identity. It decides the exit status and the default
+/// hint, independent of which command surfaced the failure.
+///
+/// A leaf that knows more than its error name says records a code with
+/// `Context.failCode`; any other error is classified by `Code.of`.
+pub const Code = enum {
+    failed,
+    internal,
+    invalid_input,
+    package_not_found,
+    root_not_initialized,
+    no_repositories,
+    no_metadata,
+    profile_not_found,
+    no_generation,
+    signing_key_missing,
+    namespaces_unavailable,
+    unsatisfiable,
+    required_by_dependents,
+    integrity,
+    network,
+    store_locked,
+    resources,
+    permission_denied,
+    interrupted,
+
+    pub fn class(code: Code) ExitClass {
+        return switch (code) {
+            .failed, .internal => .failed,
+            .invalid_input, .package_not_found => .usage,
+            .unsatisfiable, .required_by_dependents => .refused,
+            .integrity => .trust,
+            .network, .store_locked => .transient,
+            .root_not_initialized,
+            .no_repositories,
+            .no_metadata,
+            .profile_not_found,
+            .no_generation,
+            .signing_key_missing,
+            .namespaces_unavailable,
+            => .not_ready,
+            .resources => .resources,
+            .permission_denied => .permission,
+            .interrupted => .interrupted,
+        };
+    }
+
+    /// The code of an error that carries no record saying otherwise.
+    pub fn of(err: anyerror) Code {
+        return switch (err) {
+            error.Internal => .internal,
+
+            error.InvalidInput,
+            error.MissingArgument,
             error.InvalidConfig,
             error.ParseError,
             error.ParseFailed,
@@ -96,56 +135,90 @@ pub const ErrorMapping = struct {
             error.BadPathName,
             error.UnsupportedProvider,
             error.NoRoots,
+            error.NoProfileSelected,
             error.GenerationNotFound,
             error.RepositoryNotFound,
-            error.PackageNotFound,
-            error.ConflictingProvision,
-            error.ConflictingProvisions,
-            error.UnsatisfiableDependencies,
             error.DuplicateTemplate,
             error.TemplateNotFound,
-            => MereError.InvalidInput,
+            => .invalid_input,
+            error.PackageNotFound => .package_not_found,
+
+            error.UnsatisfiableDependencies,
+            error.MissingDependency,
+            error.ConflictingProvision,
+            error.ConflictingProvisions,
+            => .unsatisfiable,
+            error.RequiredByDependents => .required_by_dependents,
+
+            error.SignatureInvalid,
+            error.SignatureVerificationFailed,
+            error.ArchiveHashMismatch,
             error.ChecksumMismatch,
+            error.CorruptData,
             error.InvalidData,
             error.BadData,
             error.CorruptInput,
-            error.ManifestNotFound,
             error.InvalidManifest,
-            error.ArchiveHashMismatch,
-            error.SignatureVerificationFailed,
-            => MereError.CorruptData,
-            // Not set up yet rather than a wrong invocation: the same command
-            // succeeds once the root is initialized or configured.
-            error.NoRepositories => MereError.FileSystem,
-            error.NoSpaceLeft => MereError.OutOfDisk,
-            error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded => MereError.TooManyFiles,
-            else => MereError.Internal,
+            => .integrity,
+
+            error.Network,
+            error.ConnectionTimeout,
+            error.ConnectionTimedOut,
+            error.ConnectionRefused,
+            error.ConnectionResetByPeer,
+            error.NetworkUnreachable,
+            error.HostUnreachable,
+            error.NetworkSubsystemFailed,
+            error.HostLookupFailed,
+            error.RepositoryUnavailable,
+            => .network,
+            error.Locked, error.LockFailed => .store_locked,
+
+            error.NoRepositories => .no_repositories,
+            error.ProfileNotFound, error.ProfilesNotFound => .profile_not_found,
+            error.NoActiveGeneration, error.NoCurrentGeneration => .no_generation,
+            error.SigningKeyNotFound, error.MissingSigningKey => .signing_key_missing,
+            error.UserNamespacesDisabled, error.OverlayFsUnavailable => .namespaces_unavailable,
+
+            error.OutOfMemory,
+            error.OutOfDisk,
+            error.NoSpaceLeft,
+            error.TooManyFiles,
+            error.ProcessFdQuotaExceeded,
+            error.SystemFdQuotaExceeded,
+            => .resources,
+            error.PermissionDenied,
+            error.AccessDenied,
+            error.OperationNotPermitted,
+            error.ReadOnlyFileSystem,
+            => .permission_denied,
+            error.Canceled => .interrupted,
+
+            else => .failed,
         };
     }
 
-    /// Template for mapping module-specific errors to CLI vocabulary.
-    /// Uses runtime anyerror dispatch instead of comptime inline else to avoid
-    /// monomorphizing a branch per error variant (binary size optimization).
-    pub fn mapModuleError(comptime ModuleError: type, err: ModuleError) MereError {
-        const any: anyerror = err;
-        // Check against MereError vocabulary names (these are the standard
-        // module-level error names, not Zig stdlib errors)
-        const mere_errors = .{
-            .{ MereError.OutOfMemory, @as(anyerror, error.OutOfMemory) },
-            .{ MereError.FileSystem, @as(anyerror, error.FileSystem) },
-            .{ MereError.Network, @as(anyerror, error.Network) },
-            .{ MereError.PermissionDenied, @as(anyerror, error.PermissionDenied) },
-            .{ MereError.InvalidInput, @as(anyerror, error.InvalidInput) },
-            .{ MereError.CorruptData, @as(anyerror, error.CorruptData) },
-            .{ MereError.SignatureInvalid, @as(anyerror, error.SignatureInvalid) },
-            .{ MereError.OutOfDisk, @as(anyerror, error.OutOfDisk) },
-            .{ MereError.TooManyFiles, @as(anyerror, error.TooManyFiles) },
-            .{ MereError.Internal, @as(anyerror, error.Internal) },
+    /// What failed, when the error's own name would describe it wrongly.
+    pub fn summary(code: Code) ?[]const u8 {
+        return switch (code) {
+            .no_metadata => "repository metadata is not available",
+            else => null,
         };
-        inline for (mere_errors) |pair| {
-            if (any == pair[1]) return pair[0];
-        }
-        return MereError.Internal;
+    }
+
+    /// The next thing to try, when the code alone says what it is.
+    /// `root_flag` is "--root <path> " for a non-default root, else "".
+    pub fn hint(code: Code, buf: []u8, root_flag: []const u8) ?[]const u8 {
+        return switch (code) {
+            .root_not_initialized => std.mem.print(buf, "mere {s}store init", .{root_flag}) catch null,
+            .profile_not_found => std.mem.print(buf, "mere {s}profile list", .{root_flag}) catch null,
+            .no_metadata => std.mem.print(buf, "mere {s}sync", .{root_flag}) catch null,
+            .signing_key_missing => "mere dev key generate",
+            .network => "retry; check the network connection and any proxy settings",
+            .store_locked => "another mere command holds this root's store lock; retry when it finishes",
+            .namespaces_unavailable => "enable unprivileged user namespaces, or run as root",
+            else => null,
+        };
     }
 };
 
@@ -269,6 +342,7 @@ pub fn getUserFriendlyMessage(err: anyerror) []const u8 {
         error.NoRepositories => "no repositories are available",
         error.ConflictingProvision => "multiple packages provide the same file path",
         error.SymlinkEscapesBoundary => "package contains symlink that escapes installation boundary",
+        error.RequiredByDependents => "cannot uninstall a package that others need",
 
         // Import module errors
         error.DatabaseQueryFailed => "database operation failed",
@@ -325,6 +399,30 @@ pub const DiagnosticContext = struct {
     details: ?[]const u8 = null,
     /// Source location (for debugging)
     location: ?std.lang.SourceLocation = null,
+    /// The error this record explains, when it was recorded by
+    /// `Context.fail` and friends. A record for a different error than the
+    /// one that reached the command boundary is stale and is not shown.
+    /// Records made with `setDiagnosticContext` leave it null.
+    err: ?anyerror = null,
+    /// The failure's identity, when the leaf knows more than `Code.of(err)`.
+    code: ?Code = null,
+    /// The command to run next, overriding the code's default hint.
+    hint: ?[]const u8 = null,
+    /// What each layer above the leaf was doing, innermost first.
+    frames: [max_frames][]const u8 = undefined,
+    frame_count: u8 = 0,
+
+    pub const max_frames = 8;
+
+    /// Whether this record explains `err`.
+    pub fn explains(self: DiagnosticContext, err: anyerror) bool {
+        const bound = self.err orelse return true;
+        return bound == err;
+    }
+
+    pub fn frameSlice(self: *const DiagnosticContext) []const []const u8 {
+        return self.frames[0..self.frame_count];
+    }
 
     /// Initialize an empty diagnostic context
     pub fn init() DiagnosticContext {
@@ -356,79 +454,69 @@ pub const DiagnosticContext = struct {
     }
 };
 
-test "mapZigError maps common errors correctly" {
+test "Code.of classifies errors into exit classes" {
     const testing = std.testing;
-
-    // Test mapping of common Zig errors
-    try testing.expectEqual(MereError.InvalidInput, ErrorMapping.mapZigError(error.InvalidInput));
-    try testing.expectEqual(MereError.MissingArgument, ErrorMapping.mapZigError(error.MissingArgument));
-    try testing.expectEqual(MereError.FileSystem, ErrorMapping.mapZigError(error.FileSystem));
-    try testing.expectEqual(MereError.Network, ErrorMapping.mapZigError(error.Network));
-    try testing.expectEqual(MereError.PermissionDenied, ErrorMapping.mapZigError(error.PermissionDenied));
-    try testing.expectEqual(MereError.CorruptData, ErrorMapping.mapZigError(error.CorruptData));
-    try testing.expectEqual(MereError.SignatureInvalid, ErrorMapping.mapZigError(error.SignatureInvalid));
-    try testing.expectEqual(MereError.OutOfMemory, ErrorMapping.mapZigError(error.OutOfMemory));
-    try testing.expectEqual(MereError.OutOfDisk, ErrorMapping.mapZigError(error.OutOfDisk));
-    try testing.expectEqual(MereError.TooManyFiles, ErrorMapping.mapZigError(error.TooManyFiles));
-    try testing.expectEqual(MereError.Internal, ErrorMapping.mapZigError(error.Internal));
-
-    try testing.expectEqual(MereError.PermissionDenied, ErrorMapping.mapZigError(error.AccessDenied));
-    try testing.expectEqual(MereError.FileSystem, ErrorMapping.mapZigError(error.Locked));
-    try testing.expectEqual(MereError.InvalidInput, ErrorMapping.mapZigError(error.UnsatisfiableDependencies));
-    try testing.expectEqual(MereError.CorruptData, ErrorMapping.mapZigError(error.SignatureVerificationFailed));
-    try testing.expectEqual(MereError.FileSystem, ErrorMapping.mapZigError(error.FileNotFound));
-    try testing.expectEqual(MereError.FileSystem, ErrorMapping.mapZigError(error.IsDir));
-    try testing.expectEqual(MereError.FileSystem, ErrorMapping.mapZigError(error.NotDir));
-    try testing.expectEqual(MereError.Network, ErrorMapping.mapZigError(error.Network));
-    try testing.expectEqual(MereError.Network, ErrorMapping.mapZigError(error.ConnectionTimeout));
-    try testing.expectEqual(MereError.SignatureInvalid, ErrorMapping.mapZigError(error.SignatureInvalid));
-    try testing.expectEqual(MereError.Network, ErrorMapping.mapZigError(error.ConnectionRefused));
-    try testing.expectEqual(MereError.Network, ErrorMapping.mapZigError(error.NetworkUnreachable));
-    try testing.expectEqual(MereError.InvalidInput, ErrorMapping.mapZigError(error.InvalidConfig));
-    try testing.expectEqual(MereError.InvalidInput, ErrorMapping.mapZigError(error.ParseError));
-    try testing.expectEqual(MereError.OutOfDisk, ErrorMapping.mapZigError(error.NoSpaceLeft));
-    try testing.expectEqual(MereError.TooManyFiles, ErrorMapping.mapZigError(error.ProcessFdQuotaExceeded));
-    try testing.expectEqual(MereError.TooManyFiles, ErrorMapping.mapZigError(error.SystemFdQuotaExceeded));
-}
-
-test "mapZigError returns Internal for unknown errors" {
-    const testing = std.testing;
-
-    // Test that unknown errors map to Internal
-    const UnknownError = error{SomeUnknownError};
-    try testing.expectEqual(MereError.Internal, ErrorMapping.mapZigError(UnknownError.SomeUnknownError));
-}
-
-test "mapModuleError maps standard module errors correctly" {
-    const testing = std.testing;
-
-    // Define a test module error set
-    const TestModuleError = error{
-        OutOfMemory,
-        FileSystem,
-        Network,
-        PermissionDenied,
-        InvalidInput,
-        CorruptData,
-        SignatureInvalid,
-        OutOfDisk,
-        TooManyFiles,
-        SomeModuleSpecificError,
+    const cases = [_]struct { err: anyerror, class: ExitClass }{
+        .{ .err = error.InvalidInput, .class = .usage },
+        .{ .err = error.MissingArgument, .class = .usage },
+        .{ .err = error.PackageNotFound, .class = .usage },
+        .{ .err = error.UnsatisfiableDependencies, .class = .refused },
+        .{ .err = error.ConflictingProvision, .class = .refused },
+        .{ .err = error.RequiredByDependents, .class = .refused },
+        .{ .err = error.SignatureInvalid, .class = .trust },
+        .{ .err = error.SignatureVerificationFailed, .class = .trust },
+        .{ .err = error.ArchiveHashMismatch, .class = .trust },
+        .{ .err = error.CorruptData, .class = .trust },
+        .{ .err = error.Network, .class = .transient },
+        .{ .err = error.ConnectionTimeout, .class = .transient },
+        .{ .err = error.Locked, .class = .transient },
+        .{ .err = error.NoRepositories, .class = .not_ready },
+        .{ .err = error.ProfileNotFound, .class = .not_ready },
+        .{ .err = error.NoActiveGeneration, .class = .not_ready },
+        .{ .err = error.OutOfMemory, .class = .resources },
+        .{ .err = error.NoSpaceLeft, .class = .resources },
+        .{ .err = error.TooManyFiles, .class = .resources },
+        .{ .err = error.AccessDenied, .class = .permission },
+        .{ .err = error.PermissionDenied, .class = .permission },
+        .{ .err = error.Canceled, .class = .interrupted },
+        .{ .err = error.FileSystem, .class = .failed },
+        .{ .err = error.FileNotFound, .class = .failed },
+        .{ .err = error.Internal, .class = .failed },
     };
+    for (cases) |case| {
+        try testing.expectEqual(case.class, Code.of(case.err).class());
+    }
+    const UnknownError = error{SomeUnknownError};
+    try testing.expectEqual(Code.failed, Code.of(UnknownError.SomeUnknownError));
+    try testing.expectEqual(@as(u8, 130), ExitClass.interrupted.exitCode());
+}
 
-    // Test mapping of standard errors
-    try testing.expectEqual(MereError.OutOfMemory, ErrorMapping.mapModuleError(TestModuleError, TestModuleError.OutOfMemory));
-    try testing.expectEqual(MereError.FileSystem, ErrorMapping.mapModuleError(TestModuleError, TestModuleError.FileSystem));
-    try testing.expectEqual(MereError.Network, ErrorMapping.mapModuleError(TestModuleError, TestModuleError.Network));
-    try testing.expectEqual(MereError.PermissionDenied, ErrorMapping.mapModuleError(TestModuleError, TestModuleError.PermissionDenied));
-    try testing.expectEqual(MereError.InvalidInput, ErrorMapping.mapModuleError(TestModuleError, TestModuleError.InvalidInput));
-    try testing.expectEqual(MereError.CorruptData, ErrorMapping.mapModuleError(TestModuleError, TestModuleError.CorruptData));
-    try testing.expectEqual(MereError.SignatureInvalid, ErrorMapping.mapModuleError(TestModuleError, TestModuleError.SignatureInvalid));
-    try testing.expectEqual(MereError.OutOfDisk, ErrorMapping.mapModuleError(TestModuleError, TestModuleError.OutOfDisk));
-    try testing.expectEqual(MereError.TooManyFiles, ErrorMapping.mapModuleError(TestModuleError, TestModuleError.TooManyFiles));
+/// "--root <path> " as a user would type it before a subcommand, or "" for
+/// the default root. A path the shell would need quoting for is quoted; one
+/// with a single quote becomes a placeholder.
+pub fn rootFlag(buf: []u8, root: []const u8) []const u8 {
+    if (std.mem.eql(u8, root, "/")) return "";
+    const plain = for (root) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "/._-+,:@", c) != null)) break false;
+    } else true;
+    if (plain) return std.mem.print(buf, "--root {s} ", .{root}) catch "--root <PATH> ";
+    if (std.mem.indexOfScalar(u8, root, '\'') != null) return "--root <PATH> ";
+    return std.mem.print(buf, "--root '{s}' ", .{root}) catch "--root <PATH> ";
+}
 
-    // Test that module-specific errors map to Internal
-    try testing.expectEqual(MereError.Internal, ErrorMapping.mapModuleError(TestModuleError, TestModuleError.SomeModuleSpecificError));
+test "rootFlag names the root only when it is not the default" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("", rootFlag(&buf, "/"));
+    try std.testing.expectEqualStrings("--root /tmp/r ", rootFlag(&buf, "/tmp/r"));
+    try std.testing.expectEqualStrings("--root '/tmp/my root' ", rootFlag(&buf, "/tmp/my root"));
+    try std.testing.expectEqualStrings("--root <PATH> ", rootFlag(&buf, "/tmp/it's"));
+}
+
+test "Code.hint names the root only when one was given" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("mere store init", Code.root_not_initialized.hint(&buf, "").?);
+    try std.testing.expectEqualStrings("mere --root /r store init", Code.root_not_initialized.hint(&buf, "--root /r ").?);
+    try std.testing.expect(Code.failed.hint(&buf, "") == null);
 }
 
 test "DiagnosticContext creation and basic functionality" {
