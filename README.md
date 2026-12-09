@@ -121,6 +121,25 @@ mere store clean --dry-run
 mere store verify
 ```
 
+## Project environments
+
+A `profile.kdl` in a project directory describes the packages the project
+needs. `mere shell` in that directory enters an environment built from it:
+
+```kdl
+profile {
+    package "make" constraint=">=4"
+    package "busybox"
+}
+```
+
+Entries without an exact artifact follow the repository, so the environment
+picks up newer packages as they are published. To fix the environment, lock the
+file: `mere profile lock` writes the exact artifacts into it while keeping what
+each entry asks for, and the locked file is what you commit. `mere profile lock
+--update` moves a locked file to the newest packages its entries allow, and the
+change shows up as a diff of that one file.
+
 ## Alternate roots
 
 `--root PATH` (or `MERE_ROOT`) selects the physical storage root. Configuration,

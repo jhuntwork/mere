@@ -121,6 +121,26 @@ const apply_meta = command.CommandMeta{
     },
 };
 
+/// Lock subcommand metadata
+const lock_meta = command.CommandMeta{
+    .name = "lock",
+    .description = "Write a profile.kdl's resolved packages into the file, keeping what it asks for",
+    .args = &[_]types.Arg{
+        .{
+            .name = "file",
+            .description = "Path to profile.kdl file (default: ./profile.kdl)",
+            .required = false,
+        },
+    },
+    .flags = &[_]types.Flag{
+        .{
+            .name = "update",
+            .description = "Resolve every requested package again from its intent, ignoring the file's locked state",
+            .flag_type = .bool,
+        },
+    },
+};
+
 /// Main profile command handler
 fn handleProfile(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {
     _ = ctx;
@@ -622,6 +642,66 @@ fn performApply(ctx: *mere.Context, file_path: []const u8, profile_name: []const
     return types.CommandResult.createSuccessSegments(ctx.allocator, &segments);
 }
 
+/// Lock handler - resolves a profile.kdl and writes the resolution into it.
+/// It installs nothing and changes no profile, so it takes no store lock.
+pub fn handleLock(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {
+    const file_path = if (args.positional.len > 0) args.positional[0] else "profile.kdl";
+    const mode: mere.install.LockMode = if (args.getBool("update")) .update else .reproduce;
+    return performLock(ctx, file_path, mode) catch |err| {
+        return try command.errorResult(ctx, err, null);
+    };
+}
+
+fn performLock(ctx: *mere.Context, file_path: []const u8, mode: mere.install.LockMode) !types.CommandResult {
+    const specs = try generation_mod.readProfilePackageSpecs(ctx.allocator, file_path);
+    defer {
+        for (specs) |*s| @constCast(s).deinit(ctx.allocator);
+        ctx.allocator.free(specs);
+    }
+
+    _ = try ctx.getConfig();
+    var http_client = try mere.download.HttpTransferClient.init(ctx, command.user_agent);
+    defer mere.download.HttpTransferClient.cleanupFn(ctx, http_client);
+
+    var manifest = try mere.install.lockPackageSpecs(ctx, specs, http_client.client(), mode);
+    defer manifest.deinit();
+    const encoded = try manifest.encodeLock(ctx.allocator);
+    defer ctx.allocator.free(encoded);
+    try writeFileAtomically(ctx, file_path, encoded);
+
+    const count = try std.fmt.allocPrint(ctx.allocator, "{d}", .{manifest.packages.items.len});
+    defer ctx.allocator.free(count);
+    const segments = [_]mere.ui.Segment{
+        .{ .text = "profile ", .kind = .normal },
+        .{ .text = "locked", .kind = .success },
+        .{ .text = ": ", .kind = .normal },
+        .{ .text = file_path, .kind = .detail },
+        .{ .text = " (", .kind = .normal },
+        .{ .text = count, .kind = .detail },
+        .{ .text = " packages)", .kind = .normal },
+    };
+    return types.CommandResult.createSuccessSegments(ctx.allocator, &segments);
+}
+
+/// Replace `file_path` with `bytes` by writing a sibling temporary file and
+/// renaming it over the original, so a reader never sees a partial file.
+fn writeFileAtomically(ctx: *mere.Context, file_path: []const u8, bytes: []const u8) !void {
+    const io = path.currentIo();
+    var nonce: [8]u8 = undefined;
+    io.random(&nonce);
+    const tmp_path = try std.fmt.allocPrint(ctx.allocator, "{s}.lock-{x}", .{ file_path, nonce });
+    defer ctx.allocator.free(tmp_path);
+    const cwd = std.Io.Dir.cwd();
+    {
+        var file = try cwd.createFile(io, tmp_path, .{ .exclusive = true });
+        defer file.close(io);
+        errdefer ctx.ignore(cwd.deleteFile(io, tmp_path), "removing a partial lock file");
+        try file.writeStreamingAll(io, bytes);
+    }
+    errdefer ctx.ignore(cwd.deleteFile(io, tmp_path), "removing an unused lock file");
+    try std.Io.Dir.rename(cwd, tmp_path, cwd, file_path, io);
+}
+
 /// Create the profile command with its subcommands
 pub fn createCommand(allocator: std.mem.Allocator) !*command.Command {
     const profile_cmd = try allocator.create(command.Command);
@@ -647,6 +727,10 @@ pub fn createCommand(allocator: std.mem.Allocator) !*command.Command {
     try profile_cmd.addSubcommand(create_cmd);
     try profile_cmd.addSubcommand(delete_cmd);
     try profile_cmd.addSubcommand(apply_cmd);
+
+    const lock_cmd = try allocator.create(command.Command);
+    lock_cmd.* = command.Command.init(allocator, lock_meta, handleLock);
+    try profile_cmd.addSubcommand(lock_cmd);
 
     return profile_cmd;
 }
