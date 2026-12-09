@@ -197,33 +197,83 @@ fn buildProfileFromFile(ctx: *mere.Context, file_path: []const u8) ![]const u8 {
     const profile_name = try ctx.allocator.print("shell-{s}", .{full_hash[0..12]});
     errdefer ctx.allocator.free(profile_name);
 
-    // Skip build if this profile is already realized
     const profiles_base = try std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "profiles" });
     defer ctx.allocator.free(profiles_base);
     const root_path = try std.fs.path.join(ctx.allocator, &.{ profiles_base, profile_name, "root" });
     defer ctx.allocator.free(root_path);
+    const realized = if (std.Io.Dir.accessAbsolute(io, root_path, .{})) |_| true else |_| false;
 
-    std.Io.Dir.accessAbsolute(io, root_path, .{}) catch {
-        // The shell's stdout belongs to the command it runs: report the
-        // build on stderr so `mere shell profile.kdl -- cmd` prints only
-        // what cmd prints.
-        ctx.routeOutputToStderr(true);
-        defer ctx.routeOutputToStderr(false);
+    // A requested entry without a content hash tracks the repository, so a
+    // realized shell is refreshed for it. A fully locked file names exact
+    // artifacts and its realized shell is reused as is.
+    const unlocked = try unlockedPackages(ctx.allocator, specs);
+    defer ctx.allocator.free(unlocked);
+    if (realized and unlocked.len == 0) return profile_name;
 
+    // The shell's stdout belongs to the command it runs: report the build
+    // on stderr so `mere shell profile.kdl -- cmd` prints only what cmd
+    // prints.
+    ctx.routeOutputToStderr(true);
+    defer ctx.routeOutputToStderr(false);
+
+    if (!realized) {
         const segments = [_]mere.ui.Segment{
             .{ .text = "building shell profile from ", .kind = .normal },
             .{ .text = file_path, .kind = .detail },
         };
         emit.logSegmentsSeverity(ctx, .shell, .info, &segments);
+        try refreshShell(ctx, specs, profile_name);
+        return profile_name;
+    }
 
-        _ = try ctx.getConfig();
-        var http_client = try mere.download.HttpTransferClient.init(ctx, command.user_agent);
-        defer mere.download.HttpTransferClient.cleanupFn(ctx, http_client);
-        const client = http_client.client();
-        _ = try mere.install.installPackageSpecsFromConfig(ctx, specs, client, false, false, false, profile_name);
+    // A shell that already exists stays usable when it cannot be refreshed,
+    // for example offline: say so and enter the shell built earlier.
+    refreshShell(ctx, specs, profile_name) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        const segments = [_]mere.ui.Segment{
+            .{ .text = "could not refresh the shell for ", .kind = .normal },
+            .{ .text = file_path, .kind = .detail },
+            .{ .text = " (", .kind = .normal },
+            .{ .text = @errorName(err), .kind = .detail },
+            .{ .text = "); using the shell built earlier", .kind = .normal },
+        };
+        emit.logSegmentsSeverity(ctx, .shell, .warn, &segments);
     };
 
     return profile_name;
+}
+
+fn refreshShell(ctx: *mere.Context, specs: []const mere.generation.PackageSpec, profile_name: []const u8) !void {
+    _ = try ctx.getConfig();
+    var http_client = try mere.download.HttpTransferClient.init(ctx, command.user_agent);
+    defer mere.download.HttpTransferClient.cleanupFn(ctx, http_client);
+    _ = try mere.install.refreshProfileFromSpecs(ctx, specs, http_client.client(), profile_name);
+}
+
+/// Names of the requested entries that have no content hash. The returned
+/// slice borrows the names from `specs`.
+fn unlockedPackages(allocator: std.mem.Allocator, specs: []const mere.generation.PackageSpec) ![]const []const u8 {
+    var names: std.ArrayList([]const u8) = .empty;
+    errdefer names.deinit(allocator);
+    for (specs) |spec| {
+        if (spec.requested and spec.content_hash == null) try names.append(allocator, spec.name);
+    }
+    return names.toOwnedSlice(allocator);
+}
+
+test "only requested entries without a content hash are unlocked" {
+    const specs = [_]mere.generation.PackageSpec{
+        .{ .name = "zig" },
+        .{ .name = "make", .version = "4.4.1", .constraint_expr = "==4.4.1" },
+        .{ .name = "busybox", .version = "1.37.0", .release = 12, .content_hash = "aaaa" },
+        .{ .name = "zlib", .content_hash = "bbbb", .requested = false },
+        .{ .name = "musl", .requested = false },
+    };
+    const names = try unlockedPackages(std.testing.allocator, &specs);
+    defer std.testing.allocator.free(names);
+    try std.testing.expectEqual(@as(usize, 2), names.len);
+    try std.testing.expectEqualStrings("zig", names[0]);
+    try std.testing.expectEqualStrings("make", names[1]);
 }
 
 fn resolveProfileRoot(allocator: std.mem.Allocator, root_path: []const u8, profile_name: []const u8) ![]const u8 {

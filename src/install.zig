@@ -649,10 +649,68 @@ pub fn installPackageSpecsFromConfig(
     // Resolve
     var resolution = try resolveProfile(ctx, repocaches.items, resolver_requirements, preferred_selections, client, if (force_sync) .force else .automatic);
     defer resolution.deinit();
+    // Without this every package would be recorded as a dependency, and the
+    // profile could not later be upgraded.
+    if (requested_state) |*state| resolution.setRequestedIntent(state.packages.items);
     const result_behavior = try realizeProfile(ctx, &resolution, client, reinstall, verify_store, profile_name, null, .install, expected_profile_state);
 
     emit.phaseEnd(ctx, .install, true);
     return switch (result_behavior) {
+        .store_only_system_deferred => .store_only_system_activation_deferred,
+        .store_only_requested, .activate_profile => .completed,
+    };
+}
+
+/// Realize a named profile from profile-file specs exactly as written:
+/// locked entries select the artifacts they name, the rest resolve to the
+/// newest versions their constraints allow, and the profile's current
+/// selections are not preferred. The profile's requested packages become the
+/// file's, so this does not depend on intent recorded by an earlier build.
+/// An unchanged resolution leaves the profile as it is.
+pub fn refreshProfileFromSpecs(
+    ctx: *Context,
+    specs: []const generation.PackageSpec,
+    client: download.TransferClient,
+    profile_name: []const u8,
+) !InstallCommandOutcome {
+    if (specs.len == 0) {
+        return ctx.fail(error.InvalidInput, "package", "no package specs provided");
+    }
+    const config = ctx.configuration orelse {
+        return ctx.fail(error.InvalidConfig, "configuration", "no configuration loaded");
+    };
+    config.validate() catch {
+        return ctx.fail(error.InvalidConfig, "configuration", "invalid repository configuration");
+    };
+
+    emit.phaseStart(ctx, .install, .{ .name = profile_name });
+    errdefer emit.phaseEnd(ctx, .install, false);
+
+    var repocaches = try repo_sources.createCaches(ctx, &config);
+    defer {
+        for (repocaches.items) |rc| {
+            rc.deinit();
+            ctx.allocator.destroy(rc);
+        }
+        repocaches.deinit(ctx.allocator);
+    }
+    try repo_sources.requireRepositories(ctx, repocaches.items);
+
+    var requirements = try specsToInstallRequirements(ctx.allocator, specs);
+    defer deinitInstallRootRequirements(ctx.allocator, &requirements);
+    const resolver_requirements = try installRequirementsToResolverRequirements(ctx.allocator, requirements.items);
+    defer ctx.allocator.free(resolver_requirements);
+
+    var initial_profile_state = try loadProfileState(ctx, profile_name);
+    defer if (initial_profile_state) |*state_manifest| state_manifest.deinit();
+    const expected_profile_state = if (initial_profile_state) |*state_manifest| state_manifest else null;
+
+    var resolution = try resolveProfile(ctx, repocaches.items, resolver_requirements, &.{}, client, .automatic);
+    defer resolution.deinit();
+    resolution.setRequirementIntent(requirements.items);
+    const behavior = try realizeProfile(ctx, &resolution, client, false, false, profile_name, null, .install, expected_profile_state);
+    emit.phaseEnd(ctx, .install, true);
+    return switch (behavior) {
         .store_only_system_deferred => .store_only_system_activation_deferred,
         .store_only_requested, .activate_profile => .completed,
     };
@@ -6404,6 +6462,80 @@ const DryRunTestEnv = struct {
         return null;
     }
 };
+
+test "installing from profile specs records the requested packages and their constraints" {
+    const env = try DryRunTestEnv.init();
+    defer env.deinit();
+    const ctx = env.context();
+
+    try env.repo.addPackage("B", "1.0.0", &.{});
+    try env.repo.addPackage("A", "1.0.0", &.{"B"});
+    try env.repo.publish();
+
+    const specs = [_]generation.PackageSpec{.{ .name = "A", .constraint_expr = ">=1" }};
+    _ = try installPackageSpecsFromConfig(ctx, &specs, env.client(), false, false, false, "work");
+
+    var state = try loadRequestedRootsState(ctx, "work");
+    defer state.deinit(ctx.allocator);
+    try std.testing.expectEqual(@as(usize, 1), state.packages.items.len);
+    try std.testing.expectEqualStrings("A", state.packages.items[0].name);
+    try std.testing.expectEqualStrings(">=1", state.packages.items[0].constraint_expr.?);
+
+    // Recorded intent is what makes the profile upgradable.
+    try env.repo.addPackage("A", "2.0.0", &.{"B"});
+    try env.repo.publish();
+    _ = try upgradePackagesFromConfig(ctx, &.{"A"}, env.client(), false, .automatic, "work", false);
+    try expectProfileVersion(env, "work", "A", "2.0.0");
+}
+
+fn expectProfileVersion(env: *DryRunTestEnv, profile_name: []const u8, name: []const u8, expected: []const u8) !void {
+    const version = (try env.profileVersion(profile_name, name)) orelse return error.TestUnexpectedResult;
+    defer env.context().allocator.free(version);
+    try std.testing.expectEqualStrings(expected, version);
+}
+
+fn profileHash(ctx: *Context, profile_name: []const u8, name: []const u8) ![]u8 {
+    var state = (try loadProfileState(ctx, profile_name)) orelse return error.TestUnexpectedResult;
+    defer state.deinit();
+    for (state.packages.items) |pkg| {
+        if (std.mem.eql(u8, pkg.name, name)) return ctx.allocator.dupe(u8, pkg.content_hash);
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "refreshing a profile from specs moves unlocked entries and holds locked ones" {
+    const env = try DryRunTestEnv.init();
+    defer env.deinit();
+    const ctx = env.context();
+
+    try env.repo.addPackage("A", "1.0.0", &.{});
+    try env.repo.addPackage("B", "1.0.0", &.{});
+    try env.repo.publish();
+
+    const loose = [_]generation.PackageSpec{ .{ .name = "A" }, .{ .name = "B" } };
+    _ = try refreshProfileFromSpecs(ctx, &loose, env.client(), "shell-x");
+    const b_hash = try profileHash(ctx, "shell-x", "B");
+    defer ctx.allocator.free(b_hash);
+
+    try env.repo.addPackage("A", "2.0.0", &.{});
+    try env.repo.addPackage("B", "2.0.0", &.{});
+    try env.repo.publish();
+
+    // A tracks the repository; B is locked to the artifact first selected.
+    const mixed = [_]generation.PackageSpec{ .{ .name = "A" }, .{ .name = "B", .content_hash = b_hash } };
+    _ = try refreshProfileFromSpecs(ctx, &mixed, env.client(), "shell-x");
+    try expectProfileVersion(env, "shell-x", "A", "2.0.0");
+    try expectProfileVersion(env, "shell-x", "B", "1.0.0");
+
+    var state = (try loadRequestedRootsState(ctx, "shell-x"));
+    defer state.deinit(ctx.allocator);
+    try std.testing.expectEqual(@as(usize, 2), state.packages.items.len);
+
+    // Nothing changed: the profile is left as it is.
+    env.capture.clear();
+    _ = try refreshProfileFromSpecs(ctx, &mixed, env.client(), "shell-x");
+    try std.testing.expect(env.capture.contains("profile is already up to date"));
+}
 
 // Regression for #121: install --dry-run used to realize the profile anyway,
 // admitting packages and publishing the named-profile root.
