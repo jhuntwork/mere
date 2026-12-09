@@ -574,3 +574,108 @@ test "install, upgrade, and uninstall --dry-run leave the store, profiles, and G
     try expectDryRunCommandUnchanged(&ctx, &capture, uninstall_cmd.handleUninstall, &.{"C"}, "work");
     try testing.expect(capture.contains("uninstalled: C"));
 }
+
+fn freeResult(result: types.CommandResult) void {
+    if (result.message) |message| std.testing.allocator.free(message);
+    if (result.segments) |segments| {
+        for (segments) |segment| std.testing.allocator.free(segment.text);
+        std.testing.allocator.free(segments);
+    }
+}
+
+test "profile lock writes state through a symlink, keeps the file's mode, and changes no store state" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    defer mere.install.test_support.releaseRoot(&ctx);
+    ctx.home_dir = ctx.root_path;
+
+    var repo = try mere.install.test_support.Repo.init(&ctx);
+    defer repo.deinit();
+    try repo.addPackage("A", "1.0.0", &.{"B"});
+    try repo.addPackage("B", "1.0.0", &.{});
+    try repo.publish();
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.custom_emitter = &capture.emitter;
+    defer ctx.custom_emitter = null;
+
+    // The project lives outside the store root; its profile.kdl is a link
+    // to a shared file with a restricted mode.
+    var project = testing.tmpDir(.{ .iterate = true });
+    defer project.cleanup();
+    try project.dir.writeFile(io, .{ .sub_path = "shared.kdl", .data = "profile {\n    package \"A\" constraint=\">=1\"\n}\n" });
+    try project.dir.setFilePermissions(io, "shared.kdl", .fromMode(0o640), .{});
+    try project.dir.symLink(io, "shared.kdl", "profile.kdl", .{});
+    var project_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const project_len = try project.dir.realPath(io, &project_buf);
+    const link_path = try std.fs.path.join(testing.allocator, &.{ project_buf[0..project_len], "profile.kdl" });
+    defer testing.allocator.free(link_path);
+
+    var before = try mere.install.test_support.StateSnapshot.capture(testing.allocator, ctx.root_path);
+    defer before.deinit();
+    var args = try makeArgs(&.{link_path});
+    defer args.deinit();
+    const result = try profile_cmd.handleLock(&ctx, &args);
+    defer freeResult(result);
+    try testing.expect(result.success);
+    var after = try mere.install.test_support.StateSnapshot.capture(testing.allocator, ctx.root_path);
+    defer after.deinit();
+    try before.expectUnchanged(&after);
+
+    // The link still points at the shared file, which now holds the state.
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const link_len = try project.dir.readLink(io, "profile.kdl", &link_buf);
+    try testing.expectEqualStrings("shared.kdl", link_buf[0..link_len]);
+    const stat = try project.dir.statFile(io, "shared.kdl", .{});
+    try testing.expectEqual(@as(std.posix.mode_t, 0o640), stat.permissions.toMode() & 0o777);
+    const content = try project.dir.readFileAlloc(io, "shared.kdl", testing.allocator, .unlimited);
+    defer testing.allocator.free(content);
+    try testing.expect(std.mem.indexOf(u8, content, "content-hash=") != null);
+    try testing.expect(std.mem.indexOf(u8, content, "constraint=\">=1\"") != null);
+    try testing.expect(std.mem.indexOf(u8, content, "package \"B\"") != null);
+
+    // No temporary file is left beside it.
+    var it = project.dir.iterate();
+    var names: usize = 0;
+    while (try it.next(io)) |_| names += 1;
+    try testing.expectEqual(@as(usize, 2), names);
+
+    // A missing file is an input error that names the file.
+    var missing_args = try makeArgs(&.{"/nonexistent/profile.kdl"});
+    defer missing_args.deinit();
+    const missing = try profile_cmd.handleLock(&ctx, &missing_args);
+    defer freeResult(missing);
+    try testing.expect(!missing.success);
+    try testing.expectEqual(@as(u8, 2), missing.exit_code);
+}
+
+test "profile lock leaves a file alone that changed while it was being resolved" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile.kdl", .data = "package \"A\"\n// edited\n" });
+    const target = try std.fs.path.join(testing.allocator, &.{ ctx.root_path, "profile.kdl" });
+    defer testing.allocator.free(target);
+
+    try testing.expectError(error.InvalidInput, profile_cmd.replaceFile(&ctx, target, target, "package \"A\"\n", "locked\n"));
+    const content = try tmp.dir.readFileAlloc(io, "profile.kdl", testing.allocator, .unlimited);
+    defer testing.allocator.free(content);
+    try testing.expectEqualStrings("package \"A\"\n// edited\n", content);
+    var it = tmp.dir.iterate();
+    var names: usize = 0;
+    while (try it.next(io)) |_| names += 1;
+    try testing.expectEqual(@as(usize, 1), names);
+}
