@@ -3683,6 +3683,50 @@ fn expectPhaseNoNetwork(recipe_text: []const u8, request_no_network: bool, expec
     try std.testing.expectEqual(@as(?bool, expected), recorded_no_network);
 }
 
+fn failingRecordingNamespaceRunner(_: *mere.Context, _: namespace.EnvMode, opts: namespace.EnvOptions) anyerror!u8 {
+    recorded_no_network = opts.no_network;
+    return 1;
+}
+
+fn expectNetworkHint(recipe_text: []const u8, request_no_network: bool, expect_hint: bool) !void {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    var repo_setup = try th.setupBusyboxRepo(test_env);
+    defer repo_setup.deinit();
+
+    var dummy = th.DummyClient.init(test_env.ctx.allocator);
+    defer dummy.deinit();
+    var vt: download.TransferClient.VTable = .{ .download_file = th.dummy_download_file };
+    const client = download.TransferClient{ .ptr = @ptrCast(&dummy), .vtable = &vt };
+
+    var request = try makeHermeticTestBuildRequest(test_env, recipe_text, client);
+    defer test_env.ctx.allocator.free(request.cache_dir.?);
+    request.cache = false;
+    request.no_network = request_no_network;
+
+    var capture = CaptureEmitter.init(test_env.ctx.allocator);
+    defer capture.deinit();
+    test_env.ctx.setEmitter(&capture.emitter);
+
+    var plan = try planBuild(&test_env.ctx, request);
+    defer plan.deinit();
+    plan.state.namespace_runner = &failingRecordingNamespaceRunner;
+    try std.testing.expectError(BuildError.PhaseExecutionFailed, plan.execute());
+
+    try std.testing.expectEqual(expect_hint, capture.contains("set needs-network true"));
+}
+
+test "a failed phase hints at needs-network only when it ran without network" {
+    const recipe_text = no_network_recipe_head ++ "\n" ++ no_network_recipe_tail;
+    try expectNetworkHint(recipe_text, true, true);
+    try expectNetworkHint(recipe_text, false, false);
+    try expectNetworkHint(no_network_recipe_head ++ "\n    needs-network true\n" ++ no_network_recipe_tail, true, false);
+}
+
 const no_network_recipe_head =
     \\recipe {
     \\    name "net-policy"

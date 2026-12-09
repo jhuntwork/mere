@@ -1954,6 +1954,73 @@ test "every EnvError has a friendly message" {
     }
 }
 
+test "validateInputs rejects no_network for a shell" {
+    // `mere install` runs from inside a shell and needs the network.
+    try std.testing.expectError(EnvError.InvalidInput, validateInputs(.{ .profile_root = "/", .no_network = true }, .shell));
+    try validateInputs(.{ .profile_root = "/", .no_network = true }, .build);
+    try validateInputs(.{ .profile_root = "/" }, .shell);
+}
+
+test "network namespace keeps loopback and blocks every other destination" {
+    const Runner = struct {
+        fn exitCode(comptime code: u8) noreturn {
+            linux.exit_group(code);
+        }
+
+        fn enter(ctx: *Context, _: EnvMode, _: EnvOptions) EnvError!void {
+            const uid = linux.getuid();
+            const gid = linux.getgid();
+            switch (linux.errno(linux.unshare(linux.CLONE.NEWUSER))) {
+                .SUCCESS => {},
+                .PERM, .ACCES, .NOSPC => linux.exit_group(77),
+                else => |errno| return reportUnshareFailure(ctx, "test user namespace", errno),
+            }
+            try writeIdMappings(ctx, uid, gid, .{ .uid = uid, .gid = gid });
+            switch (linux.errno(linux.unshare(linux.CLONE.NEWNET))) {
+                .SUCCESS => {},
+                .PERM, .ACCES, .NOSPC => linux.exit_group(77),
+                else => |errno| return reportUnshareFailure(ctx, "test network namespace", errno),
+            }
+            try bringUpLoopback(ctx);
+
+            // A listener on 127.0.0.1 and a connection to it both work.
+            const listener_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+            if (linux.errno(listener_rc) != .SUCCESS) exitCode(2);
+            const listener: linux.fd_t = @intCast(listener_rc);
+            var bind_addr = linux.sockaddr.in{
+                .port = std.mem.nativeToBig(u16, 0),
+                .addr = std.mem.nativeToBig(u32, 0x7f000001),
+            };
+            if (linux.errno(linux.bind(listener, @ptrCast(&bind_addr), @sizeOf(linux.sockaddr.in))) != .SUCCESS) exitCode(3);
+            if (linux.errno(linux.listen(listener, 1)) != .SUCCESS) exitCode(4);
+            var bound: linux.sockaddr.in = undefined;
+            var bound_len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+            if (linux.errno(linux.getsockname(listener, @ptrCast(&bound), &bound_len)) != .SUCCESS) exitCode(5);
+
+            const client_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+            if (linux.errno(client_rc) != .SUCCESS) exitCode(6);
+            const client: linux.fd_t = @intCast(client_rc);
+            if (linux.errno(linux.connect(client, &bound, @sizeOf(linux.sockaddr.in))) != .SUCCESS) exitCode(7);
+
+            // Anything else has no route.
+            const outbound_rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+            if (linux.errno(outbound_rc) != .SUCCESS) exitCode(8);
+            const outbound: linux.fd_t = @intCast(outbound_rc);
+            const documentation_addr = linux.sockaddr.in{
+                .port = std.mem.nativeToBig(u16, 9),
+                .addr = std.mem.nativeToBig(u32, 0xc0000201), // 192.0.2.1, reserved for documentation
+            };
+            if (linux.errno(linux.connect(outbound, &documentation_addr, @sizeOf(linux.sockaddr.in))) != .NETUNREACH) exitCode(9);
+            exitCode(0);
+        }
+    };
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    const status = try forkAndEnterEnvWith(&ctx, .build, .{ .profile_root = "/" }, Runner.enter);
+    if (status == 77) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(u8, 0), status);
+}
+
 test "EnvError covers all error cases" {
     // Verify that we can create all error types
     const all_errors = [_]EnvError{
