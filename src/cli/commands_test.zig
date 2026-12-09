@@ -542,6 +542,7 @@ test "install, upgrade, and uninstall --dry-run leave the store, profiles, and G
     const root_len = try tmp.dir.realPath(mere.path.currentIo(), &path_buf);
     var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
     defer ctx.deinit();
+    defer mere.install.test_support.releaseRoot(&ctx);
     ctx.home_dir = ctx.root_path;
 
     var repo = try mere.install.test_support.Repo.init(&ctx);
