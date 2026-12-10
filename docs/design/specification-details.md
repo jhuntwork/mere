@@ -1965,9 +1965,13 @@ directory.
 - Intent is preserved exactly: `requested` and `constraint` are written as
   the file stated them, with an entry that had only a `version` recording
   `constraint="==<version>"` so its pin survives an update.
-- The file is written in canonical form (§6) with `schema-version` and no
-  other top-level properties, so locking the same resolution twice produces
-  identical bytes. Comments and formatting in the file are not preserved.
+- Only package entries change. Each entry the resolution keeps is rewritten
+  in place in canonical form (§6), entries it no longer needs are removed, and
+  new entries are added, sorted by name, at the end of the `profile` block.
+  Comments, blank lines, the order of entries and any other nodes stay as
+  written, and locking the same resolution twice produces identical bytes.
+  If the file's layout cannot be followed, the whole file is written in
+  canonical form with a warning that its comments were not kept.
 - The file is replaced atomically. Locking only resolves: it installs nothing
   and does not change any profile.
 

@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const kdl = @import("kdl.zig");
+const kdl_layout = @import("kdl_layout.zig");
 const errors = @import("errors.zig");
 const path_mod = @import("path.zig");
 const mere = @import("mere.zig");
@@ -387,22 +388,89 @@ pub const GenerationManifest = struct {
         }.lessThan);
 
         for (sorted) |pkg| {
-            try append(buffer, a, "    package ");
-            try appendKdlString(buffer, a, pkg.name);
-
-            try append(buffer, a, " version=");
-            try appendKdlString(buffer, a, pkg.version);
-            const release = a.print(" release={d} content-hash=", .{pkg.release}) catch return GenerationError.OutOfMemory;
-            defer a.free(release);
-            try append(buffer, a, release);
-            try appendKdlString(buffer, a, pkg.content_hash);
-            try append(buffer, a, if (pkg.requested) " requested=#true" else " requested=#false");
-            if (pkg.constraint_expr) |constraint| {
-                try append(buffer, a, " constraint=");
-                try appendKdlString(buffer, a, constraint);
-            }
+            try append(buffer, a, "    ");
+            try encodePackageEntry(buffer, a, pkg);
             try append(buffer, a, "\n");
         }
+    }
+
+    /// Write the file at `original` with this resolution's state, changing
+    /// only its package entries: each entry the resolution keeps is
+    /// rewritten in place, entries it no longer needs are removed, and new
+    /// ones are added at the end of the profile block. Comments, blank lines,
+    /// order and other nodes stay as written. Returns null when the file's
+    /// layout cannot be followed, so the caller can fall back to encodeLock.
+    pub fn encodeLockInPlace(self: *const GenerationManifest, allocator: std.mem.Allocator, original: []const u8) GenerationError!?[]u8 {
+        const specs = try parseProfilePackageSpecs(allocator, original);
+        defer {
+            for (specs) |*spec| spec.deinit(allocator);
+            allocator.free(specs);
+        }
+        var layout = kdl_layout.scanProfile(allocator, original) catch |err| switch (err) {
+            error.OutOfMemory => return GenerationError.OutOfMemory,
+            error.Unsupported => return null,
+        };
+        defer layout.deinit(allocator);
+        if (layout.packages.len != specs.len) return null;
+        for (layout.packages, specs) |node, spec| {
+            if (!firstArgNames(original, node, spec.name)) return null;
+        }
+
+        const used = allocator.alloc(bool, self.packages.items.len) catch return GenerationError.OutOfMemory;
+        defer allocator.free(used);
+        @memset(used, false);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        var cursor: usize = 0;
+        for (layout.packages, specs) |node, spec| {
+            const index = self.packageIndex(spec.name);
+            const replaced: Span = if (index == null) wholeLine(original, node.span) else node.span;
+            out.appendSlice(allocator, original[cursor..replaced.start]) catch return GenerationError.OutOfMemory;
+            if (index) |i| {
+                used[i] = true;
+                try encodePackageEntry(&out, allocator, self.packages.items[i]);
+            }
+            cursor = replaced.end;
+        }
+
+        // New entries go on lines of their own before the closing brace,
+        // indented like the file's first entry.
+        const close = layout.close_brace;
+        const close_line = lineStart(original, close);
+        const brace_alone = isBlank(original[close_line..close]);
+        const insert_at = if (brace_alone) close_line else close;
+        out.appendSlice(allocator, original[cursor..insert_at]) catch return GenerationError.OutOfMemory;
+        const indent = if (layout.packages.len > 0) lineIndent(original, layout.packages[0].span.start) else "    ";
+
+        const added = allocator.alloc(PackageEntry, self.packages.items.len) catch return GenerationError.OutOfMemory;
+        defer allocator.free(added);
+        var count: usize = 0;
+        for (self.packages.items, used) |pkg, was_used| {
+            if (was_used) continue;
+            added[count] = pkg;
+            count += 1;
+        }
+        std.mem.sort(PackageEntry, added[0..count], {}, struct {
+            fn lessThan(_: void, lhs: PackageEntry, rhs: PackageEntry) bool {
+                return std.mem.lessThan(u8, lhs.name, rhs.name);
+            }
+        }.lessThan);
+        if (count > 0 and !brace_alone) out.append(allocator, '\n') catch return GenerationError.OutOfMemory;
+        for (added[0..count]) |pkg| {
+            out.appendSlice(allocator, indent) catch return GenerationError.OutOfMemory;
+            try encodePackageEntry(&out, allocator, pkg);
+            out.append(allocator, '\n') catch return GenerationError.OutOfMemory;
+        }
+        out.appendSlice(allocator, original[insert_at..]) catch return GenerationError.OutOfMemory;
+        return out.toOwnedSlice(allocator) catch return GenerationError.OutOfMemory;
+    }
+
+    fn packageIndex(self: *const GenerationManifest, name: []const u8) ?usize {
+        for (self.packages.items, 0..) |pkg, i| {
+            if (std.mem.eql(u8, pkg.name, name)) return i;
+        }
+        return null;
     }
 
     pub fn parse(allocator: std.mem.Allocator, store_root: []const u8, input: []const u8) GenerationError!GenerationManifest {
@@ -509,6 +577,65 @@ pub const GenerationManifest = struct {
         return manifest;
     }
 };
+
+const Span = kdl_layout.Span;
+
+/// One package entry, without indentation or newline.
+fn encodePackageEntry(buffer: *std.ArrayList(u8), a: std.mem.Allocator, pkg: PackageEntry) GenerationError!void {
+    buffer.appendSlice(a, "package ") catch return GenerationError.OutOfMemory;
+    try appendKdlString(buffer, a, pkg.name);
+    buffer.appendSlice(a, " version=") catch return GenerationError.OutOfMemory;
+    try appendKdlString(buffer, a, pkg.version);
+    buffer.print(a, " release={d} content-hash=", .{pkg.release}) catch return GenerationError.OutOfMemory;
+    try appendKdlString(buffer, a, pkg.content_hash);
+    buffer.appendSlice(a, if (pkg.requested) " requested=#true" else " requested=#false") catch return GenerationError.OutOfMemory;
+    if (pkg.constraint_expr) |constraint| {
+        buffer.appendSlice(a, " constraint=") catch return GenerationError.OutOfMemory;
+        try appendKdlString(buffer, a, constraint);
+    }
+}
+
+/// Whether a scanned node's first argument is the name the parser read.
+/// Only a quoted name without escapes can be compared as written; any
+/// other spelling is accepted, since the node counts already match.
+fn firstArgNames(input: []const u8, node: kdl_layout.PackageNode, name: []const u8) bool {
+    const arg = node.first_arg orelse return false;
+    const text = input[arg.start..arg.end];
+    if (text.len < 2 or text[0] != '"' or std.mem.indexOfScalar(u8, text, '\\') != null) return true;
+    return std.mem.eql(u8, text[1 .. text.len - 1], name);
+}
+
+fn lineStart(input: []const u8, offset: usize) usize {
+    var i = offset;
+    while (i > 0 and input[i - 1] != '\n' and input[i - 1] != '\r') i -= 1;
+    return i;
+}
+
+fn lineIndent(input: []const u8, offset: usize) []const u8 {
+    const start = lineStart(input, offset);
+    return if (isBlank(input[start..offset])) input[start..offset] else "    ";
+}
+
+fn isBlank(text: []const u8) bool {
+    for (text) |c| if (c != ' ' and c != '\t') return false;
+    return true;
+}
+
+/// The span to delete to remove a node: its whole line when nothing else
+/// but a terminator shares it, otherwise the node alone.
+fn wholeLine(input: []const u8, span: Span) Span {
+    const start = lineStart(input, span.start);
+    if (!isBlank(input[start..span.start])) return span;
+    var end = span.end;
+    while (end < input.len and (input[end] == ' ' or input[end] == '\t' or input[end] == ';')) end += 1;
+    if (end < input.len and input[end] == '\r') end += 1;
+    if (end < input.len and input[end] == '\n') {
+        end += 1;
+    } else if (end < input.len) {
+        return span;
+    }
+    return .{ .start = start, .end = end };
+}
 
 /// Append `value` as a quoted KDL string, escaping what KDL requires so a
 /// value can never end the string or add properties.
@@ -1602,4 +1729,69 @@ test "encodeLock escapes names and constraints so they read back unchanged" {
     try std.testing.expectEqual(@as(usize, 1), specs.len);
     try std.testing.expectEqualStrings("we\"ird\\name", specs[0].name);
     try std.testing.expectEqualStrings(">=1\" injected=\"x\n", specs[0].constraint_expr.?);
+}
+
+fn expectLockedInPlace(original: []const u8, expected: ?[]const u8) !void {
+    const allocator = std.testing.allocator;
+    var manifest = GenerationManifest.init(allocator, 1);
+    defer manifest.deinit();
+    try manifest.addPackageWithIntent("make", "4.4", 1, "x86_64", "", "aa", true, ">=4");
+    try manifest.addPackageWithIntent("zlib", "1.3", 2, "x86_64", "", "cc", false, null);
+    try manifest.addPackageWithIntent("busybox", "1.36", 1, "x86_64", "", "bb", true, null);
+    const encoded = try manifest.encodeLockInPlace(allocator, original);
+    defer if (encoded) |bytes| allocator.free(bytes);
+    if (expected) |text| {
+        try std.testing.expectEqualStrings(text, encoded orelse return error.TestUnexpectedResult);
+    } else {
+        try std.testing.expect(encoded == null);
+    }
+}
+
+test "encodeLockInPlace changes package entries and keeps the rest of the file" {
+    try expectLockedInPlace(
+        \\// Build tools for this project.
+        \\profile {
+        \\
+        \\  // The make the build scripts expect.
+        \\  package "make" constraint=">=4" // keep at 4.x
+        \\  package "old-dep" version="1" release=1 content-hash="dd" requested=#false
+        \\  /- package "disabled"
+        \\  package "busybox"
+        \\}
+        \\
+    ,
+        \\// Build tools for this project.
+        \\profile {
+        \\
+        \\  // The make the build scripts expect.
+        \\  package "make" version="4.4" release=1 content-hash="aa" requested=#true constraint=">=4" // keep at 4.x
+        \\  /- package "disabled"
+        \\  package "busybox" version="1.36" release=1 content-hash="bb" requested=#true
+        \\  package "zlib" version="1.3" release=2 content-hash="cc" requested=#false
+        \\}
+        \\
+    );
+}
+
+test "encodeLockInPlace gives the same bytes when locked again" {
+    const locked =
+        \\profile {
+        \\    package "make" version="4.4" release=1 content-hash="aa" requested=#true constraint=">=4"
+        \\    package "busybox" version="1.36" release=1 content-hash="bb" requested=#true
+        \\    package "zlib" version="1.3" release=2 content-hash="cc" requested=#false
+        \\}
+        \\
+    ;
+    try expectLockedInPlace(locked, locked);
+}
+
+test "encodeLockInPlace handles a one-line profile and declines layouts it cannot follow" {
+    try expectLockedInPlace("profile { package \"make\"; package \"busybox\" }\n",
+        \\profile { package "make" version="4.4" release=1 content-hash="aa" requested=#true constraint=">=4"; package "busybox" version="1.36" release=1 content-hash="bb" requested=#true 
+        \\    package "zlib" version="1.3" release=2 content-hash="cc" requested=#false
+        \\}
+        \\
+    );
+    // A quoted node name is read by the parser but not by the scanner.
+    try expectLockedInPlace("profile {\n    package \"make\"\n    \"package\" \"busybox\"\n}\n", null);
 }

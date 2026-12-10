@@ -4,6 +4,7 @@ const types = @import("../types.zig");
 const command = @import("../command.zig");
 const MereError = mere.errors.MereError;
 const path = mere.path;
+const emit = mere.ui.emit;
 
 // Import profile-related modules
 const profile_mod = mere.profile;
@@ -684,7 +685,17 @@ fn performLock(ctx: *mere.Context, file_path: []const u8, mode: mere.install.Loc
 
     var manifest = try mere.install.lockPackageSpecs(ctx, specs, http_client.client(), mode);
     defer manifest.deinit();
-    const encoded = try manifest.encodeLock(ctx.allocator);
+    // Edit the file's package entries in place; a layout the scanner cannot
+    // follow is rewritten in canonical form, which loses its comments.
+    const encoded = (try manifest.encodeLockInPlace(ctx.allocator, original)) orelse blk: {
+        const segments = [_]mere.ui.Segment{
+            .{ .text = "could not keep the layout of ", .kind = .normal },
+            .{ .text = file_path, .kind = .detail },
+            .{ .text = "; writing it in canonical form, without its comments", .kind = .normal },
+        };
+        emit.logSegmentsSeverity(ctx, .profile, .warn, &segments);
+        break :blk try manifest.encodeLock(ctx.allocator);
+    };
     defer ctx.allocator.free(encoded);
     replaceFile(ctx, file_path, target, original, encoded) catch |err| switch (err) {
         error.OutOfMemory, error.InvalidInput => return err,
