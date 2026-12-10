@@ -190,6 +190,9 @@ pub fn buildProfileFromFile(ctx: *mere.Context, file_path: []const u8) ![]const 
         ctx.allocator.free(specs);
     }
     if (specs.len == 0) return error.NoProfileSelected;
+    // A file that contradicts itself is refused before any shell built
+    // from it is reused.
+    try mere.install.requireConsistentSpecs(ctx, specs, false);
 
     // Derive a deterministic profile name from file content hash
     const full_hash = mere.hash.calculateBytesHash(ctx.allocator, content) catch return error.OutOfMemory;

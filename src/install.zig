@@ -588,6 +588,7 @@ pub fn applyProfileSpecs(
     if (specs.len == 0) {
         return ctx.fail(error.InvalidInput, "package", "no package specs provided");
     }
+    try requireConsistentSpecs(ctx, specs, false);
     const config = ctx.configuration orelse {
         return ctx.fail(error.InvalidConfig, "configuration", "no configuration loaded");
     };
@@ -626,6 +627,40 @@ pub fn applyProfileSpecs(
         .store_only_system_deferred => .store_only_system_activation_deferred,
         .store_only_requested, .activate_profile => .completed,
     };
+}
+
+/// Whether an entry's recorded version is one its own constraint excludes:
+/// state that no longer matches intent, for example after the constraint
+/// was edited by hand. Without a recorded release any release counts.
+fn contradictsConstraint(spec: generation.PackageSpec) bool {
+    const version = spec.version orelse return false;
+    const constraint = spec.constraint_expr orelse return false;
+    if (spec.release) |release| {
+        return !(version_constraint.matchesConstraintExpr(constraint, version, release) catch return false);
+    }
+    const lowest = version_constraint.matchesConstraintExpr(constraint, version, 0) catch return false;
+    const highest = version_constraint.matchesConstraintExpr(constraint, version, std.math.maxInt(u32)) catch return false;
+    return !lowest and !highest;
+}
+
+/// Refuse a profile file that contradicts itself. An entry pinned by
+/// `version` alone states two intents that disagree, so the user has to
+/// change one. A locked entry's version is state that the constraint has
+/// moved past: unless `allow_stale_locks`, reproducing it would silently
+/// ignore the constraint, and `mere profile lock` resolves it again.
+pub fn requireConsistentSpecs(ctx: *Context, specs: []const generation.PackageSpec, allow_stale_locks: bool) !void {
+    for (specs) |spec| {
+        if (!contradictsConstraint(spec)) continue;
+        const locked = spec.content_hash != null;
+        if (locked and allow_stale_locks) continue;
+        const args = .{ spec.version.?, spec.constraint_expr.? };
+        const details = try if (locked)
+            ctx.allocator.print("the profile file locks version {s}, which its constraint \"{s}\" does not allow; run `mere profile lock` to resolve it again", args)
+        else
+            ctx.allocator.print("the profile file pins version {s}, which its constraint \"{s}\" does not allow; change one of them", args);
+        defer ctx.allocator.free(details);
+        return ctx.fail(error.InvalidInput, spec.name, details);
+    }
 }
 
 /// How `mere profile lock` reads a file (specification §6, §15.13).
@@ -686,8 +721,31 @@ pub fn lockPackageSpecs(
     }
     try repo_sources.requireRepositories(ctx, repocaches.items);
 
+    // A locked entry whose state its constraint excludes is resolved again
+    // from its intent, as --update would, and reported.
+    try requireConsistentSpecs(ctx, specs, true);
+    const reproduced = try ctx.allocator.dupe(generation.PackageSpec, specs);
+    defer ctx.allocator.free(reproduced);
+    if (mode == .reproduce) {
+        for (reproduced) |*spec| {
+            if (spec.content_hash == null or !contradictsConstraint(spec.*)) continue;
+            const segments = [_]mere.ui.Segment{
+                .{ .text = "resolving ", .kind = .normal },
+                .{ .text = spec.name, .kind = .detail },
+                .{ .text = " again: its constraint ", .kind = .normal },
+                .{ .text = spec.constraint_expr.?, .kind = .detail },
+                .{ .text = " does not allow the recorded version ", .kind = .normal },
+                .{ .text = spec.version.?, .kind = .detail },
+            };
+            emit.logSegmentsSeverity(ctx, .profile, .info, &segments);
+            spec.version = null;
+            spec.release = null;
+            spec.content_hash = null;
+        }
+    }
+
     var requirements = switch (mode) {
-        .reproduce => try specsToInstallRequirements(ctx.allocator, specs),
+        .reproduce => try specsToInstallRequirements(ctx.allocator, reproduced),
         .update => try specsToIntentRequirements(ctx.allocator, specs),
     };
     defer deinitInstallRootRequirements(ctx.allocator, &requirements);
@@ -6638,6 +6696,60 @@ test "locking a profile file records state and keeps intent through reproduce an
     try std.testing.expectEqualStrings(">=1", lockedEntry(&updated, "A").?.constraint_expr.?);
     try std.testing.expectEqualStrings("1.0.0", lockedEntry(&updated, "C").?.version);
     try std.testing.expect(!lockedEntry(&updated, "B").?.requested);
+}
+
+test "a lock its constraint excludes is resolved again, and a pin its constraint excludes is refused" {
+    const env = try DryRunTestEnv.init();
+    defer env.deinit();
+    const ctx = env.context();
+
+    try env.repo.addPackage("A", "1.0.0", &.{});
+    try env.repo.addPackage("C", "1.0.0", &.{});
+    try env.repo.publish();
+    const intent = [_]generation.PackageSpec{.{ .name = "A", .constraint_expr = ">=1" }};
+    var first = try lockPackageSpecs(ctx, &intent, env.client(), .reproduce);
+    defer first.deinit();
+    const old = lockedEntry(&first, "A").?;
+
+    try env.repo.addPackage("A", "2.0.0", &.{});
+    try env.repo.publish();
+
+    // The constraint was edited past the locked version: reproducing the
+    // file would ignore it, so apply and shell refuse the file, while lock
+    // resolves the entry again from its constraint.
+    const stale = [_]generation.PackageSpec{.{
+        .name = "A",
+        .version = old.version,
+        .release = old.release,
+        .content_hash = old.content_hash,
+        .constraint_expr = ">=2",
+    }};
+    try std.testing.expectError(error.InvalidInput, requireConsistentSpecs(ctx, &stale, false));
+    try std.testing.expectError(error.InvalidInput, applyProfileSpecs(ctx, &stale, env.client(), "work"));
+    try requireConsistentSpecs(ctx, &stale, true);
+    var relocked = try lockPackageSpecs(ctx, &stale, env.client(), .reproduce);
+    defer relocked.deinit();
+    try std.testing.expectEqualStrings("2.0.0", lockedEntry(&relocked, "A").?.version);
+    try std.testing.expectEqualStrings(">=2", lockedEntry(&relocked, "A").?.constraint_expr.?);
+
+    // A lock its constraint still allows is kept as it is.
+    const held = [_]generation.PackageSpec{.{
+        .name = "A",
+        .version = old.version,
+        .release = old.release,
+        .content_hash = old.content_hash,
+        .constraint_expr = ">=1",
+    }};
+    try requireConsistentSpecs(ctx, &held, false);
+    var kept = try lockPackageSpecs(ctx, &held, env.client(), .reproduce);
+    defer kept.deinit();
+    try std.testing.expectEqualStrings("1.0.0", lockedEntry(&kept, "A").?.version);
+
+    // A hand-written pin and constraint that disagree are two intents, so
+    // nothing resolves them, not even lock.
+    const conflicting = [_]generation.PackageSpec{.{ .name = "C", .version = "1.0.0", .constraint_expr = ">=2" }};
+    try std.testing.expectError(error.InvalidInput, lockPackageSpecs(ctx, &conflicting, env.client(), .reproduce));
+    try std.testing.expectError(error.InvalidInput, lockPackageSpecs(ctx, &conflicting, env.client(), .update));
 }
 
 test "updating a lock drops dependencies no requested package needs" {

@@ -560,6 +560,14 @@ full set. Locked packages enter as hard constraints (strongest possible pin).
 The resolver checks consistency across all packages and fails early if
 constraints conflict.
 
+A file must not contradict itself: an entry's `version` must satisfy its own
+`constraint`. In reproduce mode, `mere profile apply` and `mere shell` refuse a
+file whose entry does not, naming the entry. For a locked entry the version is
+state the constraint has moved past (the constraint was edited after
+locking), and `mere profile lock` resolves it again (§15.13). For an entry
+pinned by `version` alone, the pin and the constraint are two intents that
+disagree, and the user must change one; `mere profile lock` refuses it too.
+
 Entries with `requested=#false` are dependencies. They are carried so that a
 locked file reproduces the whole closure; resolving never treats one as asked
 for, and an update drops any dependency that no requested package needs.
@@ -592,7 +600,8 @@ optionally `release`) is present, the resolver selects exactly that version.
 When only `constraint` is present, the resolver selects the newest version
 that satisfies it. When only the name is present, the resolver picks the
 latest version. A `constraint` on an entry with `requested=#false` is
-invalid.
+invalid. An entry whose `version` its own `constraint` does not allow is
+refused (see the input resolution gradient above).
 
 **Not in the format:**
 
@@ -1956,7 +1965,8 @@ and exactly what it gets. `file` defaults to `profile.kdl` in the current
 directory.
 
 - **Without `--update`**: resolve the file in reproduce mode. Locked entries
-  keep their state; every other requested entry is resolved and gains
+  keep their state, except one whose `constraint` no longer allows its
+  `version`, which is resolved again from its constraint and reported; every other requested entry is resolved and gains
   `version`, `release` and `content-hash`; dependencies are added with
   `requested=#false`. Locking an already locked file changes nothing.
 - **With `--update`**: resolve the file in update mode, ignoring its state, and
