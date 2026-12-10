@@ -247,8 +247,17 @@ pub fn scanElfMetadata(ctx: *Context, path: []const u8) !ElfScanResult {
 
     if (dynamic_section_offset == 0) {
         ctx.debug("no dynamic section found in elf file", .{});
+        var deps = std.array_list.Managed(Dependency).init(ctx.allocator);
+        errdefer {
+            for (deps.items) |item| {
+                var owned = item;
+                owned.deinit(ctx.allocator);
+            }
+            deps.deinit();
+        }
+        try appendInterpreterDependency(ctx, path, &file, file_size, elf_header, &deps);
         return .{
-            .deps = std.array_list.Managed(Dependency).init(ctx.allocator),
+            .deps = deps,
             .provisions = std.array_list.Managed(Provision).init(ctx.allocator),
         };
     }
@@ -339,21 +348,43 @@ pub fn scanElfMetadata(ctx: *Context, path: []const u8) !ElfScanResult {
         try provisions.append(.{ .resource = resource, .prov_type = .elf_soname });
     }
 
-    var elf_header_for_phdr: std.elf.Elf64_Ehdr = undefined;
-    _ = file.readPositionalAll(io, std.mem.asBytes(&elf_header_for_phdr), 0) catch |err| {
-        return ctx.fail(err, path, "failed to read ELF header for program headers");
-    };
+    try appendInterpreterDependency(ctx, path, &file, file_size, elf_header, &deps);
 
-    const phoff = elf_header_for_phdr.e_phoff;
-    const phentsize = elf_header_for_phdr.e_phentsize;
-    const phnum = elf_header_for_phdr.e_phnum;
+    return .{ .deps = deps, .provisions = provisions };
+}
 
-    var i: usize = 0;
-    while (i < phnum) : (i += 1) {
-        const ph_offset = std.math.mul(u64, i, phentsize) catch continue;
-        const total_ph_offset = std.math.add(u64, phoff, ph_offset) catch continue;
+/// Appends the PT_INTERP program header as an interpreter dependency.
+///
+/// A binary can name an interpreter and still carry no `.dynamic` section
+/// (a custom or static-PIE style layout), so the interpreter scan cannot
+/// live behind the `.dynamic` lookup.
+fn appendInterpreterDependency(
+    ctx: *Context,
+    path: []const u8,
+    file: *std.Io.File,
+    file_size: u64,
+    elf_header: std.elf.Elf64_Ehdr,
+    deps: *std.array_list.Managed(Dependency),
+) !void {
+    const allocator = ctx.allocator;
+    const io = path_mod.currentIo();
+    const phoff = elf_header.e_phoff;
+    const phentsize = elf_header.e_phentsize;
+    const phnum = elf_header.e_phnum;
 
-        if (total_ph_offset + @sizeOf(Elf64Phdr) > file_size) continue;
+    // Bound the table by the file size before multiplying, so that neither
+    // `i * phentsize` nor `phoff + entry` can overflow, and a header that runs
+    // past the end of the file is skipped instead of panicking in a safe build.
+    const header_size: u64 = @sizeOf(Elf64Phdr);
+    if (phentsize == 0 or phoff > file_size) return;
+    const span = file_size - phoff;
+    if (span < header_size) return;
+    const last_entry = (span - header_size) / phentsize;
+    const limit = @min(@as(u64, phnum), last_entry + 1);
+
+    var i: u64 = 0;
+    while (i < limit) : (i += 1) {
+        const total_ph_offset = phoff + i * phentsize;
 
         var phdr: Elf64Phdr = undefined;
         _ = try file.readPositionalAll(io, std.mem.asBytes(&phdr), total_ph_offset);
@@ -377,11 +408,9 @@ pub fn scanElfMetadata(ctx: *Context, path: []const u8) !ElfScanResult {
                     try deps.append(.{ .resource = resource, .dep_type = .elf_interpreter });
                 }
             }
-            break;
+            return;
         }
     }
-
-    return .{ .deps = deps, .provisions = provisions };
 }
 
 fn isSharedObjectBasename(name: []const u8) bool {
@@ -834,6 +863,65 @@ test "scanElfMetadata with actual dependencies and sonames" {
         try std.testing.expect(found_libc);
         try std.testing.expect(found_interpreter);
     }
+}
+
+test "scanElfMetadata records the interpreter when there is no .dynamic section" {
+    const test_helpers = @import("test_helpers.zig");
+    var test_env = try test_helpers.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const allocator = std.testing.allocator;
+    const io = path_mod.currentIo();
+
+    var src = try path_mod.openExistingFile(test_helpers.elfFixture("dummy"));
+    defer src.close(io);
+    const size = (try src.stat(io)).size;
+    const bytes = try allocator.alloc(u8, @intCast(size));
+    defer allocator.free(bytes);
+    _ = try src.readPositionalAll(io, bytes, 0);
+
+    // Remove the section header table, so no `.dynamic` section can be
+    // found, and leave the program headers (and their PT_INTERP) in place.
+    const ehdr = std.elf.Elf64_Ehdr;
+    std.mem.writeInt(u64, bytes[@offsetOf(ehdr, "e_shoff")..][0..8], 0, .little);
+    std.mem.writeInt(u16, bytes[@offsetOf(ehdr, "e_shentsize")..][0..2], 0, .little);
+    std.mem.writeInt(u16, bytes[@offsetOf(ehdr, "e_shnum")..][0..2], 0, .little);
+    std.mem.writeInt(u16, bytes[@offsetOf(ehdr, "e_shstrndx")..][0..2], 0, .little);
+
+    const target = try std.fs.path.join(allocator, &.{ test_env.path, "no-dynamic" });
+    defer allocator.free(target);
+    var out = try std.Io.Dir.createFileAbsolute(io, target, .{});
+    try out.writeStreamingAll(io, bytes);
+    out.close(io);
+
+    var result = try scanElfMetadata(&test_env.ctx, target);
+    defer {
+        for (result.deps.items) |item| {
+            var owned = item;
+            owned.deinit(test_env.ctx.allocator);
+        }
+        result.deps.deinit();
+
+        for (result.provisions.items) |item| {
+            var owned = item;
+            owned.deinit(test_env.ctx.allocator);
+        }
+        result.provisions.deinit();
+    }
+
+    // Only the interpreter is checked. The scan finds DT_NEEDED through the
+    // section headers, so a file without them keeps its interpreter but loses
+    // its library dependencies; a PT_DYNAMIC scan is a follow-up.
+    var found_interpreter = false;
+    for (result.deps.items) |dep| {
+        if (dep.dep_type == pkg.DependencyType.elf_interpreter) {
+            try std.testing.expectEqualStrings(test_helpers.fixture_interpreter, dep.resource);
+            found_interpreter = true;
+        }
+    }
+    try std.testing.expect(found_interpreter);
 }
 
 test "readElfMachineAt returns machine for valid ELF" {

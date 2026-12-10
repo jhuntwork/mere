@@ -23,7 +23,7 @@
 3 cli/main.zig
 7 dinit.zig
 5 download.zig
-7 elf.zig
+5 elf.zig
 3 errors.zig
 2 etc.zig
 1 extract.zig
