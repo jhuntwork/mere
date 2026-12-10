@@ -617,7 +617,7 @@ test "profile lock writes state through a symlink, keeps the file's mode, and ch
     // to a shared file with a restricted mode.
     var project = testing.tmpDir(.{ .iterate = true });
     defer project.cleanup();
-    try project.dir.writeFile(io, .{ .sub_path = "shared.kdl", .data = "profile {\n    package \"A\" constraint=\">=1\"\n}\n" });
+    try project.dir.writeFile(io, .{ .sub_path = "shared.kdl", .data = "// shared tools\nprofile {\n    package \"A\" constraint=\">=1\" // the entry point\n}\n" });
     try project.dir.setFilePermissions(io, "shared.kdl", .fromMode(0o640), .{});
     try project.dir.symLink(io, "shared.kdl", "profile.kdl", .{});
     var project_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -647,6 +647,9 @@ test "profile lock writes state through a symlink, keeps the file's mode, and ch
     try testing.expect(std.mem.indexOf(u8, content, "content-hash=") != null);
     try testing.expect(std.mem.indexOf(u8, content, "constraint=\">=1\"") != null);
     try testing.expect(std.mem.indexOf(u8, content, "package \"B\"") != null);
+    // The lock changes package entries only: comments stay where they were.
+    try testing.expect(std.mem.startsWith(u8, content, "// shared tools\nprofile {\n    package \"A\" version="));
+    try testing.expect(std.mem.indexOf(u8, content, " // the entry point\n") != null);
 
     // No temporary file is left beside it.
     var it = project.dir.iterate();

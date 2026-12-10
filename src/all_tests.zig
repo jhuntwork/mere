@@ -30,6 +30,7 @@ test {
     _ = @import("init.zig");
     _ = @import("install.zig");
     _ = @import("kdl.zig");
+    _ = @import("kdl_layout.zig");
     _ = @import("manifest.zig");
     _ = @import("mere.zig");
     _ = @import("meta.zig");

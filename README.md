@@ -136,7 +136,8 @@ profile {
 Entries without an exact artifact follow the repository, so the environment
 picks up newer packages as they are published. To fix the environment, lock the
 file: `mere profile lock` writes the exact artifacts into it while keeping what
-each entry asks for, and the locked file is what you commit. `mere profile lock
+each entry asks for, and the locked file is what you commit. Only the package
+entries change; comments and the rest of the file stay as you wrote them. `mere profile lock
 --update` moves a locked file to the newest packages its entries allow, and the
 change shows up as a diff of that one file.
 
