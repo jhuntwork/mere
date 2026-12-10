@@ -25,6 +25,7 @@ const projection_index = @import("projection_index.zig");
 const path_safety = @import("path_safety.zig");
 const profile = @import("profile.zig");
 const generation = @import("generation.zig");
+const change_plan = @import("plan.zig");
 const activation = @import("activation.zig");
 const gcroots = @import("gcroots.zig");
 const scratch = @import("scratch.zig");
@@ -222,170 +223,182 @@ fn manifestsEqual(left: ?*const generation.GenerationManifest, right: ?*const ge
     return true;
 }
 
+/// Report what publishing `sorted` as the new state of `profile_name` changes,
+/// package by package. Install, upgrade, uninstall and profile apply use this
+/// for both a preview and an applied run, so the two cannot describe the same
+/// change differently.
 fn emitResolutionDiff(
     ctx: *Context,
     profile_name: []const u8,
     sorted: []const resolver.ResolvedPackage,
     phase: ui.Phase,
 ) void {
-    const profile_dir = getProfileDir(ctx, profile_name) catch return;
-    defer ctx.allocator.free(profile_dir);
-
-    const current = (loadCurrentManifest(ctx, profile_name, profile_dir) catch |err| {
-        // Listing every package as added would misstate the change.
-        emit.logFmtSeverity(ctx, phase, .warn, "cannot read the current state of profile {s} ({s}), so changes are not listed", .{ profile_name, @errorName(err) });
-        return;
-    }) orelse {
-        var buf: [32]u8 = undefined;
-        const count_text = std.mem.print(&buf, "{d}", .{sorted.len}) catch return;
-        const segments = [_]mere.ui.Segment{
-            .{ .text = count_text, .kind = .detail },
-            .{ .text = " packages added", .kind = .success },
-        };
-        emit.logSegmentsSeverity(ctx, phase, .info, &segments);
-        return;
+    writeResolutionDiff(ctx, profile_name, sorted, phase) catch |err| {
+        emit.logFmtSeverity(ctx, phase, .warn, "cannot list the changes to profile {s} ({s})", .{ profile_name, @errorName(err) });
     };
-    defer {
-        var m = current;
-        m.deinit();
-    }
-
-    var current_by_name = std.StringHashMap([]const u8).init(ctx.allocator);
-    defer current_by_name.deinit();
-    for (current.packages.items) |pkg| {
-        current_by_name.put(pkg.name, pkg.content_hash) catch return;
-    }
-
-    var new_by_name = std.StringHashMap(void).init(ctx.allocator);
-    defer new_by_name.deinit();
-    for (sorted) |resolved| {
-        if (resolved.pkg.name) |name| new_by_name.put(name, {}) catch return;
-    }
-
-    var installed: std.ArrayList([]const u8) = .empty;
-    defer installed.deinit(ctx.allocator);
-    var uninstalled: std.ArrayList([]const u8) = .empty;
-    defer uninstalled.deinit(ctx.allocator);
-    var upgraded: std.ArrayList([]const u8) = .empty;
-    defer upgraded.deinit(ctx.allocator);
-    var unchanged: usize = 0;
-
-    for (sorted) |resolved| {
-        const name = resolved.pkg.name orelse continue;
-        if (current_by_name.get(name)) |old_hash| {
-            if (std.mem.eql(u8, old_hash, resolved.pkg.content_hash)) {
-                unchanged += 1;
-            } else {
-                upgraded.append(ctx.allocator, name) catch return;
-            }
-        } else {
-            installed.append(ctx.allocator, name) catch return;
-        }
-    }
-
-    for (current.packages.items) |pkg| {
-        if (!new_by_name.contains(pkg.name)) {
-            uninstalled.append(ctx.allocator, pkg.name) catch return;
-        }
-    }
-
-    emitDiffCounts(ctx, phase, installed.items, uninstalled.items, upgraded.items, unchanged);
 }
 
-fn emitProfileDiff(
+fn writeResolutionDiff(
     ctx: *Context,
     profile_name: []const u8,
-    new_packages: []const generation.PackageEntry,
+    sorted: []const resolver.ResolvedPackage,
     phase: ui.Phase,
-) void {
-    const profile_dir = getProfileDir(ctx, profile_name) catch return;
+) !void {
+    const profile_dir = try getProfileDir(ctx, profile_name);
     defer ctx.allocator.free(profile_dir);
 
-    const current = (loadCurrentManifest(ctx, profile_name, profile_dir) catch |err| {
+    var current = (loadCurrentManifest(ctx, profile_name, profile_dir) catch |err| {
         // Listing every package as added would misstate the change.
         emit.logFmtSeverity(ctx, phase, .warn, "cannot read the current state of profile {s} ({s}), so changes are not listed", .{ profile_name, @errorName(err) });
         return;
-    }) orelse {
-        var buf: [32]u8 = undefined;
-        const count_text = std.mem.print(&buf, "{d}", .{new_packages.len}) catch return;
-        const segments = [_]mere.ui.Segment{
-            .{ .text = count_text, .kind = .detail },
-            .{ .text = " packages added", .kind = .success },
-        };
-        emit.logSegmentsSeverity(ctx, phase, .info, &segments);
-        return;
-    };
-    defer {
-        var m = current;
-        m.deinit();
-    }
+    });
+    defer if (current) |*m| m.deinit();
 
-    var current_by_name = std.StringHashMap(generation.PackageEntry).init(ctx.allocator);
-    defer current_by_name.deinit();
-    for (current.packages.items) |pkg| {
-        current_by_name.put(pkg.name, pkg) catch return;
-    }
-
-    var new_by_name = std.StringHashMap(void).init(ctx.allocator);
-    defer new_by_name.deinit();
-    for (new_packages) |pkg| {
-        new_by_name.put(pkg.name, {}) catch return;
-    }
-
-    var installed: std.ArrayList([]const u8) = .empty;
-    defer installed.deinit(ctx.allocator);
-    var uninstalled: std.ArrayList([]const u8) = .empty;
-    defer uninstalled.deinit(ctx.allocator);
-    var upgraded: std.ArrayList([]const u8) = .empty;
-    defer upgraded.deinit(ctx.allocator);
-    var unchanged: usize = 0;
-
-    for (new_packages) |pkg| {
-        if (current_by_name.get(pkg.name)) |old| {
-            if (std.mem.eql(u8, old.content_hash, pkg.content_hash)) {
-                unchanged += 1;
-            } else {
-                upgraded.append(ctx.allocator, pkg.name) catch return;
-            }
-        } else {
-            installed.append(ctx.allocator, pkg.name) catch return;
+    const current_members = try ctx.allocator.alloc(change_plan.Member, if (current) |m| m.packages.items.len else 0);
+    defer ctx.allocator.free(current_members);
+    if (current) |m| {
+        for (m.packages.items, current_members) |pkg, *out| {
+            out.* = .{
+                .name = pkg.name,
+                .version = pkg.version,
+                .release = pkg.release,
+                .content_hash = pkg.content_hash,
+                .requested = pkg.requested,
+            };
         }
     }
 
-    for (current.packages.items) |pkg| {
-        if (!new_by_name.contains(pkg.name)) {
-            uninstalled.append(ctx.allocator, pkg.name) catch return;
-        }
+    var next_members: std.ArrayList(change_plan.Member) = .empty;
+    defer next_members.deinit(ctx.allocator);
+    for (sorted) |resolved| {
+        try next_members.append(ctx.allocator, .{
+            .name = resolved.pkg.name orelse continue,
+            .version = resolved.pkg.version orelse "",
+            .release = resolved.pkg.release orelse 0,
+            .content_hash = resolved.pkg.content_hash,
+            .requested = resolved.requested,
+            .dependency_names = resolved.dependency_names,
+        });
     }
 
-    emitDiffCounts(ctx, phase, installed.items, uninstalled.items, upgraded.items, unchanged);
+    var plan = try change_plan.planChange(ctx.allocator, current_members, next_members.items);
+    defer plan.deinit();
+    try emitPlan(ctx, phase, &plan);
 }
 
-fn emitDiffCounts(
-    ctx: *Context,
-    phase: ui.Phase,
-    installed_names: []const []const u8,
-    uninstalled_names: []const []const u8,
-    upgraded_names: []const []const u8,
-    unchanged: usize,
-) void {
-    if (installed_names.len > 0) {
-        emitNamedDiffLine(ctx, phase, "installed: ", .success, installed_names);
+/// One line per changed package, in aligned columns: the change, the name,
+/// the artifact or the artifacts it moves between, and why a package that was
+/// not asked for is involved. Then the count of packages left as they are.
+fn emitPlan(ctx: *Context, phase: ui.Phase, plan: *const change_plan.Plan) !void {
+    const allocator = ctx.allocator;
+    const artifact_texts = try allocator.alloc([]u8, plan.entries.len);
+    var built: usize = 0;
+    defer {
+        for (artifact_texts[0..built]) |text| allocator.free(text);
+        allocator.free(artifact_texts);
     }
-    if (uninstalled_names.len > 0) {
-        emitNamedDiffLine(ctx, phase, "uninstalled: ", .warn, uninstalled_names);
+
+    var change_width: usize = 0;
+    var name_width: usize = 0;
+    var artifact_width: usize = 0;
+    for (plan.entries) |entry| {
+        artifact_texts[built] = try formatPlanArtifacts(allocator, entry);
+        built += 1;
+        change_width = @max(change_width, entry.change.label().len);
+        name_width = @max(name_width, entry.name.len);
+        artifact_width = @max(artifact_width, displayWidth(artifact_texts[built - 1]));
     }
-    if (upgraded_names.len > 0) {
-        emitNamedDiffLine(ctx, phase, "upgraded: ", .detail, upgraded_names);
+
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(allocator);
+    for (plan.entries, artifact_texts) |entry, artifact_text| {
+        line.clearRetainingCapacity();
+        const reason = try formatPlanReason(allocator, entry);
+        defer if (reason) |text| allocator.free(text);
+
+        // Segments borrow from `line`, so lay out every piece first.
+        const change_label = entry.change.label();
+        try line.appendSlice(allocator, change_label);
+        try line.appendNTimes(allocator, ' ', change_width - change_label.len + 2);
+        const name_start = line.items.len;
+        try line.appendSlice(allocator, entry.name);
+        const name_end = line.items.len;
+        if (reason != null or artifact_text.len > 0) {
+            try line.appendNTimes(allocator, ' ', name_width - entry.name.len + 2);
+        }
+        try line.appendSlice(allocator, artifact_text);
+        const artifact_end = line.items.len;
+        if (reason) |text| {
+            try line.appendNTimes(allocator, ' ', artifact_width - displayWidth(artifact_text) + 2);
+            try line.appendSlice(allocator, text);
+        }
+
+        const change_kind: mere.ui.SegmentKind = switch (entry.change) {
+            .add => .success,
+            .remove => .warn,
+            .upgrade, .downgrade, .replace => .detail,
+        };
+        const segments = [_]mere.ui.Segment{
+            .{ .text = "  ", .kind = .normal },
+            .{ .text = line.items[0..name_start], .kind = change_kind },
+            .{ .text = line.items[name_start..name_end], .kind = .normal },
+            .{ .text = line.items[name_end..artifact_end], .kind = .detail },
+            .{ .text = line.items[artifact_end..], .kind = .normal },
+        };
+        emit.logSegmentsSeverity(ctx, phase, .info, &segments);
     }
-    if (unchanged > 0) {
-        var buf: [32]u8 = undefined;
-        const text = std.mem.print(&buf, "{d} unchanged", .{unchanged}) catch return;
+
+    if (plan.unchanged > 0) {
+        var buf: [48]u8 = undefined;
+        const text = try std.mem.print(&buf, "  {d} unchanged", .{plan.unchanged});
         const segments = [_]mere.ui.Segment{
             .{ .text = text, .kind = .normal },
         };
         emit.logSegmentsSeverity(ctx, phase, .info, &segments);
     }
+}
+
+/// "1.0.0-1 → 2.0.0-1" for an upgrade or downgrade; one version otherwise,
+/// since a replacement keeps its version and release.
+fn formatPlanArtifacts(allocator: std.mem.Allocator, entry: change_plan.Entry) ![]u8 {
+    if (entry.old) |old| {
+        if (entry.new) |new| {
+            if (entry.change == .replace) return allocator.print("{s}-{d}", .{ new.version, new.release });
+            return allocator.print("{s}-{d} → {s}-{d}", .{ old.version, old.release, new.version, new.release });
+        }
+        return allocator.print("{s}-{d}", .{ old.version, old.release });
+    }
+    const new = entry.new orelse return allocator.dupe(u8, "");
+    return allocator.print("{s}-{d}", .{ new.version, new.release });
+}
+
+/// Why a package that was not asked for is part of the change, if it is.
+fn formatPlanReason(allocator: std.mem.Allocator, entry: change_plan.Entry) !?[]u8 {
+    switch (entry.change) {
+        .remove => return if (entry.requested) null else try allocator.dupe(u8, "no longer needed"),
+        .replace => return try allocator.dupe(u8, "different build of the same version"),
+        .add, .upgrade, .downgrade => {
+            if (entry.requested or entry.needed_by.len == 0) return null;
+            const shown_max = 3;
+            var text: std.ArrayList(u8) = .empty;
+            errdefer text.deinit(allocator);
+            try text.appendSlice(allocator, "needed by ");
+            for (entry.needed_by[0..@min(entry.needed_by.len, shown_max)], 0..) |name, i| {
+                if (i > 0) try text.appendSlice(allocator, ", ");
+                try text.appendSlice(allocator, name);
+            }
+            if (entry.needed_by.len > shown_max) {
+                try text.print(allocator, " and {d} more", .{entry.needed_by.len - shown_max});
+            }
+            return try text.toOwnedSlice(allocator);
+        },
+    }
+}
+
+/// Columns are counted in code points: names and versions are ASCII, and the
+/// arrow is one character wide.
+fn displayWidth(text: []const u8) usize {
+    return std.unicode.utf8CountCodepoints(text) catch text.len;
 }
 
 fn emitNamedDiffLine(ctx: *Context, phase: ui.Phase, label: []const u8, kind: mere.ui.SegmentKind, names: []const []const u8) void {
@@ -1886,7 +1899,7 @@ pub fn realizeProfile(
     // Emit profile diff summary
     if (profile_name) |prof_name| {
         if (target_profile_path == null) {
-            emitProfileDiff(ctx, prof_name, installed_packages.items, phase);
+            emitResolutionDiff(ctx, prof_name, resolution.plan.sorted, phase);
         }
     }
 
@@ -6009,17 +6022,16 @@ pub const test_support = struct {
             return false;
         }
 
-        /// The profile-diff lines: what is installed, removed, upgraded, or
-        /// unchanged. Previews and real operations both report these.
+        /// The plan lines: one per changed package, then the unchanged
+        /// count. Previews and real operations both report these.
         pub fn transactionLines(self: *const CaptureEmitter, allocator: std.mem.Allocator) ![]const []const u8 {
             var out: std.ArrayList([]const u8) = .empty;
             errdefer out.deinit(allocator);
             for (self.lines.items) |line| {
-                const is_transaction = std.mem.startsWith(u8, line, "installed: ") or
-                    std.mem.startsWith(u8, line, "uninstalled: ") or
-                    std.mem.startsWith(u8, line, "upgraded: ") or
-                    std.mem.endsWith(u8, line, " unchanged") or
-                    std.mem.endsWith(u8, line, " packages added");
+                var is_transaction = std.mem.startsWith(u8, line, "  ") and std.mem.endsWith(u8, line, " unchanged");
+                inline for (@typeInfo(change_plan.Change).@"enum".field_names) |name| {
+                    if (std.mem.startsWith(u8, line, "  " ++ name ++ " ")) is_transaction = true;
+                }
                 if (is_transaction) try out.append(allocator, line);
             }
             return out.toOwnedSlice(allocator);
@@ -7015,7 +7027,7 @@ test "install dry-run into a populated profile holds unrelated packages and prev
 
     const preview = try env.takeTransactionLines();
     defer env.freeLines(preview);
-    try DryRunTestEnv.expectLines(&.{ "installed: D", "2 unchanged" }, preview);
+    try DryRunTestEnv.expectLines(&.{ "  add  D  1.0.0-1", "  2 unchanged" }, preview);
 
     _ = try installPackagesFromConfig(ctx, &.{"D"}, env.client(), "work", .{});
     const real = try env.takeTransactionLines();
@@ -7049,14 +7061,14 @@ test "install dry-run for the system profile and the store alone changes nothing
     const system_outcome = try installPackagesFromConfig(ctx, &.{ "A", "C" }, env.client(), "system", .{ .dry_run = true });
     if (store.isPrivileged()) {
         try std.testing.expectEqual(InstallCommandOutcome.completed, system_outcome);
-        try std.testing.expect(env.capture.contains("packages added") or env.capture.contains("installed: "));
+        try std.testing.expect(env.capture.contains("  add "));
     } else {
         try std.testing.expectEqual(InstallCommandOutcome.store_only_system_activation_deferred, system_outcome);
         try std.testing.expect(env.capture.contains("store additions: C"));
         try std.testing.expect(env.capture.contains("2 already in store"));
         try std.testing.expect(env.capture.contains("system activation would be deferred"));
         // The request-only resolution must not be reported as a profile diff.
-        try std.testing.expect(!env.capture.contains("uninstalled: "));
+        try std.testing.expect(!env.capture.contains("  remove "));
     }
     env.capture.clear();
 
@@ -7091,7 +7103,7 @@ test "upgrade dry-run changes nothing and previews the real upgrade" {
 
     const preview = try env.takeTransactionLines();
     defer env.freeLines(preview);
-    try DryRunTestEnv.expectLines(&.{ "upgraded: A", "1 unchanged" }, preview);
+    try DryRunTestEnv.expectLines(&.{ "  upgrade  A  1.0.0-1 → 2.0.0-1", "  1 unchanged" }, preview);
 
     _ = try upgradePackagesFromConfig(ctx, &.{"A"}, env.client(), false, .automatic, "work", false);
     const real = try env.takeTransactionLines();
@@ -7125,7 +7137,7 @@ test "uninstall dry-run changes nothing and previews the real uninstall" {
 
     const preview = try env.takeTransactionLines();
     defer env.freeLines(preview);
-    try DryRunTestEnv.expectLines(&.{ "uninstalled: C", "1 unchanged" }, preview);
+    try DryRunTestEnv.expectLines(&.{ "  remove  C  1.0.0-1", "  1 unchanged" }, preview);
 
     const real_message = try uninstallPackagesFromConfig(ctx, &.{"C"}, env.client(), false, .automatic, "work", false, false);
     try std.testing.expect(real_message == null);
@@ -7138,8 +7150,48 @@ test "uninstall dry-run changes nothing and previews the real uninstall" {
     defer before_last.deinit();
     const last_message = try uninstallPackagesFromConfig(ctx, &.{"A"}, env.client(), false, .automatic, "work", false, true);
     try std.testing.expect(last_message == null);
-    try std.testing.expect(env.capture.contains("uninstalled: A"));
+    try std.testing.expect(env.capture.contains("  remove  A  1.0.0-1"));
     var after_last = try env.snapshot();
     defer after_last.deinit();
     try before_last.expectUnchanged(&after_last);
+}
+
+test "a plan lists each changed package in aligned columns with versions and reasons" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    var capture = test_support.CaptureEmitter.init(std.testing.allocator);
+    defer capture.deinit();
+    ctx.custom_emitter = &capture.emitter;
+    defer ctx.custom_emitter = null;
+
+    const current = [_]change_plan.Member{
+        .{ .name = "python", .version = "3.12.4", .release = 1, .content_hash = "py-old", .requested = true },
+        .{ .name = "zlib", .version = "1.3.1", .release = 2, .content_hash = "z-a", .requested = false },
+        .{ .name = "gdbm", .version = "1.23", .release = 1, .content_hash = "gdbm", .requested = false },
+        .{ .name = "git", .version = "2.47.0", .release = 1, .content_hash = "git", .requested = true },
+    };
+    const next = [_]change_plan.Member{
+        .{ .name = "python", .version = "3.12.6", .release = 1, .content_hash = "py-new", .requested = true, .dependency_names = &.{ "libffi", "zlib" } },
+        .{ .name = "libffi", .version = "3.4.6", .release = 1, .content_hash = "ffi", .requested = false },
+        .{ .name = "zlib", .version = "1.3.1", .release = 2, .content_hash = "z-b", .requested = false },
+        .{ .name = "git", .version = "2.47.0", .release = 1, .content_hash = "git", .requested = true, .dependency_names = &.{"zlib"} },
+    };
+    var plan = try change_plan.planChange(std.testing.allocator, &current, &next);
+    defer plan.deinit();
+    try emitPlan(ctx, .upgrade, &plan);
+
+    const lines = try capture.transactionLines(std.testing.allocator);
+    defer std.testing.allocator.free(lines);
+    try DryRunTestEnv.expectLines(&.{
+        "  add      libffi  3.4.6-1              needed by python",
+        "  upgrade  python  3.12.4-1 → 3.12.6-1",
+        "  replace  zlib    1.3.1-2              different build of the same version",
+        "  remove   gdbm    1.23-1               no longer needed",
+        "  1 unchanged",
+    }, lines);
 }

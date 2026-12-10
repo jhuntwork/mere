@@ -577,9 +577,9 @@ test "install, upgrade, and uninstall --dry-run leave the store, profiles, and G
     // A populated profile with an available upgrade.
     try expectDryRunCommandUnchanged(&ctx, &capture, install_cmd.handleInstall, &.{"A"}, "work");
     try expectDryRunCommandUnchanged(&ctx, &capture, upgrade_cmd.handleUpgrade, &.{"A"}, "work");
-    try testing.expect(capture.contains("upgraded: A"));
+    try testing.expect(capture.contains("upgrade  A  1.0.0-1 → 2.0.0-1"));
     try expectDryRunCommandUnchanged(&ctx, &capture, uninstall_cmd.handleUninstall, &.{"C"}, "work");
-    try testing.expect(capture.contains("uninstalled: C"));
+    try testing.expect(capture.contains("remove  C  1.0.0-1"));
 }
 
 fn freeResult(result: types.CommandResult) void {

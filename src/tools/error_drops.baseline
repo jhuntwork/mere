@@ -31,7 +31,7 @@
 2 gcroots.zig
 5 generation.zig
 5 import.zig
-23 install.zig
+8 install.zig
 1 manpage_compress.zig
 5 mere.zig
 17 namespace.zig
