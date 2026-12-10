@@ -567,6 +567,8 @@ state the constraint has moved past (the constraint was edited after
 locking), and `mere profile lock` resolves it again (§15.13). For an entry
 pinned by `version` alone, the pin and the constraint are two intents that
 disagree, and the user must change one; `mere profile lock` refuses it too.
+An entry with a `version` but no `release` satisfies its constraint if any
+release of that version does.
 
 Entries with `requested=#false` are dependencies. They are carried so that a
 locked file reproduces the whole closure; resolving never treats one as asked
@@ -1966,7 +1968,11 @@ directory.
 
 - **Without `--update`**: resolve the file in reproduce mode. Locked entries
   keep their state, except one whose `constraint` no longer allows its
-  `version`, which is resolved again from its constraint and reported; every other requested entry is resolved and gains
+  `version`, which is resolved again from its constraint and reported. When
+  any entry is resolved again, the file's dependency entries were chosen for
+  the old artifact, so they are held only as preferences: each keeps its
+  artifact while the new resolution still needs it and allows it, and moves
+  or is removed otherwise. Every other requested entry is resolved and gains
   `version`, `release` and `content-hash`; dependencies are added with
   `requested=#false`. Locking an already locked file changes nothing.
 - **With `--update`**: resolve the file in update mode, ignoring its state, and
@@ -1980,8 +1986,14 @@ directory.
   new entries are added, sorted by name, at the end of the `profile` block.
   Comments, blank lines, the order of entries and any other nodes stay as
   written, and locking the same resolution twice produces identical bytes.
-  If the file's layout cannot be followed, the whole file is written in
-  canonical form with a warning that its comments were not kept.
+  A removed entry takes its line, and a comment at the end of that line,
+  with it when nothing else is on the line. A package listed twice keeps its
+  first entry. Added lines use the file's line endings. `schema-version` and
+  other top-level content are left as written.
+  If the file's layout cannot be followed, or a package's name is written in
+  a form the layout cannot be checked against (an escaped string, for
+  example), the whole file is written in canonical form with a warning that
+  its comments were not kept.
 - The file is replaced atomically. Locking only resolves: it installs nothing
   and does not change any profile.
 

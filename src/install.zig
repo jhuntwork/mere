@@ -631,16 +631,39 @@ pub fn applyProfileSpecs(
 
 /// Whether an entry's recorded version is one its own constraint excludes:
 /// state that no longer matches intent, for example after the constraint
-/// was edited by hand. Without a recorded release any release counts.
+/// was edited by hand. Without a recorded release, the entry is consistent
+/// if any release of its version satisfies the constraint.
 fn contradictsConstraint(spec: generation.PackageSpec) bool {
     const version = spec.version orelse return false;
     const constraint = spec.constraint_expr orelse return false;
     if (spec.release) |release| {
         return !(version_constraint.matchesConstraintExpr(constraint, version, release) catch return false);
     }
-    const lowest = version_constraint.matchesConstraintExpr(constraint, version, 0) catch return false;
-    const highest = version_constraint.matchesConstraintExpr(constraint, version, std.math.maxInt(u32)) catch return false;
-    return !lowest and !highest;
+    // Each clause compares the release with at most one number, the one it
+    // names, so the set of releases that satisfy the constraint changes only
+    // at those numbers: trying each, its neighbours and both ends finds a
+    // satisfying release whenever there is one.
+    var buffer: [34]u32 = undefined;
+    var candidates: std.ArrayList(u32) = .initBuffer(&buffer);
+    candidates.appendAssumeCapacity(0);
+    candidates.appendAssumeCapacity(std.math.maxInt(u32));
+    var clauses = std.mem.splitScalar(u8, constraint, ',');
+    while (clauses.next()) |clause| {
+        const dash = std.mem.lastIndexOfScalar(u8, clause, '-') orelse continue;
+        // Text after a dash that is not a release number is part of the
+        // version, so the clause names no release.
+        const named = std.fmt.parseInt(u32, std.mem.trim(u8, clause[dash + 1 ..], " \t\r\n"), 10) catch |err| switch (err) {
+            error.InvalidCharacter, error.Overflow => continue,
+        };
+        if (candidates.items.len + 3 > candidates.capacity) return false;
+        candidates.appendAssumeCapacity(named);
+        candidates.appendAssumeCapacity(named -| 1);
+        candidates.appendAssumeCapacity(named +| 1);
+    }
+    for (candidates.items) |release| {
+        if (version_constraint.matchesConstraintExpr(constraint, version, release) catch return false) return false;
+    }
+    return true;
 }
 
 /// Refuse a profile file that contradicts itself. An entry pinned by
@@ -724,35 +747,65 @@ pub fn lockPackageSpecs(
     // A locked entry whose state its constraint excludes is resolved again
     // from its intent, as --update would, and reported.
     try requireConsistentSpecs(ctx, specs, true);
-    const reproduced = try ctx.allocator.dupe(generation.PackageSpec, specs);
-    defer ctx.allocator.free(reproduced);
+    var reproduced: std.ArrayList(generation.PackageSpec) = .empty;
+    defer reproduced.deinit(ctx.allocator);
+    var preferred: std.ArrayList(resolver.PreferredSelection) = .empty;
+    defer preferred.deinit(ctx.allocator);
     if (mode == .reproduce) {
-        for (reproduced) |*spec| {
-            if (spec.content_hash == null or !contradictsConstraint(spec.*)) continue;
-            const segments = [_]mere.ui.Segment{
-                .{ .text = "resolving ", .kind = .normal },
-                .{ .text = spec.name, .kind = .detail },
-                .{ .text = " again: its constraint ", .kind = .normal },
-                .{ .text = spec.constraint_expr.?, .kind = .detail },
-                .{ .text = " does not allow the recorded version ", .kind = .normal },
-                .{ .text = spec.version.?, .kind = .detail },
-            };
-            emit.logSegmentsSeverity(ctx, .profile, .info, &segments);
-            spec.version = null;
-            spec.release = null;
-            spec.content_hash = null;
+        var stale = false;
+        for (specs) |spec| {
+            var entry = spec;
+            if (spec.content_hash != null and contradictsConstraint(spec)) {
+                stale = true;
+                const segments = [_]mere.ui.Segment{
+                    .{ .text = "resolving ", .kind = .normal },
+                    .{ .text = spec.name, .kind = .detail },
+                    .{ .text = " again: its constraint ", .kind = .normal },
+                    .{ .text = spec.constraint_expr.?, .kind = .detail },
+                    .{ .text = " does not allow the recorded version ", .kind = .normal },
+                    .{ .text = spec.version.?, .kind = .detail },
+                };
+                emit.logSegmentsSeverity(ctx, .profile, .info, &segments);
+                entry.version = null;
+                entry.release = null;
+                entry.content_hash = null;
+            }
+            try reproduced.append(ctx.allocator, entry);
+        }
+        // The dependency locks were resolved for the old artifact, so they
+        // stop being hard constraints: each is held while it still fits and
+        // moves or drops out when the new resolution needs otherwise.
+        if (stale) {
+            var kept: usize = 0;
+            for (reproduced.items) |entry| {
+                if (entry.requested) {
+                    reproduced.items[kept] = entry;
+                    kept += 1;
+                    continue;
+                }
+                const locked_hash = entry.content_hash orelse continue;
+                try preferred.append(ctx.allocator, .{
+                    .name = entry.name,
+                    .version = entry.version orelse continue,
+                    .release = entry.release orelse continue,
+                    .arch = resolver.currentTargetArch(),
+                    .content_hash = locked_hash,
+                    .allow_upgrade = false,
+                });
+            }
+            reproduced.shrinkRetainingCapacity(kept);
         }
     }
 
     var requirements = switch (mode) {
-        .reproduce => try specsToInstallRequirements(ctx.allocator, reproduced),
+        .reproduce => try specsToInstallRequirements(ctx.allocator, reproduced.items),
         .update => try specsToIntentRequirements(ctx.allocator, specs),
     };
     defer deinitInstallRootRequirements(ctx.allocator, &requirements);
     const resolver_requirements = try installRequirementsToResolverRequirements(ctx.allocator, requirements.items);
     defer ctx.allocator.free(resolver_requirements);
 
-    var resolution = try resolveProfile(ctx, repocaches.items, resolver_requirements, &.{}, client, .automatic);
+    var resolution = try resolveProfile(ctx, repocaches.items, resolver_requirements, preferred.items, client, .automatic);
     defer resolution.deinit();
     resolution.setRequirementIntent(requirements.items);
 
@@ -6750,6 +6803,62 @@ test "a lock its constraint excludes is resolved again, and a pin its constraint
     const conflicting = [_]generation.PackageSpec{.{ .name = "C", .version = "1.0.0", .constraint_expr = ">=2" }};
     try std.testing.expectError(error.InvalidInput, lockPackageSpecs(ctx, &conflicting, env.client(), .reproduce));
     try std.testing.expectError(error.InvalidInput, lockPackageSpecs(ctx, &conflicting, env.client(), .update));
+}
+
+test "resolving a stale lock again holds dependency locks only while the new resolution needs them" {
+    const env = try DryRunTestEnv.init();
+    defer env.deinit();
+    const ctx = env.context();
+
+    try env.repo.addPackage("B", "1.0.0", &.{});
+    try env.repo.addPackage("D", "1.0.0", &.{});
+    try env.repo.addPackage("A", "1.0.0", &.{ "B", "D" });
+    try env.repo.publish();
+    const intent = [_]generation.PackageSpec{.{ .name = "A", .constraint_expr = ">=1" }};
+    var first = try lockPackageSpecs(ctx, &intent, env.client(), .reproduce);
+    defer first.deinit();
+
+    // A 2.0.0 needs B and C but no longer D; B has a newer version too.
+    try env.repo.addPackage("B", "2.0.0", &.{});
+    try env.repo.addPackage("C", "1.0.0", &.{});
+    try env.repo.addPackage("A", "2.0.0", &.{ "B", "C" });
+    try env.repo.publish();
+
+    // The file as locked, with A's constraint then raised past its lock.
+    var specs: std.ArrayList(generation.PackageSpec) = .empty;
+    defer specs.deinit(std.testing.allocator);
+    for (first.packages.items) |pkg| {
+        try specs.append(std.testing.allocator, .{
+            .name = pkg.name,
+            .version = pkg.version,
+            .release = pkg.release,
+            .content_hash = pkg.content_hash,
+            .requested = pkg.requested,
+            .constraint_expr = if (pkg.requested) ">=2" else null,
+        });
+    }
+    var relocked = try lockPackageSpecs(ctx, specs.items, env.client(), .reproduce);
+    defer relocked.deinit();
+    try std.testing.expectEqualStrings("2.0.0", lockedEntry(&relocked, "A").?.version);
+    try std.testing.expectEqualStrings("1.0.0", lockedEntry(&relocked, "B").?.version);
+    try std.testing.expect(!lockedEntry(&relocked, "C").?.requested);
+    try std.testing.expect(lockedEntry(&relocked, "D") == null);
+}
+
+test "an entry without a recorded release is consistent if any release of its version fits" {
+    const fits = [_]generation.PackageSpec{
+        .{ .name = "A", .version = "1.0.0", .constraint_expr = "==1.0.0-2" },
+        .{ .name = "A", .version = "1.0.0", .constraint_expr = ">1.0.0-3,<1.0.0-5" },
+        .{ .name = "A", .version = "1.0.0", .constraint_expr = "!=1.0.0-1" },
+        .{ .name = "A", .version = "1.0.0", .constraint_expr = ">=1" },
+    };
+    for (fits) |spec| try std.testing.expect(!contradictsConstraint(spec));
+    const excluded = [_]generation.PackageSpec{
+        .{ .name = "A", .version = "1.0.0", .constraint_expr = ">1.0.0-3,<1.0.0-4" },
+        .{ .name = "A", .version = "1.0.0", .constraint_expr = ">=2" },
+        .{ .name = "A", .version = "1.0.0", .release = 1, .constraint_expr = "==1.0.0-2" },
+    };
+    for (excluded) |spec| try std.testing.expect(contradictsConstraint(spec));
 }
 
 test "updating a lock drops dependencies no requested package needs" {

@@ -250,13 +250,18 @@ const Scanner = struct {
             return .{ .kind = .slashdash, .start = start, .end = self.pos };
         }
         if (c == '"') {
-            try self.skipQuoted(0);
+            try self.skipQuoted(0, .quoted);
+        } else if (if (c == 'r') self.v1RawStringAt(start + 1) else null) |hashes| {
+            // A KDL v1 raw string: r"..." or r#"..."#, which the parser
+            // also accepts.
+            self.pos += 1 + hashes;
+            try self.skipQuoted(hashes, .v1_raw);
         } else if (c == '#') {
             var hashes: usize = 0;
             while (start + hashes < input.len and input[start + hashes] == '#') hashes += 1;
             if (start + hashes < input.len and input[start + hashes] == '"') {
                 self.pos += hashes;
-                try self.skipQuoted(hashes);
+                try self.skipQuoted(hashes, .raw);
             } else {
                 self.skipBare();
             }
@@ -267,17 +272,34 @@ const Scanner = struct {
         return .{ .kind = .word, .start = start, .end = self.pos };
     }
 
-    /// Skip a quoted string starting at `"`. With `hashes` > 0 it is a raw
-    /// string, which has no escapes and ends at a quote followed by as many
-    /// `#`. Three quotes open a multi-line string that ends at three quotes.
-    fn skipQuoted(self: *Scanner, hashes: usize) ScanError!void {
+    /// If a KDL v1 raw string's hashes and quote start at `offset`, the
+    /// number of hashes.
+    fn v1RawStringAt(self: *Scanner, offset: usize) ?usize {
+        var hashes: usize = 0;
+        while (offset + hashes < self.input.len and self.input[offset + hashes] == '#') hashes += 1;
+        if (offset + hashes < self.input.len and self.input[offset + hashes] == '"') return hashes;
+        return null;
+    }
+
+    const StringKind = enum {
+        /// "...", with escapes; three quotes open a multi-line string.
+        quoted,
+        /// KDL v2 #"..."#: no escapes; three quotes open a multi-line string.
+        raw,
+        /// KDL v1 r"..." or r#"..."#: no escapes and no multi-line form.
+        v1_raw,
+    };
+
+    /// Skip a string starting at its opening `"`, ending at a quote followed
+    /// by `hashes` hashes.
+    fn skipQuoted(self: *Scanner, hashes: usize, kind: StringKind) ScanError!void {
         const input = self.input;
-        const multiline = std.mem.startsWith(u8, input[self.pos..], "\"\"\"");
+        const multiline = kind != .v1_raw and std.mem.startsWith(u8, input[self.pos..], "\"\"\"");
         const quotes: usize = if (multiline) 3 else 1;
         self.pos += quotes;
         while (self.pos < input.len) {
             const c = input[self.pos];
-            if (hashes == 0 and c == '\\') {
+            if (kind == .quoted and c == '\\') {
                 self.pos += 2;
                 continue;
             }
@@ -387,6 +409,8 @@ test "scanProfile follows strings, raw strings, continuations and one-line block
         \\    constraint=">=1" }
     , &.{ "package \"a\\\"}\" version=#\"x\"}\"#", "package r \\\n    constraint=\">=1\"" });
     try expectPackages("/- profile { package \"no\" }\nprofile {\n}\n", &.{});
+    // A KDL v1 raw string may end in a backslash; a bare `r` is a name.
+    try expectPackages("profile {\n    package r\"C:\\\" version=r#\"\"}\"#\n    package r\n}\n", &.{ "package r\"C:\\\" version=r#\"\"}\"#", "package r" });
 }
 
 test "scanProfile reports text it does not follow" {

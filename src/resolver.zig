@@ -594,7 +594,7 @@ fn removeEdge(graph: *DependencyGraph, from: []const u8, to: []const u8) void {
 }
 
 /// Compare candidates for sorting (higher priority first)
-fn currentTargetArch() []const u8 {
+pub fn currentTargetArch() []const u8 {
     return @tagName(builtin.target.cpu.arch);
 }
 
