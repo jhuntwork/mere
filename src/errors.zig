@@ -455,6 +455,91 @@ pub const DiagnosticContext = struct {
     }
 };
 
+/// What a test expects the record explaining a failure to say. Every
+/// text field matches when the record's text contains it.
+pub const Explanation = struct {
+    /// The failure's identity: the record's code, or `Code.of` the error.
+    code: ?Code = null,
+    subject: ?[]const u8 = null,
+    details: ?[]const u8 = null,
+    /// Text one of the layers above the leaf added with `addContext`.
+    frame: ?[]const u8 = null,
+};
+
+/// Check that a failure with `err` will reach the user explained: `ctx`
+/// holds a record bound to `err` (made by `fail` and friends, or carried
+/// through `remap`), naming a subject, and saying what `expected` asks for.
+/// `ctx` is a `*Context` or anything with its `diagnostic_context` field.
+pub fn expectExplained(ctx: anytype, err: anyerror, expected: Explanation) !void {
+    return checkExplained(ctx, err, expected, true);
+}
+
+/// `expectExplained`, printing why it fails only when `report` is set.
+fn checkExplained(ctx: anytype, err: anyerror, expected: Explanation, report: bool) !void {
+    const record = ctx.diagnostic_context orelse {
+        if (report) std.debug.print("expected {s} to be explained, but no diagnostic was recorded\n", .{@errorName(err)});
+        return error.TestExpectedExplanation;
+    };
+    const bound = record.err orelse {
+        if (report) std.debug.print("expected the record to be bound to {s}, but it is bound to no error\n", .{@errorName(err)});
+        return error.TestExpectedExplanation;
+    };
+    if (bound != err) {
+        if (report) std.debug.print("expected the record to explain {s}, but it explains {s}\n", .{ @errorName(err), @errorName(bound) });
+        return error.TestExpectedExplanation;
+    }
+    const subject = record.subject orelse "";
+    if (subject.len == 0) {
+        if (report) std.debug.print("expected the record for {s} to name a subject\n", .{@errorName(err)});
+        return error.TestExpectedExplanation;
+    }
+    if (expected.code) |code| {
+        const actual = record.code orelse Code.of(err);
+        if (actual != code) {
+            if (report) std.debug.print("expected code {s}, found {s}\n", .{ @tagName(code), @tagName(actual) });
+            return error.TestExpectedExplanation;
+        }
+    }
+    try expectContains("subject", subject, expected.subject, report);
+    try expectContains("details", record.details orelse "", expected.details, report);
+    if (expected.frame) |text| {
+        for (record.frameSlice()) |frame| {
+            if (std.mem.indexOf(u8, frame, text) != null) return;
+        }
+        if (report) std.debug.print("expected a frame containing \"{s}\"; frames:\n", .{text});
+        for (record.frameSlice()) |frame| if (report) std.debug.print("  {s}\n", .{frame});
+        return error.TestExpectedExplanation;
+    }
+}
+
+fn expectContains(field: []const u8, actual: []const u8, expected: ?[]const u8, report: bool) !void {
+    const text = expected orelse return;
+    if (std.mem.indexOf(u8, actual, text) != null) return;
+    if (report) std.debug.print("expected the {s} to contain \"{s}\", found \"{s}\"\n", .{ field, text, actual });
+    return error.TestExpectedExplanation;
+}
+
+test "expectExplained accepts a bound record and names what is missing" {
+    var record = DiagnosticContext{ .subject = "/r/mere/store", .details = "could not harden the store", .err = error.FileSystem };
+    record.frames[0] = "installing jq";
+    record.frame_count = 1;
+    const holder = struct { diagnostic_context: ?DiagnosticContext };
+    try expectExplained(holder{ .diagnostic_context = record }, error.FileSystem, .{
+        .code = .failed,
+        .subject = "store",
+        .details = "harden",
+        .frame = "installing",
+    });
+    const fails = error.TestExpectedExplanation;
+    try std.testing.expectError(fails, checkExplained(holder{ .diagnostic_context = null }, error.FileSystem, .{}, false));
+    try std.testing.expectError(fails, checkExplained(holder{ .diagnostic_context = record }, error.InvalidInput, .{}, false));
+    try std.testing.expectError(fails, checkExplained(holder{ .diagnostic_context = record }, error.FileSystem, .{ .details = "network" }, false));
+    try std.testing.expectError(fails, checkExplained(holder{ .diagnostic_context = record }, error.FileSystem, .{ .frame = "removing" }, false));
+    var unbound = record;
+    unbound.err = null;
+    try std.testing.expectError(fails, checkExplained(holder{ .diagnostic_context = unbound }, error.FileSystem, .{}, false));
+}
+
 test "Code.of classifies errors into exit classes" {
     const testing = std.testing;
     const cases = [_]struct { err: anyerror, class: ExitClass }{

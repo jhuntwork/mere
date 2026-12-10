@@ -85,10 +85,10 @@ pub fn setFailurePointForTest(point: ?FailurePoint) void {
     if (builtin.is_test) failure_point_for_test = point;
 }
 
-fn failAt(point: FailurePoint) ActivationError!void {
+fn failAt(ctx: *mere.Context, point: FailurePoint, subject: []const u8) ActivationError!void {
     if (failure_point_for_test == point) {
         failure_point_for_test = null;
-        return ActivationError.FileSystem;
+        return ctx.failFmt(ActivationError.FileSystem, subject, "activation failed at {s}", .{@tagName(point)});
     }
 }
 
@@ -155,27 +155,27 @@ fn switchProfileGenerationInternal(
         return .{ .outcome = .committed_needs_repair, .failure = ActivationError.FileSystem };
     }
 
-    failAt(.after_pointer_switch) catch |err| {
-        ctx.setDiagnosticContext(gc_roots_dir, "generation committed; GC roots need repair");
+    failAt(ctx, .after_pointer_switch, gc_roots_dir) catch |err| {
+        ctx.recordFailure(err, gc_roots_dir, "generation committed; GC roots need repair");
         return .{ .outcome = .committed_needs_repair, .failure = err };
     };
-    failAt(.gc_root_update) catch |err| {
-        ctx.setDiagnosticContext(gc_roots_dir, "generation committed; GC roots need repair");
+    failAt(ctx, .gc_root_update, gc_roots_dir) catch |err| {
+        ctx.recordFailure(err, gc_roots_dir, "generation committed; GC roots need repair");
         return .{ .outcome = .committed_needs_repair, .failure = err };
     };
 
     checkFault(ctx, .gc_roots_before_update, gc_roots_dir) catch |err| {
-        ctx.setDiagnosticContext(gc_roots_dir, "generation committed; GC roots need repair");
+        ctx.recordFailure(err, gc_roots_dir, "generation committed; GC roots need repair");
         return .{ .outcome = .committed_needs_repair, .failure = err };
     };
     gcroots.updateRoots(ctx, store_root, gc_roots_dir, profile_dir, gcroots.DEFAULT_RETENTION_COUNT) catch |err| {
         const mapped = mapGCRootError(err);
-        ctx.setDiagnosticContext(gc_roots_dir, "generation committed; GC roots need repair");
+        ctx.recordFailure(mapped, gc_roots_dir, "generation committed; GC roots need repair");
         return .{ .outcome = .committed_needs_repair, .failure = mapped };
     };
     fault_injection.hit(.gc_roots_after_update) catch |err| switch (err) {
         error.InjectedFailure => {
-            ctx.setDiagnosticContext(gc_roots_dir, "generation committed; GC roots need repair");
+            ctx.recordFailure(ActivationError.FileSystem, gc_roots_dir, "generation committed; GC roots need repair");
             return .{ .outcome = .committed_needs_repair, .failure = ActivationError.FileSystem };
         },
     };
@@ -321,7 +321,7 @@ fn activateSystemGenerationInternal(
     const boot_artifacts_staged = try stageBootArtifacts(ctx, &manifest, &boot_artifacts_created);
     try checkFault(ctx, .boot_after_staging, "boot");
 
-    try failAt(.before_pointer_switch);
+    try failAt(ctx, .before_pointer_switch, profile_dir);
     const pointer_status = try switchProfileGenerationAtPath(ctx, profile_dir, gen_num);
     pointer_committed = true;
     if (pointer_status == .needs_repair) {
@@ -369,36 +369,36 @@ fn activateSystemGenerationInternal(
 
     // The pointer switch is the commit point. From here on, never run the
     // preparation rollback handler, even when maintenance fails.
-    failAt(.after_pointer_switch) catch |err| {
-        ctx.setDiagnosticContext(gc_roots_dir, "generation committed; GC roots need repair");
+    failAt(ctx, .after_pointer_switch, gc_roots_dir) catch |err| {
+        ctx.recordFailure(err, gc_roots_dir, "generation committed; GC roots need repair");
         const result = committedResult(.committed_needs_repair, err, etc_result.copied, etc_result.skipped, etc_result.differing, boot_artifacts_staged);
         etc_result.deinit();
         return result;
     };
 
-    failAt(.gc_root_update) catch |err| {
-        ctx.setDiagnosticContext(gc_roots_dir, "generation committed; GC roots need repair");
+    failAt(ctx, .gc_root_update, gc_roots_dir) catch |err| {
+        ctx.recordFailure(err, gc_roots_dir, "generation committed; GC roots need repair");
         const result = committedResult(.committed_needs_repair, err, etc_result.copied, etc_result.skipped, etc_result.differing, boot_artifacts_staged);
         etc_result.deinit();
         return result;
     };
 
     checkFault(ctx, .gc_roots_before_update, gc_roots_dir) catch |err| {
-        ctx.setDiagnosticContext(gc_roots_dir, "generation committed; GC roots need repair");
+        ctx.recordFailure(err, gc_roots_dir, "generation committed; GC roots need repair");
         const result = committedResult(.committed_needs_repair, err, etc_result.copied, etc_result.skipped, etc_result.differing, boot_artifacts_staged);
         etc_result.deinit();
         return result;
     };
     gcroots.updateRoots(ctx, store_root_b, gc_roots_dir, profile_dir, gcroots.DEFAULT_RETENTION_COUNT) catch |err| {
         const mapped = mapGCRootError(err);
-        ctx.setDiagnosticContext(gc_roots_dir, "generation committed; GC roots need repair");
+        ctx.recordFailure(mapped, gc_roots_dir, "generation committed; GC roots need repair");
         const result = committedResult(.committed_needs_repair, mapped, etc_result.copied, etc_result.skipped, etc_result.differing, boot_artifacts_staged);
         etc_result.deinit();
         return result;
     };
     fault_injection.hit(.gc_roots_after_update) catch |err| switch (err) {
         error.InjectedFailure => {
-            ctx.setDiagnosticContext(gc_roots_dir, "generation committed; GC roots need repair");
+            ctx.recordFailure(ActivationError.FileSystem, gc_roots_dir, "generation committed; GC roots need repair");
             const result = committedResult(.committed_needs_repair, ActivationError.FileSystem, etc_result.copied, etc_result.skipped, etc_result.differing, boot_artifacts_staged);
             etc_result.deinit();
             return result;
@@ -472,7 +472,7 @@ pub fn repairSystemGeneration(
     var manifest = try loadValidatedTargetManifest(ctx, profile_dir, gen_num, verificationEnabled(verification));
     defer manifest.deinit();
 
-    try failAt(.gc_root_update);
+    try failAt(ctx, .gc_root_update, gc_roots_dir);
     try checkFault(ctx, .gc_roots_before_update, gc_roots_dir);
     gcroots.updateRoots(ctx, store_root, gc_roots_dir, profile_dir, gcroots.DEFAULT_RETENTION_COUNT) catch |err| {
         return ctx.fail(mapGCRootError(err), gc_roots_dir, "failed to repair GC roots after activation");
@@ -556,11 +556,12 @@ fn switchProfileGenerationAtPath(
             else => ActivationError.FileSystem,
         };
         if (err == error.PublishedNotDurable) {
-            ctx.setDiagnosticContext(profile_dir, "generation committed; rerun activation to persist the current pointer and repair maintenance");
+            // The caller reports this as a FileSystem failure of a
+            // committed activation.
+            ctx.recordFailure(ActivationError.FileSystem, profile_dir, "generation committed; rerun activation to persist the current pointer and repair maintenance");
             return .needs_repair;
         }
-        ctx.setDiagnosticContextFmt(profile_dir, "failed to publish current pointer: {s}", .{@errorName(err)});
-        return mapped;
+        return ctx.failFmt(mapped, profile_dir, "failed to publish current pointer: {s}", .{@errorName(err)});
     };
     return .durable;
 }
@@ -1799,6 +1800,7 @@ test "in-process checkpoint after current preserves the committed outcome" {
     const result = activateSystemGeneration(&fx.env.ctx, 2, .fast);
     try std.testing.expectEqual(ActivationOutcome.committed_needs_repair, result.outcome);
     try std.testing.expectEqual(ActivationError.FileSystem, result.failure.?);
+    try mere.errors.expectExplained(&fx.env.ctx, result.failure.?, .{});
     try std.testing.expectEqual(@as(?u32, 2), try fx.current());
 
     fault_injection.clearForTest();
@@ -1812,11 +1814,13 @@ test "activation pointer fsync failure commits and repair retries its durability
     publish.failNextDirectorySyncForTest();
     const result = activateSystemGeneration(&fx.env.ctx, 2, .fast);
     try std.testing.expectEqual(ActivationOutcome.committed_needs_repair, result.outcome);
+    try errors.expectExplained(&fx.env.ctx, result.failure orelse return error.TestUnexpectedResult, .{});
     try std.testing.expectEqual(ActivationError.FileSystem, result.failure.?);
     try std.testing.expectEqual(@as(?u32, 2), try fx.current());
 
     publish.failNextDirectorySyncForTest();
     try std.testing.expectError(ActivationError.FileSystem, repairSystemGeneration(&fx.env.ctx, .fast));
+    try errors.expectExplained(&fx.env.ctx, ActivationError.FileSystem, .{});
     try repairSystemGeneration(&fx.env.ctx, .fast);
     try std.testing.expectEqual(@as(?u32, 2), try fx.current());
 }
@@ -1828,6 +1832,7 @@ test "activation profile switch pointer fsync failure preserves commit status" {
     publish.failNextDirectorySyncForTest();
     const result = switchProfileGeneration(&fx.env.ctx, "system", 2, .fast);
     try std.testing.expectEqual(ActivationOutcome.committed_needs_repair, result.outcome);
+    try errors.expectExplained(&fx.env.ctx, result.failure orelse return error.TestUnexpectedResult, .{});
     try std.testing.expectEqual(@as(?u32, 2), try fx.current());
     try repairSystemGeneration(&fx.env.ctx, .fast);
 }
@@ -1841,6 +1846,7 @@ test "in-process GC-root checkpoint preserves the committed outcome" {
     const result = activateSystemGeneration(&fx.env.ctx, 2, .fast);
     try std.testing.expectEqual(ActivationOutcome.committed_needs_repair, result.outcome);
     try std.testing.expectEqual(ActivationError.FileSystem, result.failure.?);
+    try mere.errors.expectExplained(&fx.env.ctx, result.failure.?, .{});
     try std.testing.expectEqual(@as(?u32, 2), try fx.current());
 
     fault_injection.clearForTest();
@@ -1879,6 +1885,7 @@ test "etc checkpoint failure rolls back files copied before the pointer switch" 
     const result = activateSystemGeneration(&fx.env.ctx, 2, .fast);
     try std.testing.expectEqual(ActivationOutcome.not_committed, result.outcome);
     try std.testing.expectEqual(ActivationError.FileSystem, result.failure.?);
+    try mere.errors.expectExplained(&fx.env.ctx, result.failure.?, .{});
     try std.testing.expectEqual(@as(?u32, 1), try fx.current());
 
     const copied_path = try std.fs.path.join(allocator, &.{ fx.env.path, "etc", "restart-test", "config" });
@@ -1920,6 +1927,7 @@ test "boot checkpoint failure rolls back staged artifacts before the pointer swi
     const result = activateSystemGeneration(&fx.env.ctx, 2, .fast);
     try std.testing.expectEqual(ActivationOutcome.not_committed, result.outcome);
     try std.testing.expectEqual(ActivationError.FileSystem, result.failure.?);
+    try mere.errors.expectExplained(&fx.env.ctx, result.failure.?, .{});
     try std.testing.expectEqual(@as(?u32, 1), try fx.current());
 
     const hash_prefix = content_hash[0..16];
@@ -1940,6 +1948,7 @@ test "activation failure before the pointer switch is explicitly uncommitted" {
     setFailurePointForTest(.before_pointer_switch);
     const result = activateSystemGeneration(&fx.env.ctx, 2, .fast);
     try std.testing.expectEqual(ActivationOutcome.not_committed, result.outcome);
+    try errors.expectExplained(&fx.env.ctx, result.failure orelse return error.TestUnexpectedResult, .{});
     try std.testing.expectEqual(ActivationError.FileSystem, result.failure.?);
     try std.testing.expectEqual(@as(?u32, 1), try fx.current());
 }
@@ -1952,6 +1961,7 @@ test "profile switch reports committed GC-root repair separately" {
     setFailurePointForTest(.gc_root_update);
     const result = switchProfileGeneration(&fx.env.ctx, "system", 2, .fast);
     try std.testing.expectEqual(ActivationOutcome.committed_needs_repair, result.outcome);
+    try errors.expectExplained(&fx.env.ctx, result.failure orelse return error.TestUnexpectedResult, .{});
     try std.testing.expectEqual(ActivationError.FileSystem, result.failure.?);
     try std.testing.expectEqual(@as(?u32, 2), try fx.current());
 
@@ -1967,6 +1977,7 @@ test "GC-root failure after commit leaves the new generation active" {
     setFailurePointForTest(.gc_root_update);
     const result = activateSystemGeneration(&fx.env.ctx, 2, .fast);
     try std.testing.expectEqual(ActivationOutcome.committed_needs_repair, result.outcome);
+    try errors.expectExplained(&fx.env.ctx, result.failure orelse return error.TestUnexpectedResult, .{});
     try std.testing.expectEqual(ActivationError.FileSystem, result.failure.?);
     try std.testing.expectEqual(@as(?u32, 2), try fx.current());
 
@@ -1982,6 +1993,7 @@ test "activation failure after the pointer switch is repairable and idempotent" 
     setFailurePointForTest(.after_pointer_switch);
     const result = activateSystemGeneration(&fx.env.ctx, 2, .fast);
     try std.testing.expectEqual(ActivationOutcome.committed_needs_repair, result.outcome);
+    try errors.expectExplained(&fx.env.ctx, result.failure orelse return error.TestUnexpectedResult, .{});
     try std.testing.expectEqual(ActivationError.FileSystem, result.failure.?);
     try std.testing.expectEqual(@as(?u32, 2), try fx.current());
 
@@ -2091,6 +2103,7 @@ test "activation realizes the target generation's service tree and its essential
     setFailurePointForTest(.before_pointer_switch);
     const retry = activateSystemGeneration(&fx.env.ctx, 2, .fast);
     try std.testing.expectEqual(ActivationOutcome.not_committed, retry.outcome);
+    try errors.expectExplained(&fx.env.ctx, retry.failure orelse return error.TestUnexpectedResult, .{});
     try std.testing.expectEqual(ActivationError.FileSystem, retry.failure.?);
     try std.Io.Dir.accessAbsolute(path_mod.currentIo(), worker, .{});
     try std.Io.Dir.accessAbsolute(path_mod.currentIo(), bundle, .{});

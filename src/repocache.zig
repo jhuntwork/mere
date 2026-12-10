@@ -908,6 +908,7 @@ test "RepoCache remote snapshots migrate flat caches, verify pairs, repair commi
     faults.setForTest(.repository_snapshot_after_select, .fail);
     // allow_stale_fallback must not hide a committed durability error.
     try std.testing.expectError(RepoCacheError.FileSystem, cache.sync(client, .{ .force = true, .now = 11 }, &keys));
+    try errors.expectExplained(ctx, RepoCacheError.FileSystem, .{});
     try std.testing.expect(cache.repository == null);
     var verified = try cache.verifyCachedDb(&keys);
     defer verified.deinit(ctx.allocator);
@@ -926,6 +927,7 @@ test "RepoCache remote snapshots migrate flat caches, verify pairs, repair commi
     try dummy.set(sig_url, "bad-signature");
     publish.failNextDirectorySyncForTest();
     try std.testing.expectError(RepoCacheError.FileSystem, cache.sync(client, .{ .now = 12, .interval_seconds = 900 }, &keys));
+    try errors.expectExplained(ctx, RepoCacheError.FileSystem, .{});
     try cache.sync(client, .{ .now = 12, .interval_seconds = 900 }, &keys);
     var current = try buildRepoPaths(&cache, ctx.allocator);
     defer current.deinit();

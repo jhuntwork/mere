@@ -683,7 +683,7 @@ fn publishBootstrapFile(ctx: *Context, dir: std.Io.Dir, name: []const u8, source
 
     return staged.publish() catch |err| {
         if (err == error.PublishedNotDurable) {
-            ctx.setDiagnosticContext(target_path, "file is visible but its directory entry may not survive power loss; rerun store init to repair durability");
+            return ctx.fail(err, target_path, "file is visible but its directory entry may not survive power loss; rerun store init to repair durability");
         }
         return err;
     };
@@ -784,14 +784,12 @@ fn syncExistingKeyFile(ctx: *Context, pinned: *const PinnedDirs, plan: *const Bo
             .CLOEXEC = true,
         }, 0);
         if (linux.errno(rc) != .SUCCESS) {
-            ctx.setDiagnosticContext(plan.key_path, "could not open the existing official key for durability repair");
-            return InitError.FileSystem;
+            return ctx.fail(InitError.FileSystem, plan.key_path, "could not open the existing official key for durability repair");
         }
         const file = std.Io.File{ .handle = @intCast(rc), .flags = .{ .nonblocking = true } };
         defer file.close(path_mod.currentIo());
         file.sync(path_mod.currentIo()) catch {
-            ctx.setDiagnosticContext(plan.key_path, "the existing official key could not be made durable");
-            return InitError.FileSystem;
+            return ctx.fail(InitError.FileSystem, plan.key_path, "the existing official key could not be made durable");
         };
         return;
     }
@@ -799,26 +797,21 @@ fn syncExistingKeyFile(ctx: *Context, pinned: *const PinnedDirs, plan: *const Bo
 
 fn syncBootstrapParents(ctx: *Context, plan: *const BootstrapPlan, pinned: *const PinnedDirs, publication_visible: bool) !void {
     publish.syncDir(pinned.keys) catch {
-        ctx.setDiagnosticContext(plan.key_dir_path, "bootstrap key directory is visible but its entries may not survive power loss; rerun store init to repair durability");
-        return if (publication_visible) error.PublishedNotDurable else error.FileSystem;
+        return ctx.fail(if (publication_visible) error.PublishedNotDurable else error.FileSystem, plan.key_dir_path, "bootstrap key directory is visible but its entries may not survive power loss; rerun store init to repair durability");
     };
     publish.syncDir(pinned.mere) catch {
-        ctx.setDiagnosticContext(plan.config_path, "bootstrap configuration directory is visible but its entries may not survive power loss; rerun store init to repair durability");
-        return if (publication_visible) error.PublishedNotDurable else error.FileSystem;
+        return ctx.fail(if (publication_visible) error.PublishedNotDurable else error.FileSystem, plan.config_path, "bootstrap configuration directory is visible but its entries may not survive power loss; rerun store init to repair durability");
     };
 
     var root_dir = path_mod.openExistingDir(ctx.root_path) catch |err| {
-        ctx.setDiagnosticContext(ctx.root_path, "bootstrap root directory could not be opened for durability repair");
-        return if (publication_visible) error.PublishedNotDurable else mapInitFsError(err);
+        return ctx.fail(if (publication_visible) error.PublishedNotDurable else mapInitFsError(err), ctx.root_path, "bootstrap root directory could not be opened for durability repair");
     };
     defer root_dir.close(path_mod.currentIo());
     publish.syncDir(root_dir) catch {
-        ctx.setDiagnosticContext(ctx.root_path, "bootstrap directory chain is visible but may not survive power loss; rerun store init to repair durability");
-        return if (publication_visible) error.PublishedNotDurable else error.FileSystem;
+        return ctx.fail(if (publication_visible) error.PublishedNotDurable else error.FileSystem, ctx.root_path, "bootstrap directory chain is visible but may not survive power loss; rerun store init to repair durability");
     };
     syncRootParentChain(ctx) catch |err| {
-        ctx.setDiagnosticContext(ctx.root_path, "bootstrap root ancestor entries could not be persisted; rerun store init to repair durability");
-        return if (publication_visible) error.PublishedNotDurable else mapInitFsError(err);
+        return ctx.fail(if (publication_visible) error.PublishedNotDurable else mapInitFsError(err), ctx.root_path, "bootstrap root ancestor entries could not be persisted; rerun store init to repair durability");
     };
 }
 
@@ -1922,6 +1915,7 @@ test "store init retry repairs a visible key publication before publishing confi
     const client = transfer.client();
     fault_injection.setForTest(.publish_file_after_rename, .fail);
     try testing.expectError(error.PublishedNotDurable, initializeWithClient(&ctx, .{}, client, policy));
+    try errors.expectExplained(&ctx, error.PublishedNotDurable, .{});
 
     const key_path = try std.fs.path.join(testing.allocator, &.{ root, "mere", "keys", "mere.pub" });
     defer testing.allocator.free(key_path);
@@ -1932,6 +1926,7 @@ test "store init retry repairs a visible key publication before publishing confi
 
     publish.failNextDirectorySyncForTest();
     try testing.expectError(error.FileSystem, initializeWithClient(&ctx, .{}, client, policy));
+    try errors.expectExplained(&ctx, error.FileSystem, .{});
     try testing.expect(!(try entryExists(config_path)));
 
     var final = try initializeWithClient(&ctx, .{}, client, policy);
@@ -1977,6 +1972,7 @@ test "store init rerun repairs a visible but non-durable config" {
     const client = transfer.client();
     fault_injection.setForTest(.publish_file_after_rename, .fail);
     try testing.expectError(error.PublishedNotDurable, initializeWithClient(&ctx, .{}, client, policy));
+    try errors.expectExplained(&ctx, error.PublishedNotDurable, .{});
 
     const config_path = try config_mod.getSystemConfigPath(&ctx);
     defer ctx.allocator.free(config_path);
@@ -1985,6 +1981,7 @@ test "store init rerun repairs a visible but non-durable config" {
 
     publish.failNextDirectorySyncForTest();
     try testing.expectError(error.FileSystem, initializeWithClient(&ctx, .{}, client, policy));
+    try errors.expectExplained(&ctx, error.FileSystem, .{});
     try testing.expectEqual(@as(usize, 1), transfer.calls);
 
     var repaired = try initializeWithClient(&ctx, .{}, client, policy);

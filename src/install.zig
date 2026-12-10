@@ -2289,7 +2289,7 @@ fn applyProfileRealizationLocked(ctx: *Context, prof_name: []const u8, installed
         fault_injection.hit(.install_before_activation) catch |err| switch (err) {
             error.InjectedFailure => {
                 discardUnactivatedGeneration(ctx, profile_dir, gen_num);
-                return error.FileSystem;
+                return ctx.failFmt(error.FileSystem, profile_dir, "the install failed before activating generation {d}", .{gen_num});
             },
         };
         const result = activation.activateSystemGeneration(
@@ -2300,7 +2300,7 @@ fn applyProfileRealizationLocked(ctx: *Context, prof_name: []const u8, installed
         fault_injection.hit(.install_after_activation) catch |err| switch (err) {
             error.InjectedFailure => {
                 discardUnactivatedGeneration(ctx, profile_dir, gen_num);
-                return error.FileSystem;
+                return ctx.failFmt(error.FileSystem, profile_dir, "the install failed after activating generation {d}", .{gen_num});
             },
         };
 
@@ -2688,8 +2688,14 @@ fn mapActivationFailure(
     fallback_details: []const u8,
 ) anyerror {
     const mapped = mapActivationError(err);
-    const diagnostic = ctx.getDiagnosticContext();
-    if (diagnostic.subject != null or diagnostic.details != null) return mapped;
+    // Keep activation's own record when it explains this failure, moving it
+    // to the mapped error so the command boundary still shows it. A record
+    // made for another error is stale and is replaced by the fallback.
+    if (ctx.diagnostic_context) |record| {
+        if ((record.subject != null or record.details != null) and record.explains(err)) {
+            return ctx.remap(err, mapped);
+        }
+    }
     return ctx.fail(mapped, fallback_subject, fallback_details);
 }
 
@@ -2735,10 +2741,20 @@ test "install activation checkpoints discard unactivated generations" {
     const empty = [_]generation.PackageEntry{};
     fault_injection.setForTest(.install_before_activation, .fail);
     try std.testing.expectError(error.FileSystem, applyProfileRealization(&fx.env.ctx, "system", &empty, false, .install));
+    try mere.errors.expectExplained(&fx.env.ctx, error.FileSystem, .{});
 
     try std.testing.expectEqual(@as(?u32, 1), try fx.current());
     const created = try std.fs.path.join(fx.arena.allocator(), &.{ fx.profile_dir, "gen-3" });
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(path.currentIo(), created, .{}));
+
+    // After activation the new generation is current, so it is kept, and
+    // the failure is still explained.
+    fx.env.ctx.resetDiagnostics();
+    fault_injection.setForTest(.install_after_activation, .fail);
+    try std.testing.expectError(error.FileSystem, applyProfileRealization(&fx.env.ctx, "system", &empty, false, .install));
+    try mere.errors.expectExplained(&fx.env.ctx, error.FileSystem, .{ .details = "after activating" });
+    try std.testing.expectEqual(@as(?u32, 3), try fx.current());
+    try std.Io.Dir.accessAbsolute(path.currentIo(), created, .{});
 }
 
 test "discardUnactivatedGeneration never removes the current generation" {
@@ -2783,6 +2799,20 @@ test "mapActivationFailure preserves specific lower-level diagnostics and suppli
     diagnostic = ctx.getDiagnosticContext();
     try std.testing.expectEqualStrings("/test/profile", diagnostic.subject.?);
     try std.testing.expectEqualStrings("failed to activate generation", diagnostic.details.?);
+
+    // A record activation bound to an error that this mapping renames
+    // follows it to the new name.
+    ctx.resetDiagnostics();
+    ctx.recordFailure(activation.ActivationError.DuplicateEtcTemplate, "/test/etc/a.conf", "two packages provide this template");
+    const renamed = mapActivationFailure(&ctx, activation.ActivationError.DuplicateEtcTemplate, "/test/profile", "failed to activate generation");
+    try std.testing.expectEqual(error.ConflictingProvision, renamed);
+    try mere.errors.expectExplained(&ctx, error.ConflictingProvision, .{ .subject = "/test/etc/a.conf" });
+
+    // A record for a different error is stale and gives way to the fallback.
+    ctx.resetDiagnostics();
+    ctx.recordFailure(activation.ActivationError.InvalidInput, "/test/unrelated", "an earlier failure");
+    const replaced = mapActivationFailure(&ctx, activation.ActivationError.CorruptData, "/test/profile", "failed to activate generation");
+    try mere.errors.expectExplained(&ctx, replaced, .{ .subject = "/test/profile" });
 }
 
 fn mapGenerationError(err: generation.GenerationError) anyerror {
@@ -5338,6 +5368,7 @@ test "store admission publication failures retain the boundary and retries verif
             else => publish.failNextDirectorySyncForTest(),
         }
         try std.testing.expectError(error.FileSystem, publishStagedStoreObject(ctx, staged, final, expected_hash));
+        try mere.errors.expectExplained(ctx, error.FileSystem, .{});
         try std.testing.expect(!store.storePathExists(staged));
         try std.testing.expectEqual(case != 0, store.storePathExists(final));
 
@@ -6470,6 +6501,7 @@ test "admitExistingStoreObject keeps an object whose verification after hardenin
     // object is kept, and it is left untrusted so it is verified again.
     fault_injection.setForTest(.store_reverify_after_harden, .fail);
     try std.testing.expectError(error.FileSystem, admitExistingStoreObject(ctx, object_dir, object_hash));
+    try mere.errors.expectExplained(ctx, error.FileSystem, .{});
     try std.Io.Dir.accessAbsolute(io, payload_path, .{});
     try std.testing.expect(store.needsContentVerification(object_dir));
 
