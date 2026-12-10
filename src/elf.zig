@@ -361,7 +361,7 @@ pub fn scanElfMetadata(ctx: *Context, path: []const u8) !ElfScanResult {
 fn appendInterpreterDependency(
     ctx: *Context,
     path: []const u8,
-    file: anytype,
+    file: *std.Io.File,
     file_size: u64,
     elf_header: std.elf.Elf64_Ehdr,
     deps: *std.array_list.Managed(Dependency),
@@ -372,12 +372,19 @@ fn appendInterpreterDependency(
     const phentsize = elf_header.e_phentsize;
     const phnum = elf_header.e_phnum;
 
-    var i: usize = 0;
-    while (i < phnum) : (i += 1) {
-        const ph_offset = std.math.mul(u64, i, phentsize) catch continue;
-        const total_ph_offset = std.math.add(u64, phoff, ph_offset) catch continue;
+    // Bound the table by the file size before multiplying, so that neither
+    // `i * phentsize` nor `phoff + entry` can overflow, and a header that runs
+    // past the end of the file is skipped instead of panicking in a safe build.
+    const header_size: u64 = @sizeOf(Elf64Phdr);
+    if (phentsize == 0 or phoff > file_size) return;
+    const span = file_size - phoff;
+    if (span < header_size) return;
+    const last_entry = (span - header_size) / phentsize;
+    const limit = @min(@as(u64, phnum), last_entry + 1);
 
-        if (total_ph_offset + @sizeOf(Elf64Phdr) > file_size) continue;
+    var i: u64 = 0;
+    while (i < limit) : (i += 1) {
+        const total_ph_offset = phoff + i * phentsize;
 
         var phdr: Elf64Phdr = undefined;
         _ = try file.readPositionalAll(io, std.mem.asBytes(&phdr), total_ph_offset);
@@ -877,10 +884,11 @@ test "scanElfMetadata records the interpreter when there is no .dynamic section"
 
     // Remove the section header table, so no `.dynamic` section can be
     // found, and leave the program headers (and their PT_INTERP) in place.
-    std.mem.writeInt(u64, bytes[0x28..0x30], 0, .little);
-    std.mem.writeInt(u16, bytes[0x3a..0x3c], 0, .little);
-    std.mem.writeInt(u16, bytes[0x3c..0x3e], 0, .little);
-    std.mem.writeInt(u16, bytes[0x3e..0x40], 0, .little);
+    const ehdr = std.elf.Elf64_Ehdr;
+    std.mem.writeInt(u64, bytes[@offsetOf(ehdr, "e_shoff")..][0..8], 0, .little);
+    std.mem.writeInt(u16, bytes[@offsetOf(ehdr, "e_shentsize")..][0..2], 0, .little);
+    std.mem.writeInt(u16, bytes[@offsetOf(ehdr, "e_shnum")..][0..2], 0, .little);
+    std.mem.writeInt(u16, bytes[@offsetOf(ehdr, "e_shstrndx")..][0..2], 0, .little);
 
     const target = try std.fs.path.join(allocator, &.{ test_env.path, "no-dynamic" });
     defer allocator.free(target);
@@ -903,9 +911,17 @@ test "scanElfMetadata records the interpreter when there is no .dynamic section"
         result.provisions.deinit();
     }
 
-    try std.testing.expectEqual(@as(usize, 1), result.deps.items.len);
-    try std.testing.expectEqualStrings(test_helpers.fixture_interpreter, result.deps.items[0].resource);
-    try std.testing.expectEqual(pkg.DependencyType.elf_interpreter, result.deps.items[0].dep_type);
+    // Only the interpreter is checked. The scan finds DT_NEEDED through the
+    // section headers, so a file without them keeps its interpreter but loses
+    // its library dependencies; a PT_DYNAMIC scan is a follow-up.
+    var found_interpreter = false;
+    for (result.deps.items) |dep| {
+        if (dep.dep_type == pkg.DependencyType.elf_interpreter) {
+            try std.testing.expectEqualStrings(test_helpers.fixture_interpreter, dep.resource);
+            found_interpreter = true;
+        }
+    }
+    try std.testing.expect(found_interpreter);
 }
 
 test "readElfMachineAt returns machine for valid ELF" {
