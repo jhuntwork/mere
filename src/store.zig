@@ -55,9 +55,9 @@ pub fn verifyObjectContent(
 }
 
 /// Whether an existing object must be content-verified before admission.
-/// A hardened object (root-owned and immutable, or root-owned and read-only
-/// where immutable flags are unsupported) was verified when first admitted
-/// and can only be changed by root, so it is trusted as present.
+/// A hardened object (see `isHardened`: a root-owned directory without write
+/// permission) was verified when first admitted and can only be changed by
+/// root, so it is trusted as present.
 pub fn needsContentVerification(store_path: []const u8) bool {
     return !isHardened(store_path);
 }
@@ -229,33 +229,25 @@ pub fn isPrivileged() bool {
     return std.os.linux.geteuid() == 0;
 }
 
-/// Check if a store path has already been hardened (root-owned + immutable flag).
+/// Whether a store object has been hardened: a directory owned by root with
+/// no write permission. Only root can reach that state or leave it, so it is
+/// what admission and activation trust. The immutable flag that hardening
+/// also sets is defense in depth and is not part of the test: some
+/// filesystems do not support it, and setting it fails without
+/// CAP_LINUX_IMMUTABLE, as in most containers, where an object without it
+/// would otherwise be re-verified and re-hardened on every use.
 pub fn isHardened(store_path: []const u8) bool {
-    const io = path_mod.currentIo();
-    var dir = std.Io.Dir.openDirAbsolute(io, store_path, .{}) catch return false;
-    defer dir.close(io);
-
-    // Check root ownership
     const store_path_z = std.posix.toPosixPath(store_path) catch return false;
     var statx = std.mem.zeroes(std.os.linux.Statx);
     if (std.os.linux.errno(std.os.linux.statx(
         std.posix.AT.FDCWD,
         &store_path_z,
         0,
-        .{ .UID = true },
+        .{ .TYPE = true, .UID = true, .MODE = true },
         &statx,
     )) != .SUCCESS) return false;
-    if (statx.uid != 0) return false;
-
-    // Check immutable flag
-    var flags: u64 = 0;
-    if (std.os.linux.errno(std.os.linux.ioctl(dir.handle, FS_IOC_GETFLAGS, @intFromPtr(&flags))) != .SUCCESS) {
-        // Filesystem doesn't support flags — fall back to ownership + permissions check.
-        // Root-owned + read-only is the hardened state on these filesystems.
-        const stat = dir.stat(path_mod.currentIo()) catch return false;
-        return (stat.permissions.toMode() & 0o222) == 0;
-    }
-    return (flags & FS_IMMUTABLE_FL) != 0;
+    if ((statx.mode & std.posix.S.IFMT) != std.posix.S.IFDIR) return false;
+    return statx.uid == 0 and (statx.mode & 0o222) == 0;
 }
 
 // --- Store hardening ---
@@ -1342,6 +1334,84 @@ test "harden is idempotent on an already-hardened object" {
     _ = try harden(ctx, object);
 }
 
+test "revokeTrust returns a hardened object to the untrusted state and keeps it" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    if (!isPrivileged()) return error.SkipZigTest;
+    const io = path_mod.currentIo();
+
+    const object = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", repeat("9", 64) ++ "-revoke-1.0" });
+    defer ctx.allocator.free(object);
+    try writeTestStoreFile(object, "payload", "x");
+
+    // The regression is about the immutable flag, which revokeTrust has to
+    // clear before it can restore the write bit. Without it (tmpfs, overlayfs,
+    // or no CAP_LINUX_IMMUTABLE) this test could not tell the fix from the
+    // bug, so it skips rather than pass without checking anything.
+    const result = try harden(ctx, object);
+    if (result.immutable != .applied) return error.SkipZigTest;
+    try std.testing.expect(isHardened(object));
+    try std.testing.expect(try hasImmutableFlag(object));
+
+    try revokeTrust(ctx, object);
+    try std.testing.expect(!isHardened(object));
+    try std.testing.expect(needsContentVerification(object));
+
+    // The object is kept, and its directory accepts changes again.
+    const payload = try std.fs.path.join(ctx.allocator, &.{ object, "payload" });
+    defer ctx.allocator.free(payload);
+    try std.Io.Dir.accessAbsolute(io, payload, .{});
+    try std.testing.expect(!try hasImmutableFlag(object));
+    try writeTestStoreFile(object, "added", "y");
+}
+
+fn hasImmutableFlag(dir_path: []const u8) !bool {
+    const io = path_mod.currentIo();
+    // Opened for iteration: the flag ioctls fail on an O_PATH descriptor.
+    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var flags: u64 = 0;
+    if (std.os.linux.errno(std.os.linux.ioctl(dir.handle, FS_IOC_GETFLAGS, @intFromPtr(&flags))) != .SUCCESS) {
+        return error.Unexpected;
+    }
+    return (flags & FS_IMMUTABLE_FL) != 0;
+}
+
+test "isHardened requires a root-owned directory without write permission" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+
+    const object = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", repeat("a", 64) ++ "-mode-1.0" });
+    defer ctx.allocator.free(object);
+    try writeTestStoreFile(object, "payload", "x");
+    var dir = try std.Io.Dir.openDirAbsolute(io, object, .{});
+    defer dir.close(io);
+
+    // Writable: never hardened, whoever owns it.
+    try std.testing.expect(!isHardened(object));
+
+    // Read-only: hardened only if root owns it.
+    try dir.setPermissions(io, .fromMode(0o555));
+    defer dir.setPermissions(io, .fromMode(0o755)) catch {};
+    try std.testing.expectEqual(isPrivileged(), isHardened(object));
+
+    // A regular file is not a store object.
+    const payload = try std.fs.path.join(ctx.allocator, &.{ object, "payload" });
+    defer ctx.allocator.free(payload);
+    try std.testing.expect(!isHardened(payload));
+}
+
 test "harden reports skipped hardening when MERE_NO_HARDEN is set" {
     const th = @import("test_helpers.zig");
     var test_env = try th.createTestEnv();
@@ -1408,7 +1478,10 @@ pub fn revokeTrust(ctx: *Context, store_path: []const u8) StoreError!void {
 
     const io = path_mod.currentIo();
     {
-        var dir = std.Io.Dir.openDirAbsolute(io, store_path, .{}) catch {
+        // Opened for iteration, which gives a readable descriptor. The
+        // default open uses O_PATH, on which the inode-flag ioctls fail, so
+        // the immutable flag would stay set and the chmod below would fail.
+        var dir = std.Io.Dir.openDirAbsolute(io, store_path, .{ .iterate = true }) catch {
             return ctx.fail(StoreError.FileSystem, store_path, "failed to open store object to withdraw its trusted state");
         };
         defer dir.close(io);
