@@ -641,12 +641,11 @@ fn contradictsConstraint(spec: generation.PackageSpec) bool {
     }
     // Each clause compares the release with at most one number, the one it
     // names, so the set of releases that satisfy the constraint changes only
-    // at those numbers: trying each, its neighbours and both ends finds a
-    // satisfying release whenever there is one.
-    var buffer: [34]u32 = undefined;
-    var candidates: std.ArrayList(u32) = .initBuffer(&buffer);
-    candidates.appendAssumeCapacity(0);
-    candidates.appendAssumeCapacity(std.math.maxInt(u32));
+    // at those numbers: trying both ends, then each named release and its
+    // neighbours, finds a satisfying release whenever there is one.
+    for ([_]u32{ 0, std.math.maxInt(u32) }) |release| {
+        if (version_constraint.matchesConstraintExpr(constraint, version, release) catch return false) return false;
+    }
     var clauses = std.mem.splitScalar(u8, constraint, ',');
     while (clauses.next()) |clause| {
         const dash = std.mem.lastIndexOfScalar(u8, clause, '-') orelse continue;
@@ -655,13 +654,9 @@ fn contradictsConstraint(spec: generation.PackageSpec) bool {
         const named = std.fmt.parseInt(u32, std.mem.trim(u8, clause[dash + 1 ..], " \t\r\n"), 10) catch |err| switch (err) {
             error.InvalidCharacter, error.Overflow => continue,
         };
-        if (candidates.items.len + 3 > candidates.capacity) return false;
-        candidates.appendAssumeCapacity(named);
-        candidates.appendAssumeCapacity(named -| 1);
-        candidates.appendAssumeCapacity(named +| 1);
-    }
-    for (candidates.items) |release| {
-        if (version_constraint.matchesConstraintExpr(constraint, version, release) catch return false) return false;
+        for ([_]u32{ named, named -| 1, named +| 1 }) |release| {
+            if (version_constraint.matchesConstraintExpr(constraint, version, release) catch return false) return false;
+        }
     }
     return true;
 }
@@ -784,14 +779,21 @@ pub fn lockPackageSpecs(
                     continue;
                 }
                 const locked_hash = entry.content_hash orelse continue;
-                try preferred.append(ctx.allocator, .{
-                    .name = entry.name,
-                    .version = entry.version orelse continue,
-                    .release = entry.release orelse continue,
-                    .arch = resolver.currentTargetArch(),
-                    .content_hash = locked_hash,
-                    .allow_upgrade = false,
-                });
+                const version = entry.version orelse continue;
+                const release = entry.release orelse continue;
+                // A profile entry does not record its artifact's
+                // architecture, so the lock is offered for this machine's
+                // and for "any"; the content hash matches at most one.
+                for ([_][]const u8{ resolver.currentTargetArch(), "any" }) |arch| {
+                    try preferred.append(ctx.allocator, .{
+                        .name = entry.name,
+                        .version = version,
+                        .release = release,
+                        .arch = arch,
+                        .content_hash = locked_hash,
+                        .allow_upgrade = false,
+                    });
+                }
             }
             reproduced.shrinkRetainingCapacity(kept);
         }
@@ -5609,12 +5611,26 @@ fn createSignedTestPackage(
     deps: []const []const u8,
 ) !void {
     const th = @import("test_helpers.zig");
+    try createSignedTestPackageForArch(ctx, repo, staging_root, packages_dir, key_path, name, version, deps, th.host_arch);
+}
+
+fn createSignedTestPackageForArch(
+    ctx: *mere.Context,
+    repo: *Repository,
+    staging_root: []const u8,
+    packages_dir: []const u8,
+    key_path: []const u8,
+    name: []const u8,
+    version: []const u8,
+    deps: []const []const u8,
+    arch: []const u8,
+) !void {
     var pkg = package.Package.init(ctx);
     defer pkg.deinit();
     pkg.name = try ctx.allocator.dupe(u8, name);
     pkg.version = try ctx.allocator.dupe(u8, version);
     pkg.release = 1;
-    pkg.arch = try ctx.allocator.dupe(u8, th.host_arch);
+    pkg.arch = try ctx.allocator.dupe(u8, arch);
 
     const staging_name = try ctx.allocator.print("{s}-{s}", .{ name, version });
     defer ctx.allocator.free(staging_name);
@@ -5647,7 +5663,7 @@ fn createSignedTestPackage(
         .schema_version = 1,
         .created_at = 1706745600,
         .release = 1,
-        .arch = th.host_arch,
+        .arch = arch,
         .name = name,
         .version = version,
         .content_hash = content_hash_bytes,
@@ -5778,6 +5794,11 @@ pub const test_support = struct {
         /// Add a signed package. Call `publish` before the next resolution.
         pub fn addPackage(self: *Repo, name: []const u8, version: []const u8, deps: []const []const u8) !void {
             try createSignedTestPackage(self.ctx, &self.repo, self.staging_root, self.packages_dir, self.key_path, name, version, deps);
+        }
+
+        /// Like addPackage, for an artifact built for `arch`, such as "any".
+        pub fn addPackageForArch(self: *Repo, name: []const u8, version: []const u8, deps: []const []const u8, arch: []const u8) !void {
+            try createSignedTestPackageForArch(self.ctx, &self.repo, self.staging_root, self.packages_dir, self.key_path, name, version, deps, arch);
         }
 
         /// Sign the repository database in its current state.
@@ -6810,18 +6831,23 @@ test "resolving a stale lock again holds dependency locks only while the new res
     defer env.deinit();
     const ctx = env.context();
 
-    try env.repo.addPackage("B", "1.0.0", &.{});
+    // B is built for any architecture and E for this machine's: a profile
+    // entry does not record which, and both locks must hold.
+    try env.repo.addPackageForArch("B", "1.0.0", &.{}, "any");
+    try env.repo.addPackage("E", "1.0.0", &.{});
     try env.repo.addPackage("D", "1.0.0", &.{});
-    try env.repo.addPackage("A", "1.0.0", &.{ "B", "D" });
+    try env.repo.addPackage("A", "1.0.0", &.{ "B", "D", "E" });
     try env.repo.publish();
     const intent = [_]generation.PackageSpec{.{ .name = "A", .constraint_expr = ">=1" }};
     var first = try lockPackageSpecs(ctx, &intent, env.client(), .reproduce);
     defer first.deinit();
 
-    // A 2.0.0 needs B and C but no longer D; B has a newer version too.
-    try env.repo.addPackage("B", "2.0.0", &.{});
+    // A 2.0.0 needs B, C and E but no longer D; B and E have newer
+    // versions too.
+    try env.repo.addPackageForArch("B", "2.0.0", &.{}, "any");
+    try env.repo.addPackage("E", "2.0.0", &.{});
     try env.repo.addPackage("C", "1.0.0", &.{});
-    try env.repo.addPackage("A", "2.0.0", &.{ "B", "C" });
+    try env.repo.addPackage("A", "2.0.0", &.{ "B", "C", "E" });
     try env.repo.publish();
 
     // The file as locked, with A's constraint then raised past its lock.
@@ -6841,6 +6867,7 @@ test "resolving a stale lock again holds dependency locks only while the new res
     defer relocked.deinit();
     try std.testing.expectEqualStrings("2.0.0", lockedEntry(&relocked, "A").?.version);
     try std.testing.expectEqualStrings("1.0.0", lockedEntry(&relocked, "B").?.version);
+    try std.testing.expectEqualStrings("1.0.0", lockedEntry(&relocked, "E").?.version);
     try std.testing.expect(!lockedEntry(&relocked, "C").?.requested);
     try std.testing.expect(lockedEntry(&relocked, "D") == null);
 }
@@ -6857,6 +6884,8 @@ test "an entry without a recorded release is consistent if any release of its ve
         .{ .name = "A", .version = "1.0.0", .constraint_expr = ">1.0.0-3,<1.0.0-4" },
         .{ .name = "A", .version = "1.0.0", .constraint_expr = ">=2" },
         .{ .name = "A", .version = "1.0.0", .release = 1, .constraint_expr = "==1.0.0-2" },
+        // More clauses naming releases than any fixed limit would hold.
+        .{ .name = "A", .version = "1.0.0", .constraint_expr = "!=1.0.0-11,!=1.0.0-12,!=1.0.0-13,!=1.0.0-14,!=1.0.0-15,!=1.0.0-16,!=1.0.0-17,!=1.0.0-18,!=1.0.0-19,!=1.0.0-20,>1.0.0-3,<1.0.0-4" },
     };
     for (excluded) |spec| try std.testing.expect(contradictsConstraint(spec));
 }
