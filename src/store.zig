@@ -1291,6 +1291,7 @@ test "harden returns an injected chmod failure instead of reporting success" {
     fault_injection.setForTest(.store_harden_chmod, .fail);
     defer fault_injection.clearForTest();
     try std.testing.expectError(StoreError.PermissionDenied, harden(ctx, object));
+    try errors.expectExplained(ctx, StoreError.PermissionDenied, .{});
 }
 
 test "harden reports an immutable-flag failure without failing required hardening" {

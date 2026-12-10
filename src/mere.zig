@@ -408,6 +408,14 @@ pub const Context = struct {
         return error_value;
     }
 
+    /// Record what failed for `failure` without returning it, for a caller
+    /// that reports the failure as a value, such as an outcome that carries
+    /// it. The record is bound to `failure` as `fail` binds it.
+    pub fn recordFailure(self: *Context, failure: anyerror, subject: []const u8, details: ?[]const u8) void {
+        self.setDiagnosticContext(subject, details);
+        self.bindDiagnostic(failure, null, null);
+    }
+
     /// `fail` with formatted details.
     pub fn failFmt(self: *Context, error_value: anytype, subject: []const u8, comptime fmt: []const u8, args: anytype) @TypeOf(error_value) {
         self.setDiagnosticContextFmt(subject, fmt, args);

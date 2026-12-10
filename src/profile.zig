@@ -1729,9 +1729,11 @@ test "profile directory publication failures preserve the visibility boundary" {
 
     faults.setForTest(.publish_directory_before_rename, .fail);
     try std.testing.expectError(ProfileError.FileSystem, createGeneration(&env.ctx, profile_dir, store_root, &.{}, null));
+    try errors.expectExplained(&env.ctx, ProfileError.FileSystem, .{});
     try std.testing.expect(!path.fileExists(gen_path));
     faults.setForTest(.publish_directory_after_rename, .fail);
     try std.testing.expectError(ProfileError.FileSystem, createGeneration(&env.ctx, profile_dir, store_root, &.{}, null));
+    try errors.expectExplained(&env.ctx, ProfileError.FileSystem, .{});
     var manifest = try generation.readManifest(allocator, store_root, gen_path);
     defer manifest.deinit();
 
@@ -1739,10 +1741,12 @@ test "profile directory publication failures preserve the visibility boundary" {
     defer allocator.free(root_path);
     faults.setForTest(.publish_directory_before_rename, .fail);
     try std.testing.expectError(ProfileError.FileSystem, publishProfileRoot(&env.ctx, profile_dir, store_root, &.{}));
+    try errors.expectExplained(&env.ctx, ProfileError.FileSystem, .{});
     try std.testing.expect(!path.fileExists(root_path));
     _ = try publishProfileRoot(&env.ctx, profile_dir, store_root, &.{});
     faults.setForTest(.publish_directory_after_rename, .fail);
     try std.testing.expectError(ProfileError.FileSystem, publishProfileRoot(&env.ctx, profile_dir, store_root, &.{}));
+    try errors.expectExplained(&env.ctx, ProfileError.FileSystem, .{});
     var root_manifest = try generation.readManifest(allocator, store_root, root_path);
     defer root_manifest.deinit();
 }
