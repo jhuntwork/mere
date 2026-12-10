@@ -273,7 +273,9 @@ fn writeResolutionDiff(
     for (sorted) |resolved| {
         try next_members.append(ctx.allocator, .{
             .name = resolved.pkg.name orelse continue,
-            .version = resolved.pkg.version orelse "",
+            // Every published package has a version; a placeholder keeps the
+            // line readable if one does not.
+            .version = resolved.pkg.version orelse "?",
             .release = resolved.pkg.release orelse 0,
             .content_hash = resolved.pkg.content_hash,
             .requested = resolved.requested,
@@ -1092,6 +1094,7 @@ pub fn uninstallPackagesFromConfig(
                     emitResolutionDiff(ctx, profile_name, &.{}, .uninstall);
                     emit.logLineSeverity(ctx, .uninstall, .info, "dry run: no changes made");
                 } else {
+                    emitResolutionDiff(ctx, profile_name, &.{}, .uninstall);
                     const empty: [0]generation.PackageEntry = .{};
                     try applyProfileRealizationIfUnchanged(ctx, profile_name, &empty, verify_store, .uninstall, expected_profile_state);
                 }
@@ -1114,6 +1117,7 @@ pub fn uninstallPackagesFromConfig(
             emitResolutionDiff(ctx, profile_name, &.{}, .uninstall);
             emit.logLineSeverity(ctx, .uninstall, .info, "dry run: no changes made");
         } else {
+            emitResolutionDiff(ctx, profile_name, &.{}, .uninstall);
             const empty: [0]generation.PackageEntry = .{};
             try applyProfileRealizationIfUnchanged(ctx, profile_name, &empty, verify_store, .uninstall, expected_profile_state);
         }
@@ -7150,10 +7154,19 @@ test "uninstall dry-run changes nothing and previews the real uninstall" {
     defer before_last.deinit();
     const last_message = try uninstallPackagesFromConfig(ctx, &.{"A"}, env.client(), false, .automatic, "work", false, true);
     try std.testing.expect(last_message == null);
-    try std.testing.expect(env.capture.contains("  remove  A  1.0.0-1"));
     var after_last = try env.snapshot();
     defer after_last.deinit();
     try before_last.expectUnchanged(&after_last);
+    const last_preview = try env.takeTransactionLines();
+    defer env.freeLines(last_preview);
+    try DryRunTestEnv.expectLines(&.{"  remove  A  1.0.0-1"}, last_preview);
+
+    // The real removal reports the same plan.
+    const last_real_message = try uninstallPackagesFromConfig(ctx, &.{"A"}, env.client(), false, .automatic, "work", false, false);
+    try std.testing.expect(last_real_message == null);
+    const last_real = try env.takeTransactionLines();
+    defer env.freeLines(last_real);
+    try DryRunTestEnv.expectLines(last_preview, last_real);
 }
 
 test "a plan lists each changed package in aligned columns with versions and reasons" {
