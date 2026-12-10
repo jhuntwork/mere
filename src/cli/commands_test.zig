@@ -864,6 +864,13 @@ test "a lock whose constraint was edited past it is refused by shell and apply a
     defer testing.allocator.free(edited);
     try project.dir.writeFile(io, .{ .sub_path = "profile.kdl", .data = edited });
 
+    // Even a shell built earlier from this exact file (by a mere without
+    // this check) is not reused.
+    const edited_hash = try mere.hash.calculateBytesHash(testing.allocator, edited);
+    defer testing.allocator.free(edited_hash);
+    const earlier_root = try std.fmt.allocPrint(testing.allocator, "{s}/mere/profiles/shell-{s}/root", .{ ctx.root_path, edited_hash[0..12] });
+    defer testing.allocator.free(earlier_root);
+    try mere.path.ensureDirExists(earlier_root);
     try testing.expectError(error.InvalidInput, shell_cmd.buildProfileFromFile(&ctx, file_path));
     ctx.resetDiagnostics();
 
@@ -874,6 +881,10 @@ test "a lock whose constraint was edited past it is refused by shell and apply a
     defer freeResult(applied);
     try testing.expect(!applied.success);
     try testing.expectEqual(@as(u8, 2), applied.exit_code);
+    // The error names the entry and how to fix it.
+    const message = applied.message orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, message, "A") != null);
+    try testing.expect(std.mem.indexOf(u8, message, "locks version 1.0.0, which its constraint \">=2\" does not allow; run `mere profile lock`") != null);
 
     // Lock resolves the entry again from its constraint and says so.
     capture.clear();
@@ -889,4 +900,47 @@ test "a lock whose constraint was edited past it is refused by shell and apply a
     const shell = try shell_cmd.buildProfileFromFile(&ctx, file_path);
     defer testing.allocator.free(shell);
     try expectShellSelects(&ctx, shell, "2.0.0");
+}
+
+test "profile lock rewrites a file it cannot follow in canonical form and warns" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    defer mere.install.test_support.releaseRoot(&ctx);
+    ctx.home_dir = ctx.root_path;
+
+    var repo = try mere.install.test_support.Repo.init(&ctx);
+    defer repo.deinit();
+    try repo.addPackage("A", "1.0.0", &.{});
+    try repo.publish();
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.custom_emitter = &capture.emitter;
+    defer ctx.custom_emitter = null;
+
+    // The parser reads a quoted node name; the layout scanner does not.
+    var project = testing.tmpDir(.{});
+    defer project.cleanup();
+    try project.dir.writeFile(io, .{ .sub_path = "profile.kdl", .data = "// tools\nprofile {\n    \"package\" \"A\"\n}\n" });
+    var project_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const project_len = try project.dir.realPath(io, &project_buf);
+    const file_path = try std.fs.path.join(testing.allocator, &.{ project_buf[0..project_len], "profile.kdl" });
+    defer testing.allocator.free(file_path);
+
+    var args = try makeArgs(&.{file_path});
+    defer args.deinit();
+    const result = try profile_cmd.handleLock(&ctx, &args);
+    defer freeResult(result);
+    try testing.expect(result.success);
+    try testing.expect(capture.contains("could not keep the layout of"));
+    const content = try project.dir.readFileAlloc(io, "profile.kdl", testing.allocator, .unlimited);
+    defer testing.allocator.free(content);
+    try testing.expect(std.mem.startsWith(u8, content, "profile {\n    schema-version "));
+    try testing.expect(std.mem.indexOf(u8, content, "package \"A\" version=\"1.0.0\"") != null);
 }

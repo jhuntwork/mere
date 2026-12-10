@@ -424,7 +424,12 @@ pub const GenerationManifest = struct {
         errdefer out.deinit(allocator);
         var cursor: usize = 0;
         for (layout.packages, specs) |node, spec| {
-            const index = self.packageIndex(spec.name);
+            // A package listed twice keeps its first entry, as the
+            // canonical form would.
+            var index = self.packageIndex(spec.name);
+            if (index) |i| if (used[i]) {
+                index = null;
+            };
             const replaced: Span = if (index == null) wholeLine(original, node.span) else node.span;
             out.appendSlice(allocator, original[cursor..replaced.start]) catch return GenerationError.OutOfMemory;
             if (index) |i| {
@@ -456,11 +461,13 @@ pub const GenerationManifest = struct {
                 return std.mem.lessThan(u8, lhs.name, rhs.name);
             }
         }.lessThan);
-        if (count > 0 and !brace_alone) out.append(allocator, '\n') catch return GenerationError.OutOfMemory;
+        // Added lines end the way the file's lines do.
+        const newline: []const u8 = if (std.mem.indexOf(u8, original, "\r\n") != null) "\r\n" else "\n";
+        if (count > 0 and !brace_alone) out.appendSlice(allocator, newline) catch return GenerationError.OutOfMemory;
         for (added[0..count]) |pkg| {
             out.appendSlice(allocator, indent) catch return GenerationError.OutOfMemory;
             try encodePackageEntry(&out, allocator, pkg);
-            out.append(allocator, '\n') catch return GenerationError.OutOfMemory;
+            out.appendSlice(allocator, newline) catch return GenerationError.OutOfMemory;
         }
         out.appendSlice(allocator, original[insert_at..]) catch return GenerationError.OutOfMemory;
         return out.toOwnedSlice(allocator) catch return GenerationError.OutOfMemory;
@@ -596,12 +603,22 @@ fn encodePackageEntry(buffer: *std.ArrayList(u8), a: std.mem.Allocator, pkg: Pac
 }
 
 /// Whether a scanned node's first argument is the name the parser read.
-/// Only a quoted name without escapes can be compared as written; any
-/// other spelling is accepted, since the node counts already match.
+/// Names written as a bare identifier, a quoted string without escapes or
+/// a KDL v2 raw string are compared; any other spelling is not decoded, so
+/// it counts as a mismatch and the caller falls back.
 fn firstArgNames(input: []const u8, node: kdl_layout.PackageNode, name: []const u8) bool {
     const arg = node.first_arg orelse return false;
-    const text = input[arg.start..arg.end];
-    if (text.len < 2 or text[0] != '"' or std.mem.indexOfScalar(u8, text, '\\') != null) return true;
+    var text = input[arg.start..arg.end];
+    if (text.len == 0) return false;
+    if (text[0] == '#') {
+        const hashes = std.mem.indexOfNone(u8, text, "#") orelse return false;
+        if (text.len < 2 * hashes + 2) return false;
+        text = text[hashes .. text.len - hashes];
+        if (std.mem.startsWith(u8, text, "\"\"\"")) return false;
+        return std.mem.eql(u8, text[1 .. text.len - 1], name);
+    }
+    if (text[0] != '"') return std.mem.eql(u8, text, name);
+    if (text.len < 2 or std.mem.startsWith(u8, text, "\"\"\"") or std.mem.indexOfScalar(u8, text, '\\') != null) return false;
     return std.mem.eql(u8, text[1 .. text.len - 1], name);
 }
 
@@ -621,18 +638,24 @@ fn isBlank(text: []const u8) bool {
     return true;
 }
 
-/// The span to delete to remove a node: its whole line when nothing else
-/// but a terminator shares it, otherwise the node alone.
+/// The span to delete to remove a node: its whole line, with a trailing
+/// comment, when it is alone there; otherwise the node and the terminator
+/// and spaces after it, so no stray `;` is left.
 fn wholeLine(input: []const u8, span: Span) Span {
-    const start = lineStart(input, span.start);
-    if (!isBlank(input[start..span.start])) return span;
     var end = span.end;
     while (end < input.len and (input[end] == ' ' or input[end] == '\t' or input[end] == ';')) end += 1;
+    const start = lineStart(input, span.start);
+    if (!isBlank(input[start..span.start])) return .{ .start = span.start, .end = end };
+    if (std.mem.startsWith(u8, input[end..], "//")) {
+        while (end < input.len and input[end] != '\n' and input[end] != '\r') end += 1;
+    }
     if (end < input.len and input[end] == '\r') end += 1;
     if (end < input.len and input[end] == '\n') {
         end += 1;
     } else if (end < input.len) {
-        return span;
+        // Another node follows on the line: remove this one and its
+        // terminator, keeping the indentation.
+        return .{ .start = span.start, .end = end };
     }
     return .{ .start = start, .end = end };
 }
@@ -1794,4 +1817,33 @@ test "encodeLockInPlace handles a one-line profile and declines layouts it canno
     );
     // A quoted node name is read by the parser but not by the scanner.
     try expectLockedInPlace("profile {\n    package \"make\"\n    \"package\" \"busybox\"\n}\n", null);
+}
+
+test "encodeLockInPlace removes entries cleanly and keeps the file's line endings" {
+    // A dependency sharing a line with another entry leaves no stray `;`,
+    // one alone on its line goes with its trailing comment, and a package
+    // listed twice keeps its first entry.
+    try expectLockedInPlace(
+        \\profile {
+        \\    package "old"; package make
+        \\    package "gone" // pulled in by make
+        \\    package "busybox"
+        \\    package "make"
+        \\    package "zlib" version="1.3" release=2 content-hash="cc" requested=#false
+        \\}
+        \\
+    ,
+        \\profile {
+        \\    package "make" version="4.4" release=1 content-hash="aa" requested=#true constraint=">=4"
+        \\    package "busybox" version="1.36" release=1 content-hash="bb" requested=#true
+        \\    package "zlib" version="1.3" release=2 content-hash="cc" requested=#false
+        \\}
+        \\
+    );
+    try expectLockedInPlace("profile {\r\n    package \"make\"\r\n    package \"busybox\"\r\n}\r\n", "profile {\r\n" ++
+        "    package \"make\" version=\"4.4\" release=1 content-hash=\"aa\" requested=#true constraint=\">=4\"\r\n" ++
+        "    package \"busybox\" version=\"1.36\" release=1 content-hash=\"bb\" requested=#true\r\n" ++
+        "    package \"zlib\" version=\"1.3\" release=2 content-hash=\"cc\" requested=#false\r\n}\r\n");
+    // A name the encoder does not decode is not trusted to match.
+    try expectLockedInPlace("profile {\n    package \"ma\\u{6b}e\"\n    package \"busybox\"\n}\n", null);
 }
