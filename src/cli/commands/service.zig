@@ -85,7 +85,7 @@ fn handleStart(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!type
     const name = try requireName(args);
     services.start(ctx, name) catch |err|
         return serviceFailure(ctx, err, "failed to start service");
-    emit.logLineSeverity(ctx, .service, .info, name);
+    emit.resultLine(ctx, .service, name);
     return .{ .success = true, .message = "started" };
 }
 
@@ -93,7 +93,7 @@ fn handleStop(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types
     const name = try requireName(args);
     services.stop(ctx, name) catch |err|
         return serviceFailure(ctx, err, "failed to stop service");
-    emit.logLineSeverity(ctx, .service, .info, name);
+    emit.resultLine(ctx, .service, name);
     return .{ .success = true, .message = "stopped" };
 }
 
@@ -101,7 +101,7 @@ fn handleRestart(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!ty
     const name = try requireName(args);
     services.restart(ctx, name) catch |err|
         return serviceFailure(ctx, err, "failed to restart service");
-    emit.logLineSeverity(ctx, .service, .info, name);
+    emit.resultLine(ctx, .service, name);
     return .{ .success = true, .message = "restarted" };
 }
 
@@ -109,7 +109,7 @@ fn handleEnable(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
     const name = try requireName(args);
     services.enable(ctx, name) catch |err|
         return serviceFailure(ctx, err, "failed to enable service");
-    emit.logLineSeverity(ctx, .service, .info, name);
+    emit.resultLine(ctx, .service, name);
     return .{ .success = true, .message = "enabled" };
 }
 
@@ -117,7 +117,7 @@ fn handleDisable(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!ty
     const name = try requireName(args);
     services.disable(ctx, name) catch |err|
         return serviceFailure(ctx, err, "failed to disable service");
-    emit.logLineSeverity(ctx, .service, .info, name);
+    emit.resultLine(ctx, .service, name);
     return .{ .success = true, .message = "disabled" };
 }
 
@@ -125,7 +125,7 @@ fn handleReload(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
     const name = try requireName(args);
     services.reload(ctx, name) catch |err|
         return serviceFailure(ctx, err, "failed to reload service");
-    emit.logLineSeverity(ctx, .service, .info, name);
+    emit.resultLine(ctx, .service, name);
     return .{ .success = true, .message = "reloaded" };
 }
 

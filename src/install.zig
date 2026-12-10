@@ -81,7 +81,7 @@ fn emitGenerationStatus(
             .{ .text = prof_name, .kind = .detail },
             .{ .text = "'", .kind = .normal },
         };
-        emit.logSegmentsSeverity(ctx, phase, .info, &segments);
+        emit.resultSegments(ctx, phase, &segments);
         return;
     }
 
@@ -91,7 +91,7 @@ fn emitGenerationStatus(
         .{ .text = ": ", .kind = .normal },
         .{ .text = gen_text, .kind = .detail },
     };
-    emit.logSegmentsSeverity(ctx, phase, .info, &segments);
+    emit.resultSegments(ctx, phase, &segments);
 }
 
 fn determineInstallTargetBehavior(
@@ -347,7 +347,7 @@ fn emitPlan(ctx: *Context, phase: ui.Phase, plan: *const change_plan.Plan) !void
             .{ .text = line.items[name_end..artifact_end], .kind = .detail },
             .{ .text = line.items[artifact_end..], .kind = .normal },
         };
-        emit.logSegmentsSeverity(ctx, phase, .info, &segments);
+        emit.resultSegments(ctx, phase, &segments);
     }
 
     if (plan.unchanged > 0) {
@@ -356,7 +356,7 @@ fn emitPlan(ctx: *Context, phase: ui.Phase, plan: *const change_plan.Plan) !void
         const segments = [_]mere.ui.Segment{
             .{ .text = text, .kind = .normal },
         };
-        emit.logSegmentsSeverity(ctx, phase, .info, &segments);
+        emit.resultSegments(ctx, phase, &segments);
     }
 }
 
@@ -414,7 +414,7 @@ fn emitNamedDiffLine(ctx: *Context, phase: ui.Phase, label: []const u8, kind: me
         .{ .text = label, .kind = .normal },
         .{ .text = line.items, .kind = kind },
     };
-    emit.logSegmentsSeverity(ctx, phase, .info, &segments);
+    emit.resultSegments(ctx, phase, &segments);
 }
 
 pub const InstallOptions = struct {
@@ -574,7 +574,7 @@ fn emitStoreAdmissionPreview(ctx: *Context, sorted: []const resolver.ResolvedPac
         const segments = [_]mere.ui.Segment{
             .{ .text = text, .kind = .normal },
         };
-        emit.logSegmentsSeverity(ctx, .install, .info, &segments);
+        emit.resultSegments(ctx, .install, &segments);
     }
 }
 
@@ -1842,10 +1842,10 @@ pub fn realizeProfile(
                         return mapActivationFailure(ctx, err, "boot", "failed to stage boot artifacts");
                     };
                     if (staged > 0) {
-                        emit.logLineSeverity(ctx, phase, .info, "staged boot artifacts for active system generation");
+                        emit.resultLine(ctx, phase, "staged boot artifacts for active system generation");
                     }
                 }
-                emit.logLineSeverity(ctx, phase, .info, "profile is already up to date");
+                emit.resultLine(ctx, phase, "profile is already up to date");
                 return target_behavior;
             }
         }
@@ -2196,6 +2196,7 @@ fn symlinkPackagesToProfile(ctx: *Context, profile_path: []const u8, installed_p
         .{ .text = ": ", .kind = .normal },
         .{ .text = details, .kind = .detail },
     };
+    // A step of a build, not its result: the build reports what it produced.
     emit.logSegmentsSeverity(ctx, phase, .info, &segments);
 }
 
@@ -2362,7 +2363,7 @@ fn applyProfileRealizationLocked(ctx: *Context, prof_name: []const u8, installed
             .{ .text = boot_text, .kind = .detail },
             .{ .text = " boot artifacts staged; run 'mere etc status')", .kind = .normal },
         };
-        emit.logSegmentsSeverity(ctx, phase, .info, &segments);
+        emit.resultSegments(ctx, phase, &segments);
     } else {
         const stats = profile.publishProfileRoot(
             ctx,
@@ -2403,7 +2404,7 @@ fn applyProfileRealizationLocked(ctx: *Context, prof_name: []const u8, installed
             .{ .text = "': ", .kind = .normal },
             .{ .text = details, .kind = .detail },
         };
-        emit.logSegmentsSeverity(ctx, phase, .info, &segments);
+        emit.resultSegments(ctx, phase, &segments);
     }
 }
 

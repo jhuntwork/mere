@@ -62,6 +62,15 @@ Requirements on the output:
 
 The description covers the command surface only. Schemas for on-disk artifacts — manifests, profile state, repository databases — are specified in this document and are not yet emitted in machine-readable form.
 
+### Output streams
+
+stdout carries only a command's result: what it was asked to report, or what it changed. Examples are search hits, a profile or generation listing, the `store verify` report, a plan of package changes, and the generation an operation activated. Everything else goes to stderr: phase and step headers, progress, informational logs, warnings, errors and their hints. A consumer that captures stdout therefore gets the result and nothing else, and the exit status says whether the command succeeded.
+
+- A failed command writes its error to stderr. It MAY also write a partial result to stdout when the result is a report of problems, as `store verify` does.
+- Each stream is styled only when it is a terminal, so piping stdout yields plain text even when stderr is a terminal.
+- While another program owns stdout, as with `mere shell -- command`, Mere writes its result to stderr as well.
+- The text of the result is for people and MAY change between releases. A consumer that needs a stable format uses `mere describe` for the command surface; machine-readable results are planned separately.
+
 ### Exit status
 
 A consumer branches on exit status before it reads anything, so the codes are part of the interface whether or not they were designed as one. What Mere returns:

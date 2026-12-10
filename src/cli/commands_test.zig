@@ -24,8 +24,8 @@ const CaptureEmitter = struct {
     emitter: mere.ui.Emitter,
     allocator: std.mem.Allocator,
     lines: std.ArrayList([]const u8) = .empty,
-    /// Log lines at info severity, which the renderer writes to stdout.
-    info_lines: usize = 0,
+    /// Lines of the command's result, the only output written to stdout.
+    result_lines: usize = 0,
 
     fn init(allocator: std.mem.Allocator) CaptureEmitter {
         return .{ .emitter = .{ .emitFn = onEmit }, .allocator = allocator };
@@ -47,7 +47,7 @@ const CaptureEmitter = struct {
             },
             else => return,
         }
-        if (event.severity == .info) self.info_lines += 1;
+        if (event.result) self.result_lines += 1;
         const owned = line.toOwnedSlice(self.allocator) catch return;
         self.lines.append(self.allocator, owned) catch self.allocator.free(owned);
     }
@@ -55,7 +55,7 @@ const CaptureEmitter = struct {
     fn clear(self: *CaptureEmitter) void {
         for (self.lines.items) |line| self.allocator.free(line);
         self.lines.clearRetainingCapacity();
-        self.info_lines = 0;
+        self.result_lines = 0;
     }
 
     fn contains(self: *const CaptureEmitter, needle: []const u8) bool {
@@ -158,7 +158,7 @@ fn expectUsageError(argv: []const []const u8, message: []const u8, suggestion: ?
     const exit_code = cli.execute(argv, &ctx);
     try testing.expectEqual(@as(u8, 2), exit_code);
     try testing.expectEqual(@as(usize, 0), help_buf.written().len);
-    try testing.expectEqual(@as(usize, 0), capture.info_lines);
+    try testing.expectEqual(@as(usize, 0), capture.result_lines);
     try testing.expect(capture.contains(message));
     if (suggestion) |s| {
         const line = try testing.allocator.print("did you mean '{s}'?", .{s});
@@ -276,6 +276,38 @@ fn expectCommandFailure(
     try std.testing.expectEqual(expected_exit, exit_code);
     try std.testing.expect(capture.contains(expected_subject));
     try std.testing.expect(capture.contains(expected_details));
+}
+
+fn answeringHandler(_: *mere.Context, _: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
+    return types.CommandResult.createSuccess("the answer");
+}
+
+fn refusingHandler(_: *mere.Context, _: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
+    return .{ .success = false, .exit_code = 1, .message = "the refusal" };
+}
+
+test "a command's message is its result on success and goes to stderr on failure" {
+    const cases = [_]struct { handler: command.CommandHandler, text: []const u8, results: usize, exit: u8 }{
+        .{ .handler = answeringHandler, .text = "the answer", .results = 1, .exit = 0 },
+        .{ .handler = refusingHandler, .text = "the refusal", .results = 0, .exit = 1 },
+    };
+    for (cases) |case| {
+        var ctx = mere.Context.init(std.testing.allocator, "/test");
+        defer ctx.deinit();
+        var capture = CaptureEmitter.init(std.testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+
+        var cli = cli_mod.CLI.init(std.testing.allocator, "mere", &.{});
+        defer cli.deinit();
+        var probe = command.Command.init(std.testing.allocator, .{ .name = "probe", .description = "report something" }, case.handler);
+        defer probe.deinit();
+        try cli.registerCommand(&probe);
+
+        try std.testing.expectEqual(case.exit, cli.execute(&.{ "mere", "probe" }, &ctx));
+        try std.testing.expect(capture.contains(case.text));
+        try std.testing.expectEqual(case.results, capture.result_lines);
+    }
 }
 
 fn makeArgs(positional: []const []const u8) !types.ParsedArgs {

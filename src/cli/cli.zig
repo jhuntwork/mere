@@ -332,16 +332,17 @@ pub const CLI = struct {
             break :blk failure;
         };
 
+        // A successful command's message is its result and goes to stdout;
+        // a failure goes to stderr with everything else.
         if (result.segments) |segments| {
-            mere.ui.emit.logSegmentsSeverity(
-                ctx,
-                commandPhase(args.command_path),
-                if (result.success) .info else .err,
-                segments,
-            );
+            if (result.success) {
+                mere.ui.emit.resultSegments(ctx, commandPhase(args.command_path), segments);
+            } else {
+                mere.ui.emit.logSegmentsSeverity(ctx, commandPhase(args.command_path), .err, segments);
+            }
         } else if (result.message) |msg| {
             if (result.success) {
-                mere.ui.emit.logLineSeverity(ctx, commandPhase(args.command_path), .info, msg);
+                mere.ui.emit.resultLine(ctx, commandPhase(args.command_path), msg);
             } else {
                 const error_segments = [_]mere.ui.Segment{
                     .{ .text = "error", .kind = .err },

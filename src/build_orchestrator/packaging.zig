@@ -666,7 +666,7 @@ fn packageStagedPackage(
             .{ .text = " from cache: ", .kind = .normal },
             .{ .text = hit.archive_path, .kind = .detail },
         };
-        emit.logSegmentsSeverity(ctx, .build, .info, &segments);
+        emit.resultSegments(ctx, .build, &segments);
         emit_package_metadata_report(
             allocator,
             ctx,
@@ -865,7 +865,7 @@ fn finalizePackageArchiveJob(
         .{ .text = ": ", .kind = .normal },
         .{ .text = result.archive_path, .kind = .detail },
     };
-    emit.logSegmentsSeverity(ctx, .build, .info, &segments);
+    emit.resultSegments(ctx, .build, &segments);
     var files_buf: [32]u8 = undefined;
     var groups_buf: [32]u8 = undefined;
     var saved_buf: [32]u8 = undefined;

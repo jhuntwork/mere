@@ -21,6 +21,8 @@ pub const ProgressEmitter = struct {
     active_install_id: ?u64 = null,
     /// The stdout writer while output is routed to stderr.
     saved_out: ?render_default.Writer = null,
+    saved_result: ?render_default.Writer = null,
+    saved_result_use_color: ?bool = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -44,21 +46,37 @@ pub const ProgressEmitter = struct {
 
     fn route(emitter: *ui.Emitter, to_stderr: bool) anyerror!void {
         const self: *ProgressEmitter = @fieldParentPtr("emitter", emitter);
-        const flushed = self.renderer.out.flush();
+        const flushed = self.renderer.flushAll();
         defer self.swapOut(to_stderr);
         return flushed;
     }
 
+    /// Send results, and any informational output still on stdout, to
+    /// stderr while another program owns stdout, as in mere shell. Results
+    /// take stderr's color setting while they are there.
     fn swapOut(self: *ProgressEmitter, to_stderr: bool) void {
         if (to_stderr) {
             if (self.saved_out == null) {
                 self.saved_out = self.renderer.out;
+                self.saved_result = self.renderer.result;
+                self.saved_result_use_color = self.renderer.options.result_use_color;
                 self.renderer.out = self.renderer.err;
+                self.renderer.result = self.renderer.err;
+                self.renderer.options.result_use_color = self.renderer.options.use_color;
             }
         } else if (self.saved_out) |out| {
             self.renderer.out = out;
+            self.renderer.result = self.saved_result.?;
+            self.renderer.options.result_use_color = self.saved_result_use_color;
             self.saved_out = null;
+            self.saved_result = null;
+            self.saved_result_use_color = null;
         }
+    }
+
+    /// Send results to `result_writer`, colored only if `use_color`.
+    pub fn setResultWriter(self: *ProgressEmitter, result_writer: anytype, use_color: bool) void {
+        self.renderer.setResultWriter(result_writer, use_color);
     }
 
     pub fn deinit(self: *ProgressEmitter) void {
@@ -145,8 +163,7 @@ pub const ProgressEmitter = struct {
             },
             else => try self.renderer.render(event),
         }
-        try self.renderer.out.flush();
-        try self.renderer.err.flush();
+        try self.renderer.flushAll();
     }
 
     fn onDownloadProgressText(self: *ProgressEmitter, event: ui.Event) !void {
@@ -657,4 +674,48 @@ test "tty install error clears active stdout line and writes error to stderr" {
     const err = err_buf.written();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, "\x1b[2K\r"));
     try std.testing.expect(std.mem.containsAtLeast(u8, err, 1, "error installing pkg-a"));
+}
+
+test "progress emitter sends results to their stream, and to stderr while routed" {
+    var log_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer log_buf.deinit();
+    var err_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err_buf.deinit();
+    var result_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer result_buf.deinit();
+
+    // Logs and errors uncolored, results colored: stdout is a terminal and
+    // stderr is not.
+    var emitter = ProgressEmitter.init(std.testing.allocator, &log_buf.writer, &err_buf.writer, .{ .tty = false });
+    defer emitter.deinit();
+    emitter.setResultWriter(&result_buf.writer, true);
+
+    const styled_segments = [_]ui.Segment{.{ .text = "first", .kind = .success }};
+    var styled = ui.Event.init(2, .log_segments);
+    styled.result = true;
+    styled.data = .{ .log_segments = &styled_segments };
+    emitter.emitter.emit(styled);
+    try std.testing.expect(std.mem.indexOf(u8, result_buf.written(), "\x1b[") != null);
+    const colored_len = result_buf.written().len;
+
+    var log = ui.Event.init(3, .log_line);
+    log.message = "resolving";
+
+    // While another program owns stdout, as in mere shell, results go to
+    // stderr; afterwards they return to their own stream.
+    // Logs and results both reach stderr, and results lose stdout's color.
+    try emitter.emitter.routeOutputToStderr(true);
+    emitter.emitter.emit(log);
+    emitter.emitter.emit(styled);
+    try std.testing.expectEqualStrings("  resolving\n  first\n", err_buf.written());
+    try std.testing.expectEqual(@as(usize, 0), log_buf.written().len);
+    try std.testing.expectEqual(colored_len, result_buf.written().len);
+
+    // Afterwards logs and results return to their streams, results colored.
+    try emitter.emitter.routeOutputToStderr(false);
+    emitter.emitter.emit(log);
+    emitter.emitter.emit(styled);
+    try std.testing.expectEqualStrings("  resolving\n", log_buf.written());
+    try std.testing.expectEqual(2 * colored_len, result_buf.written().len);
+    try std.testing.expectEqualStrings(result_buf.written()[0..colored_len], result_buf.written()[colored_len..]);
 }

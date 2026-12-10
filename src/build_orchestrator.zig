@@ -92,18 +92,13 @@ fn emitBuildStepFailure(ctx: *mere.Context, step_name: []const u8) void {
     emit.stepEnd(ctx, .build, step_name, false);
 }
 
-fn emitBuildLabelDetail(
-    ctx: *mere.Context,
-    severity: ui.Severity,
-    label: []const u8,
-    detail: []const u8,
-) void {
+fn emitBuildResultDetail(ctx: *mere.Context, label: []const u8, detail: []const u8) void {
     const segments = [_]ui.Segment{
         .{ .text = label, .kind = .normal },
         .{ .text = ": ", .kind = .normal },
         .{ .text = detail, .kind = .detail },
     };
-    emit.logSegmentsSeverity(ctx, .build, severity, &segments);
+    emit.resultSegments(ctx, .build, &segments);
 }
 
 fn emitBuildStatusDetail(
@@ -482,18 +477,18 @@ fn emitFinalBuildArtifactPaths(
 ) void {
     const allocator = ctx.allocator;
     const io = path_mod.currentIo();
-    emitBuildLabelDetail(ctx, .info, "workspace", workspace.recipe_root);
+    emitBuildResultDetail(ctx, "workspace", workspace.recipe_root);
 
     const log_path = buildLogPath(allocator, workspace.recipe_root) catch return;
     defer allocator.free(log_path);
     if (std.Io.Dir.accessAbsolute(io, log_path, .{})) |_| {
-        emitBuildLabelDetail(ctx, .info, "build log", log_path);
+        emitBuildResultDetail(ctx, "build log", log_path);
     } else |_| {}
 
     const report_path = buildReportPath(allocator, workspace.recipe_root) catch return;
     defer allocator.free(report_path);
     if (std.Io.Dir.accessAbsolute(io, report_path, .{})) |_| {
-        emitBuildLabelDetail(ctx, .info, "build report", report_path);
+        emitBuildResultDetail(ctx, "build report", report_path);
     } else |_| {}
 }
 
@@ -2326,7 +2321,7 @@ fn finalizeResult(state: *BuildExecutionState, workspace: *const workspace_manag
                 .{ .text = ": ", .kind = .normal },
                 .{ .text = name, .kind = .detail },
             };
-            emit.logSegmentsSeverity(state.ctx, .build, .info, &segments);
+            emit.resultSegments(state.ctx, .build, &segments);
         }
     }
 
@@ -2338,18 +2333,16 @@ fn finalizeResult(state: *BuildExecutionState, workspace: *const workspace_manag
         .success => .success,
         .partial_failure, .failure => .warn,
     };
-    const finalize_severity: ui.Severity = switch (final_status) {
-        .success => .info,
-        .partial_failure, .failure => .warn,
-    };
     const segments = [_]ui.Segment{
         .{ .text = "build", .kind = .normal },
         .{ .text = " finalized", .kind = finalize_kind },
         .{ .text = ": ", .kind = .normal },
         .{ .text = detail, .kind = .detail },
     };
+    // What the build produced and where its log and report are, whether or
+    // not every artifact succeeded, is the build's result.
     emitFinalBuildArtifactPaths(state.ctx, workspace);
-    emit.logSegmentsSeverity(state.ctx, .build, finalize_severity, &segments);
+    emit.resultSegments(state.ctx, .build, &segments);
 
     var result = BuildResult{
         .status = final_status,

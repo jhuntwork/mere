@@ -46,7 +46,7 @@ fn emitGenerationActivationStatus(
             .{ .text = boot_text, .kind = .detail },
             .{ .text = " boot artifacts staged; run 'mere etc status')", .kind = .normal },
         };
-        emit.logSegmentsSeverity(ctx, .generation, .info, &segments);
+        emit.resultSegments(ctx, .generation, &segments);
         return;
     }
 
@@ -56,7 +56,7 @@ fn emitGenerationActivationStatus(
         .{ .text = ": ", .kind = .normal },
         .{ .text = gen_text, .kind = .detail },
     };
-    emit.logSegmentsSeverity(ctx, .generation, .info, &segments);
+    emit.resultSegments(ctx, .generation, &segments);
 }
 
 /// Generation command metadata
