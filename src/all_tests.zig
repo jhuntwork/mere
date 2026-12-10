@@ -39,6 +39,7 @@ test {
     _ = @import("packaging.zig");
     _ = @import("path.zig");
     _ = @import("pin.zig");
+    _ = @import("plan.zig");
     _ = @import("projection_index.zig");
     _ = @import("profile.zig");
     _ = @import("publish.zig");
