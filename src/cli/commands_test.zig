@@ -818,3 +818,75 @@ test "profile apply makes a profile's requested packages exactly the file's" {
     testing.allocator.free(a.content_hash);
     try testing.expect((try mere.install.test_support.profileSelection(&ctx, "work", "B")) == null);
 }
+
+test "a lock whose constraint was edited past it is refused by shell and apply and resolved again by lock" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    defer mere.install.test_support.releaseRoot(&ctx);
+    ctx.home_dir = ctx.root_path;
+
+    var repo = try mere.install.test_support.Repo.init(&ctx);
+    defer repo.deinit();
+    try repo.addPackage("A", "1.0.0", &.{});
+    try repo.publish();
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.custom_emitter = &capture.emitter;
+    defer ctx.custom_emitter = null;
+
+    var project = testing.tmpDir(.{});
+    defer project.cleanup();
+    try project.dir.writeFile(io, .{ .sub_path = "profile.kdl", .data = "profile {\n    package \"A\" constraint=\">=1\"\n}\n" });
+    var project_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const project_len = try project.dir.realPath(io, &project_buf);
+    const file_path = try std.fs.path.join(testing.allocator, &.{ project_buf[0..project_len], "profile.kdl" });
+    defer testing.allocator.free(file_path);
+
+    var lock_args = try makeArgs(&.{file_path});
+    defer lock_args.deinit();
+    const locked = try profile_cmd.handleLock(&ctx, &lock_args);
+    freeResult(locked);
+    try testing.expect(locked.success);
+
+    // The user raises the constraint past the locked 1.0.0.
+    try repo.addPackage("A", "2.0.0", &.{});
+    try repo.publish();
+    const content = try project.dir.readFileAlloc(io, "profile.kdl", testing.allocator, .unlimited);
+    defer testing.allocator.free(content);
+    const edited = try std.mem.replaceOwned(u8, testing.allocator, content, "constraint=\">=1\"", "constraint=\">=2\"");
+    defer testing.allocator.free(edited);
+    try project.dir.writeFile(io, .{ .sub_path = "profile.kdl", .data = edited });
+
+    try testing.expectError(error.InvalidInput, shell_cmd.buildProfileFromFile(&ctx, file_path));
+    ctx.resetDiagnostics();
+
+    var apply_args = try makeArgs(&.{file_path});
+    defer apply_args.deinit();
+    try apply_args.flags.put("profile", .{ .string = "work" });
+    const applied = try profile_cmd.handleApply(&ctx, &apply_args);
+    defer freeResult(applied);
+    try testing.expect(!applied.success);
+    try testing.expectEqual(@as(u8, 2), applied.exit_code);
+
+    // Lock resolves the entry again from its constraint and says so.
+    capture.clear();
+    const relocked = try profile_cmd.handleLock(&ctx, &lock_args);
+    freeResult(relocked);
+    try testing.expect(relocked.success);
+    try testing.expect(capture.contains("does not allow the recorded version"));
+    const after = try project.dir.readFileAlloc(io, "profile.kdl", testing.allocator, .unlimited);
+    defer testing.allocator.free(after);
+    try testing.expect(std.mem.indexOf(u8, after, "version=\"2.0.0\"") != null);
+    try testing.expect(std.mem.indexOf(u8, after, "constraint=\">=2\"") != null);
+
+    const shell = try shell_cmd.buildProfileFromFile(&ctx, file_path);
+    defer testing.allocator.free(shell);
+    try expectShellSelects(&ctx, shell, "2.0.0");
+}
