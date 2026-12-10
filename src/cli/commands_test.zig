@@ -767,3 +767,51 @@ test "mere shell refreshes unlocked files, reuses locked ones, and falls back wh
     try testing.expect(ctx.diagnostic_context == null);
     try expectShellSelects(&ctx, loose, "2.0.0");
 }
+
+test "profile apply makes a profile's requested packages exactly the file's" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    defer mere.install.test_support.releaseRoot(&ctx);
+    ctx.home_dir = ctx.root_path;
+
+    var repo = try mere.install.test_support.Repo.init(&ctx);
+    defer repo.deinit();
+    try repo.addPackage("A", "1.0.0", &.{});
+    try repo.addPackage("B", "1.0.0", &.{});
+    try repo.publish();
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.custom_emitter = &capture.emitter;
+    defer ctx.custom_emitter = null;
+
+    var http_client = try mere.download.HttpTransferClient.init(&ctx, "mere");
+    defer mere.download.HttpTransferClient.cleanupFn(&ctx, http_client);
+    _ = try mere.install.installPackagesFromConfig(&ctx, &.{ "A", "B" }, http_client.client(), "work", .{});
+
+    var project = testing.tmpDir(.{});
+    defer project.cleanup();
+    try project.dir.writeFile(io, .{ .sub_path = "profile.kdl", .data = "profile {\n    package \"A\"\n}\n" });
+    var project_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const project_len = try project.dir.realPath(io, &project_buf);
+    const file_path = try std.fs.path.join(testing.allocator, &.{ project_buf[0..project_len], "profile.kdl" });
+    defer testing.allocator.free(file_path);
+
+    var args = try makeArgs(&.{file_path});
+    defer args.deinit();
+    try args.flags.put("profile", .{ .string = "work" });
+    const result = try profile_cmd.handleApply(&ctx, &args);
+    defer freeResult(result);
+    try testing.expect(result.success);
+
+    const a = (try mere.install.test_support.profileSelection(&ctx, "work", "A")) orelse return error.TestUnexpectedResult;
+    testing.allocator.free(a.version);
+    testing.allocator.free(a.content_hash);
+    try testing.expect((try mere.install.test_support.profileSelection(&ctx, "work", "B")) == null);
+}

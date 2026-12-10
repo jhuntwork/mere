@@ -628,7 +628,7 @@ fn performApply(ctx: *mere.Context, file_path: []const u8, profile_name: []const
     defer mere.download.HttpTransferClient.cleanupFn(ctx, http_client);
     const client = http_client.client();
 
-    _ = try mere.install.installPackageSpecsFromConfig(ctx, specs, client, false, false, false, profile_name);
+    _ = try mere.install.applyProfileSpecs(ctx, specs, client, profile_name);
 
     const segments = [_]mere.ui.Segment{
         .{ .text = "profile ", .kind = .normal },
@@ -690,6 +690,7 @@ fn performLock(ctx: *mere.Context, file_path: []const u8, mode: mere.install.Loc
         error.OutOfMemory, error.InvalidInput => return err,
         // The file changed size between the stat and the read.
         error.FileChanged => return ctx.fail(error.InvalidInput, file_path, "the profile file changed while it was being locked; it was left as it is, run the command again"),
+        error.DirectorySyncFailed => return ctx.fail(error.FileSystem, file_path, "the profile file was locked, but its directory could not be synced, so the change may not survive a crash"),
         else => return ctx.fail(error.FileSystem, file_path, "the locked profile file could not be written; the original was left as it is"),
     };
 
@@ -758,8 +759,10 @@ pub fn replaceFile(ctx: *mere.Context, file_path: []const u8, target: []const u8
     }
 
     try std.Io.Dir.rename(dir, tmp_name, dir, base, io);
+    // The new content is in place from here on: a failure now must not be
+    // reported as having kept the original.
     const dir_file = std.Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
-    try dir_file.sync(io);
+    dir_file.sync(io) catch |err| return ctx.remap(err, error.DirectorySyncFailed);
 }
 
 /// Create the profile command with its subcommands
