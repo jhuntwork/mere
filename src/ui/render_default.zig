@@ -4,6 +4,9 @@ const palette = @import("palette.zig");
 
 pub const Options = struct {
     use_color: bool = false,
+    /// Color for results, which go to their own stream and may be piped
+    /// when the log stream is a terminal. Null means `use_color`.
+    result_use_color: ?bool = null,
     indent: []const u8 = "  ",
 };
 
@@ -26,6 +29,9 @@ pub const Writer = struct {
 pub const Renderer = struct {
     out: Writer,
     err: Writer,
+    /// Where results go (see `ui.Event.result`). The same as `out` unless
+    /// `setResultWriter` names another stream.
+    result: Writer,
     allocator: std.mem.Allocator,
     options: Options,
     indent_level: usize = 0,
@@ -36,11 +42,34 @@ pub const Renderer = struct {
         return Renderer{
             .out = makeWriter(out_writer),
             .err = makeWriter(err_writer),
+            .result = makeWriter(out_writer),
             .allocator = allocator,
             .options = options,
             .indent_level = 0,
             .step_depth = 0,
         };
+    }
+
+    /// Send results to their own stream, with their own color setting.
+    pub fn setResultWriter(self: *Renderer, result_writer: anytype, use_color: bool) void {
+        self.result = makeWriter(result_writer);
+        self.options.result_use_color = use_color;
+    }
+
+    pub fn flushAll(self: *Renderer) !void {
+        try self.out.flush();
+        try self.err.flush();
+        try self.result.flush();
+    }
+
+    fn logWriterKind(event: ui.Event) WriterKind {
+        if (event.result) return .result;
+        return if (event.severity == .info) .out else .err;
+    }
+
+    fn colorFor(self: *const Renderer, event: ui.Event) bool {
+        if (event.result) return self.options.result_use_color orelse self.options.use_color;
+        return self.options.use_color;
     }
 
     pub fn render(self: *Renderer, event: ui.Event) !void {
@@ -138,7 +167,7 @@ pub const Renderer = struct {
     fn renderLogLine(self: *Renderer, event: ui.Event) !void {
         const msg = event.message orelse return;
         if (msg.len == 0) return;
-        try self.queueChildLine(if (event.severity == .info) .out else .err, msg);
+        try self.queueChildLine(logWriterKind(event), msg);
     }
 
     fn renderLogSegments(self: *Renderer, event: ui.Event) !void {
@@ -149,9 +178,9 @@ pub const Renderer = struct {
         defer line.deinit(allocator);
         for (segments) |segment| {
             if (segment.text.len == 0) continue;
-            try appendSegment(allocator, &line, segment, self.options.use_color);
+            try appendSegment(allocator, &line, segment, self.colorFor(event));
         }
-        try self.queueChildLine(if (event.severity == .info) .out else .err, line.items);
+        try self.queueChildLine(logWriterKind(event), line.items);
     }
 
     fn renderDownloadQueued(self: *Renderer, event: ui.Event) !void {
@@ -297,6 +326,7 @@ pub const Renderer = struct {
         const writer: *Writer = switch (writer_kind) {
             .out => &self.out,
             .err => &self.err,
+            .result => &self.result,
         };
         try writeLine(writer, line.items);
     }
@@ -305,6 +335,7 @@ pub const Renderer = struct {
 const WriterKind = enum {
     out,
     err,
+    result,
 };
 
 const PendingChild = struct {
@@ -724,4 +755,59 @@ test "default renderer releases allocator-owned transient buffers" {
     try renderer.render(step_end);
 
     try std.testing.expectEqual(@as(usize, 0), safe_allocator.deinit());
+}
+
+test "default renderer writes results to the result stream and logs elsewhere" {
+    var log_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer log_buf.deinit();
+    var err_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err_buf.deinit();
+    var result_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer result_buf.deinit();
+
+    // Logs uncolored, results colored, as when only stdout is a terminal.
+    var renderer = Renderer.init(std.testing.allocator, &log_buf.writer, &err_buf.writer, .{ .use_color = false });
+    renderer.setResultWriter(&result_buf.writer, true);
+
+    var log = ui.Event.init(1, .log_line);
+    log.message = "resolving";
+    try renderer.render(log);
+
+    var warning = ui.Event.init(2, .log_line);
+    warning.severity = .warn;
+    warning.message = "repository unavailable";
+    try renderer.render(warning);
+
+    var line = ui.Event.init(3, .log_line);
+    line.result = true;
+    line.message = "zlib 1.3.1-1";
+    try renderer.render(line);
+
+    const segments = [_]ui.Segment{.{ .text = "added", .kind = .success }};
+    var styled = ui.Event.init(4, .log_segments);
+    styled.result = true;
+    styled.data = .{ .log_segments = &segments };
+    try renderer.render(styled);
+    try renderer.flushAll();
+
+    try std.testing.expectEqualStrings("  resolving\n", log_buf.written());
+    try std.testing.expectEqualStrings("  repository unavailable\n", err_buf.written());
+    try std.testing.expect(std.mem.startsWith(u8, result_buf.written(), "  zlib 1.3.1-1\n"));
+    // Results take their own color setting.
+    try std.testing.expect(std.mem.indexOf(u8, result_buf.written(), "\x1b[") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result_buf.written(), "added") != null);
+}
+
+test "default renderer writes results with the log stream when none is set" {
+    var out_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out_buf.deinit();
+    var err_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err_buf.deinit();
+
+    var renderer = Renderer.init(std.testing.allocator, &out_buf.writer, &err_buf.writer, .{ .use_color = false });
+    var line = ui.Event.init(1, .log_line);
+    line.result = true;
+    line.message = "answer";
+    try renderer.render(line);
+    try std.testing.expectEqualStrings("  answer\n", out_buf.written());
 }

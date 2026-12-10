@@ -80,7 +80,7 @@ fn handleSearch(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
                 .{ .text = r.arch, .kind = .detail },
                 .{ .text = ")", .kind = .normal },
             };
-            emit.logSegmentsSeverity(ctx, .search, .info, &segments);
+            emit.resultSegments(ctx, .search, &segments);
         } else {
             const segments = [_]ui.Segment{
                 .{ .text = r.repo_name, .kind = .label },
@@ -94,7 +94,7 @@ fn handleSearch(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
                 .{ .text = r.arch, .kind = .detail },
                 .{ .text = ")", .kind = .normal },
             };
-            emit.logSegmentsSeverity(ctx, .search, .info, &segments);
+            emit.resultSegments(ctx, .search, &segments);
         }
     }
 

@@ -65,6 +65,38 @@ pub fn logSegmentsSeverity(ctx: *mere.Context, phase: ?ui.Phase, severity: ui.Se
     ctx.emit(event);
 }
 
+/// A line of the command's result, written to stdout. See `Event.result`.
+pub fn resultLine(ctx: *mere.Context, phase: ?ui.Phase, msg: []const u8) void {
+    var event = ui.Event.init(ctx.nextEventId(), .log_line);
+    if (phase) |p| {
+        event.phase = p;
+    }
+    event.message = msg;
+    event.result = true;
+    ctx.emit(event);
+}
+
+pub fn resultFmt(ctx: *mere.Context, phase: ?ui.Phase, comptime fmt: []const u8, args: anytype) void {
+    const msg = ctx.allocator.print(fmt, args) catch |err| {
+        logFmtSeverity(ctx, phase, .warn, "cannot format a result line ({s})", .{@errorName(err)});
+        return;
+    };
+    defer ctx.allocator.free(msg);
+    resultLine(ctx, phase, msg);
+}
+
+/// A styled line of the command's result, written to stdout. See
+/// `Event.result`.
+pub fn resultSegments(ctx: *mere.Context, phase: ?ui.Phase, segments: []const ui.Segment) void {
+    var event = ui.Event.init(ctx.nextEventId(), .log_segments);
+    if (phase) |p| {
+        event.phase = p;
+    }
+    event.data = .{ .log_segments = segments };
+    event.result = true;
+    ctx.emit(event);
+}
+
 pub fn logLineSeverity(ctx: *mere.Context, phase: ?ui.Phase, severity: ui.Severity, msg: []const u8) void {
     var event = ui.Event.init(ctx.nextEventId(), .log_line);
     if (phase) |p| {

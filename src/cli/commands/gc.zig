@@ -28,7 +28,7 @@ fn emitGCPathLine(ctx: *mere.Context, path: []const u8) void {
         .{ .text = "  ", .kind = .normal },
         .{ .text = path, .kind = .detail },
     };
-    emit.logSegmentsSeverity(ctx, .gc, .info, &segments);
+    emit.resultSegments(ctx, .gc, &segments);
 }
 
 fn emitGCSummary(ctx: *mere.Context, action: []const u8, count: usize) void {
@@ -41,7 +41,7 @@ fn emitGCSummary(ctx: *mere.Context, action: []const u8, count: usize) void {
         .{ .text = count_text, .kind = .detail },
         .{ .text = " path(s)", .kind = .normal },
     };
-    emit.logSegmentsSeverity(ctx, .gc, .info, &segments);
+    emit.resultSegments(ctx, .gc, &segments);
 }
 
 /// GC command handler
@@ -79,20 +79,20 @@ pub fn handleGC(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
             "reclaimed {d} abandoned staging director{s}",
             .{ result.reclaimed_staging, if (result.reclaimed_staging == 1) @as([]const u8, "y") else "ies" },
         ) catch "reclaimed abandoned staging directories";
-        emit.logLineSeverity(ctx, .gc, .info, text);
+        emit.resultLine(ctx, .gc, text);
     }
 
     if (result.deleted_paths.items.len == 0) {
         if (dry_run) {
-            emit.logLineSeverity(ctx, .gc, .info, "nothing to delete.");
+            emit.resultLine(ctx, .gc, "nothing to delete.");
         } else {
-            emit.logLineSeverity(ctx, .gc, .info, "no unreachable paths found.");
+            emit.resultLine(ctx, .gc, "no unreachable paths found.");
         }
     } else {
         if (dry_run) {
-            emit.logLineSeverity(ctx, .gc, .info, "would delete:");
+            emit.resultLine(ctx, .gc, "would delete:");
         } else {
-            emit.logLineSeverity(ctx, .gc, .info, "deleted:");
+            emit.resultLine(ctx, .gc, "deleted:");
         }
 
         for (result.deleted_paths.items) |path| {
@@ -100,10 +100,8 @@ pub fn handleGC(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
         }
 
         if (dry_run) {
-            emit.logLineSeverity(ctx, .gc, .info, "");
             emitGCSummary(ctx, "would delete", result.deleted_paths.items.len);
         } else {
-            emit.logLineSeverity(ctx, .gc, .info, "");
             emitGCSummary(ctx, "deleted", result.deleted_paths.items.len);
         }
     }

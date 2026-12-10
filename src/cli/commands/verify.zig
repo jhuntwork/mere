@@ -53,7 +53,6 @@ fn emitVerifySummaryRow(
     const checked_text = std.mem.print(&checked_buf, "{d}", .{checked}) catch return;
     const issues_text = std.mem.print(&issues_buf, "{d}", .{issues}) catch return;
     const issue_kind: ui.SegmentKind = if (issues > 0) .warn else .detail;
-    const severity: ui.Severity = if (issues > 0) .warn else .info;
     const segments = [_]ui.Segment{
         .{ .text = "  ", .kind = .normal },
         .{ .text = subject, .kind = .label },
@@ -63,7 +62,7 @@ fn emitVerifySummaryRow(
         .{ .text = ", issues ", .kind = .normal },
         .{ .text = issues_text, .kind = issue_kind },
     };
-    emit.logSegmentsSeverity(ctx, .verify, severity, &segments);
+    emit.resultSegments(ctx, .verify, &segments);
 }
 
 pub fn handleVerify(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {
@@ -116,7 +115,9 @@ pub fn handleVerify(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
     };
     defer result.deinit(ctx.allocator);
 
-    emit.logLineSeverity(ctx, .verify, .info, "verify summary:");
+    // The summary and the issues are the report the command was asked for,
+    // so they are its result, whether or not issues were found.
+    emit.resultLine(ctx, .verify, "verify summary:");
     if (opts.verify_store) {
         emitVerifySummaryRow(ctx, "store", result.store_checked, "", result.store_issues);
     }
@@ -128,11 +129,9 @@ pub fn handleVerify(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
     }
 
     if (result.issues.items.len == 0) {
-        emit.logLineSeverity(ctx, .verify, .info, "");
-        emit.logLineSeverity(ctx, .verify, .info, "no issues found.");
+        emit.resultLine(ctx, .verify, "no issues found.");
     } else {
-        emit.logLineSeverity(ctx, .verify, .info, "");
-        emit.logLineSeverity(ctx, .verify, .warn, "issues:");
+        emit.resultLine(ctx, .verify, "issues:");
         for (result.issues.items) |issue| {
             const issue_segments = [_]ui.Segment{
                 .{ .text = "  [", .kind = .normal },
@@ -142,7 +141,7 @@ pub fn handleVerify(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
                 .{ .text = ": ", .kind = .normal },
                 .{ .text = issue.message, .kind = .normal },
             };
-            emit.logSegmentsSeverity(ctx, .verify, .warn, &issue_segments);
+            emit.resultSegments(ctx, .verify, &issue_segments);
         }
     }
 

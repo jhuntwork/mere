@@ -80,6 +80,7 @@ pub fn main(init: std.process.Init) !void {
     const stdout_file = std.Io.File.stdout();
     const stderr_file = std.Io.File.stderr();
     const stdout_tty = stdout_file.isTty(init.io) catch false;
+    const stderr_tty = stderr_file.isTty(init.io) catch false;
     var stdout_buf: [4096]u8 = undefined;
     var stderr_buf: [4096]u8 = undefined;
     var stdout_writer = stdout_file.writer(init.io, &stdout_buf);
@@ -102,11 +103,16 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const config_color = mere.config.loadSystemColorSetting(&ctx) catch null;
-    var ui_emitter = mere.ui.ProgressEmitter.init(allocator, &stdout_writer, &stderr_writer, .{
-        .tty = stdout_tty,
-        .use_color = stdout_tty and (config_color orelse true) and !no_color and !global_options.no_color,
+    // stdout carries only the command's result; headers, progress, logs,
+    // warnings and errors go to stderr. Each stream is colored only when it
+    // is a terminal.
+    const color_allowed = (config_color orelse true) and !no_color and !global_options.no_color;
+    var ui_emitter = mere.ui.ProgressEmitter.init(allocator, &stderr_writer, &stderr_writer, .{
+        .tty = stderr_tty,
+        .use_color = stderr_tty and color_allowed,
     });
     defer ui_emitter.deinit();
+    ui_emitter.setResultWriter(&stdout_writer, stdout_tty and color_allowed);
     ctx.setEmitter(&ui_emitter.emitter);
 
     // Create the root command

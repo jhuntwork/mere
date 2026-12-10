@@ -97,21 +97,21 @@ fn handleGenerate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
         .{ .text = "key pair ", .kind = .normal },
         .{ .text = "generated", .kind = .success },
     };
-    emit.logSegmentsSeverity(ctx, .key, .info, &heading_segments);
+    emit.resultSegments(ctx, .key, &heading_segments);
 
     const secret_segments = [_]mere.ui.Segment{
         .{ .text = "  secret", .kind = .label },
         .{ .text = ": ", .kind = .normal },
         .{ .text = result.secret_key_path, .kind = .detail },
     };
-    emit.logSegmentsSeverity(ctx, .key, .info, &secret_segments);
+    emit.resultSegments(ctx, .key, &secret_segments);
 
     const public_segments = [_]mere.ui.Segment{
         .{ .text = "  public", .kind = .label },
         .{ .text = ": ", .kind = .normal },
         .{ .text = result.public_key_path, .kind = .detail },
     };
-    emit.logSegmentsSeverity(ctx, .key, .info, &public_segments);
+    emit.resultSegments(ctx, .key, &public_segments);
 
     const pub_key = sign.PublicKey.loadFromFile(result.public_key_path) catch |err| {
         return try command.errorResult(ctx, err, "key pair generated, but failed to load public key");
@@ -127,7 +127,7 @@ fn handleGenerate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
         .{ .text = ": ", .kind = .normal },
         .{ .text = fingerprint, .kind = .detail },
     };
-    emit.logSegmentsSeverity(ctx, .key, .info, &fingerprint_segments);
+    emit.resultSegments(ctx, .key, &fingerprint_segments);
 
     return types.CommandResult{ .success = true };
 }

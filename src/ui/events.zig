@@ -156,6 +156,11 @@ pub const Event = struct {
     subject: ?Subject = null,
     message: ?[]const u8 = null,
     timestamp_ms: ?i64 = null,
+    /// Part of what the command answers or reports doing, as opposed to
+    /// progress or a log. A result is written to stdout; everything else,
+    /// including warnings and errors, goes to stderr, so a script reading
+    /// stdout gets the result and nothing else.
+    result: bool = false,
     data: EventData,
 
     /// message is free-form and not a stable contract. Stable data should be
@@ -166,6 +171,7 @@ pub const Event = struct {
         "severity",
         "phase",
         "subject",
+        "result",
         "data",
     };
 
