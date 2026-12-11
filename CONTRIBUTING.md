@@ -93,3 +93,50 @@ to call belong below `src/cli`.
   a directory, the key covers the directory's contents.
 - A verified download replaces a stale cache entry. A stale entry is never
   left in place to conflict with the new one.
+
+## Commit messages and pull requests
+
+The commit message is the permanent public record of a change, and the
+pull request description is the same text. Write it for a maintainer
+reading the history years from now, who has the diff but was not part of
+your session. The diff shows what changed, so the message says why.
+
+### Subject
+
+Write the subject as a command: start with a capital letter, do not end
+with a period, and use at most 50 characters. Lead with a verb such as
+Add, Cut, Fix, Bump, Make, Start, Stop, Refactor, Reformat, Optimize or
+Document, so `Fix the store lock held during admission`, not `Fixed` or
+`Fixes`. Do not use a conventional-commit prefix such as `fix:`.
+
+### Body
+
+- Explain why the change is needed and which choices were made.
+- Say what a later reader cannot see in the diff: the alternatives that
+  were rejected, and what the change makes possible or safe.
+- Link the upstream release notes, advisories or issues behind the change
+  so a reader can check them.
+- Wrap lines at 72 characters, leaving URLs and code as they are.
+  Markdown (lists, links, inline code) is welcome and should still read
+  well as plain text.
+- Keep each commit to one idea.
+
+Leave out how the change was tested or built, results, digests, key
+fingerprints, and what you tried. CI covers those for every change, and
+in a commit message they only age.
+Also leave out claims such as "tests pass", trailers such as
+`Co-authored-by`, and notes about who or what wrote the change. First
+person is fine for a decision ("we kept the old default because..."),
+and not for narrating your testing.
+
+### Example
+
+```text
+Fix the store lock held during admission
+
+Admission kept the store lock while it waited on the network, so a slow
+mirror blocked every other install. Take the lock only around the write,
+and read the network response before it.
+
+This makes admission safe to retry, which a later change relies on.
+```
