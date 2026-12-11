@@ -14,6 +14,8 @@ const Elf64Phdr = extern struct {
     p_align: u64,
 };
 const pt_interp: u32 = @backingInt(std.elf.PT.INTERP);
+const pt_load: u32 = @backingInt(std.elf.PT.LOAD);
+const pt_dynamic: u32 = @backingInt(std.elf.PT.DYNAMIC);
 
 comptime {
     std.debug.assert(@sizeOf(Elf64Phdr) == 56);
@@ -246,23 +248,14 @@ pub fn scanElfMetadata(ctx: *Context, path: []const u8) !ElfScanResult {
     }
 
     if (dynamic_section_offset == 0) {
-        ctx.debug("no dynamic section found in elf file", .{});
-        var deps = std.array_list.Managed(Dependency).init(ctx.allocator);
-        errdefer {
-            for (deps.items) |item| {
-                var owned = item;
-                owned.deinit(ctx.allocator);
-            }
-            deps.deinit();
+        // Section headers are optional at run time and tools such as sstrip
+        // remove them, so find the tables the way the loader does.
+        try resolveDynamicTableFromProgramHeaders(ctx, path, &file, file_size, elf_header, &dynamic_section_offset, &dynamic_section_size, &dynstr_section_offset, &dynstr_section_size);
+        if (dynamic_section_offset == 0 or dynstr_section_offset == 0) {
+            ctx.debug("no usable dynamic table in elf file", .{});
+            return interpreterOnlyResult(ctx, path, &file, file_size, elf_header);
         }
-        try appendInterpreterDependency(ctx, path, &file, file_size, elf_header, &deps);
-        return .{
-            .deps = deps,
-            .provisions = std.array_list.Managed(Provision).init(ctx.allocator),
-        };
-    }
-
-    if (dynstr_section_offset == 0) {
+    } else if (dynstr_section_offset == 0) {
         return ctx.fail(ElfError.DynstrSectionNotFound, path, "missing .dynstr section");
     }
 
@@ -410,6 +403,137 @@ fn appendInterpreterDependency(
             }
             return;
         }
+    }
+}
+
+/// A scan result that carries only the PT_INTERP dependency.
+///
+/// A file with no usable dynamic table (a static binary, or one with neither
+/// section headers nor PT_DYNAMIC) still names its interpreter, and that name
+/// must survive.
+fn interpreterOnlyResult(
+    ctx: *Context,
+    path: []const u8,
+    file: *std.Io.File,
+    file_size: u64,
+    elf_header: std.elf.Elf64_Ehdr,
+) !ElfScanResult {
+    var deps = std.array_list.Managed(Dependency).init(ctx.allocator);
+    errdefer {
+        for (deps.items) |item| {
+            var owned = item;
+            owned.deinit(ctx.allocator);
+        }
+        deps.deinit();
+    }
+    try appendInterpreterDependency(ctx, path, file, file_size, elf_header, &deps);
+    return .{
+        .deps = deps,
+        .provisions = std.array_list.Managed(Provision).init(ctx.allocator),
+    };
+}
+
+const ElfLoadSegment = struct {
+    vaddr: u64,
+    offset: u64,
+    filesz: u64,
+};
+
+/// Finds the `.dynamic` and `.dynstr` file ranges through the program headers.
+///
+/// Section headers are optional at run time, so a binary stripped of them keeps
+/// PT_DYNAMIC but loses the `.dynamic` section the section-header scan needs.
+/// The loader reads `DT_STRTAB` as a virtual address and maps it through the
+/// PT_LOAD segment that contains it; this does the same.
+///
+/// Both output offsets stay zero when the file has no usable PT_DYNAMIC,
+/// DT_STRTAB or DT_STRSZ, so the caller can fall back to the interpreter alone.
+fn resolveDynamicTableFromProgramHeaders(
+    ctx: *Context,
+    path: []const u8,
+    file: *std.Io.File,
+    file_size: u64,
+    elf_header: std.elf.Elf64_Ehdr,
+    dynamic_offset: *u64,
+    dynamic_size: *u64,
+    dynstr_offset: *u64,
+    dynstr_size: *u64,
+) !void {
+    const allocator = ctx.allocator;
+    const io = path_mod.currentIo();
+    const phoff = elf_header.e_phoff;
+    const phentsize = elf_header.e_phentsize;
+    const phnum = elf_header.e_phnum;
+
+    // Bound the table by the file size before multiplying, as the interpreter
+    // scan does, so no offset can overflow.
+    const header_size: u64 = @sizeOf(Elf64Phdr);
+    if (phentsize == 0 or phoff > file_size) return;
+    const span = file_size - phoff;
+    if (span < header_size) return;
+    const last_entry = (span - header_size) / phentsize;
+    const limit = @min(@as(u64, phnum), last_entry + 1);
+
+    var dynamic_phdr: ?Elf64Phdr = null;
+    var loads: [32]ElfLoadSegment = undefined;
+    var load_count: usize = 0;
+
+    var i: u64 = 0;
+    while (i < limit) : (i += 1) {
+        const total_ph_offset = phoff + i * phentsize;
+
+        var phdr: Elf64Phdr = undefined;
+        _ = try file.readPositionalAll(io, std.mem.asBytes(&phdr), total_ph_offset);
+
+        if (phdr.p_type == pt_dynamic) {
+            dynamic_phdr = phdr;
+        } else if (phdr.p_type == pt_load and load_count < loads.len) {
+            loads[load_count] = .{
+                .vaddr = phdr.p_vaddr,
+                .offset = phdr.p_offset,
+                .filesz = phdr.p_filesz,
+            };
+            load_count += 1;
+        }
+    }
+
+    const dyn_phdr = dynamic_phdr orelse return;
+    if (dyn_phdr.p_filesz == 0) return;
+    if (dyn_phdr.p_filesz % @sizeOf(std.elf.Elf64_Dyn) != 0) return;
+
+    const dyn_entries = loadElfStringTable(file, allocator, dyn_phdr.p_offset, dyn_phdr.p_filesz, file_size) catch |err| {
+        return ctx.fail(err, path, "failed to read PT_DYNAMIC segment");
+    };
+    defer allocator.free(dyn_entries);
+
+    var strtab: u64 = 0;
+    var strsz: u64 = 0;
+    var entry_offset: usize = 0;
+    while (entry_offset + @sizeOf(std.elf.Elf64_Dyn) <= dyn_entries.len) : (entry_offset += @sizeOf(std.elf.Elf64_Dyn)) {
+        const d_tag = std.mem.readInt(i64, dyn_entries[entry_offset..][0..8], native_endian);
+        const d_val = std.mem.readInt(u64, dyn_entries[entry_offset + 8 ..][0..8], native_endian);
+        if (d_tag == std.elf.DT_STRTAB) {
+            strtab = d_val;
+        } else if (d_tag == std.elf.DT_STRSZ) {
+            strsz = d_val;
+        }
+    }
+    if (strtab == 0 or strsz == 0) return;
+
+    for (loads[0..load_count]) |segment| {
+        if (strtab < segment.vaddr) continue;
+        const delta = strtab - segment.vaddr;
+        if (delta >= segment.filesz) continue;
+        // The string table must sit inside the segment's file range, and the
+        // file offset must not overflow.
+        if (strsz > segment.filesz - delta) return;
+        if (delta > std.math.maxInt(u64) - segment.offset) return;
+        dynstr_offset.* = segment.offset + delta;
+        dynstr_size.* = strsz;
+        dynamic_offset.* = dyn_phdr.p_offset;
+        dynamic_size.* = dyn_phdr.p_filesz;
+        ctx.debug("PT_DYNAMIC at offset {d} size {d}, dynstr at offset {d} size {d}", .{ dyn_phdr.p_offset, dyn_phdr.p_filesz, dynstr_offset.*, strsz });
+        return;
     }
 }
 
@@ -865,7 +989,7 @@ test "scanElfMetadata with actual dependencies and sonames" {
     }
 }
 
-test "scanElfMetadata records the interpreter when there is no .dynamic section" {
+test "scanElfMetadata records the interpreter and dependencies without section headers" {
     const test_helpers = @import("test_helpers.zig");
     var test_env = try test_helpers.createTestEnv();
     defer {
@@ -911,17 +1035,21 @@ test "scanElfMetadata records the interpreter when there is no .dynamic section"
         result.provisions.deinit();
     }
 
-    // Only the interpreter is checked. The scan finds DT_NEEDED through the
-    // section headers, so a file without them keeps its interpreter but loses
-    // its library dependencies; a PT_DYNAMIC scan is a follow-up.
+    // The section headers are gone, so both the interpreter and the library
+    // dependencies must come from the program headers: PT_INTERP and a
+    // PT_DYNAMIC/DT_STRTAB/DT_NEEDED walk.
     var found_interpreter = false;
+    var found_libc = false;
     for (result.deps.items) |dep| {
         if (dep.dep_type == pkg.DependencyType.elf_interpreter) {
             try std.testing.expectEqualStrings(test_helpers.fixture_interpreter, dep.resource);
             found_interpreter = true;
+        } else if (dep.dep_type == pkg.DependencyType.elf_needed) {
+            if (std.mem.eql(u8, dep.resource, "libc.so")) found_libc = true;
         }
     }
     try std.testing.expect(found_interpreter);
+    try std.testing.expect(found_libc);
 }
 
 test "readElfMachineAt returns machine for valid ELF" {
