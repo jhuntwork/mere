@@ -140,6 +140,24 @@ pub const ParsedArgs = struct {
     }
 };
 
+/// A failure's parts, kept beside the message and notes built from them so
+/// that output other than the human error line can carry them as data.
+/// Strings live in the context's diagnostic arena, like `CommandResult.notes`.
+pub const Failure = struct {
+    /// The failure's identity; its class gives the exit status.
+    code: mere.errors.Code,
+    /// What failed, before the subject and detail are added: the caller's
+    /// message, the code's summary or the error's generic text.
+    summary: []const u8,
+    /// The thing that failed: a path, package, profile or URL.
+    subject: ?[]const u8 = null,
+    detail: ?[]const u8 = null,
+    /// What each layer above the leaf was doing, innermost first.
+    frames: []const []const u8 = &.{},
+    /// The command to run next.
+    hint: ?[]const u8 = null,
+};
+
 /// Command execution result
 pub const CommandResult = struct {
     success: bool = true,
@@ -149,6 +167,9 @@ pub const CommandResult = struct {
     /// Lines after a failure's error line: what each layer was doing, then
     /// the command to run next. Allocated with the message.
     notes: []const []const u8 = &.{},
+    /// For a failure reported through `command.errorResult`, its parts. A
+    /// handler's own failure message carries none.
+    failure: ?Failure = null,
     /// The command's answer as data, rendered by the CLI. A result with a
     /// payload carries no message or segments. Owned by the result and
     /// allocated with the context's allocator.
