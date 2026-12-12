@@ -1,6 +1,7 @@
 const std = @import("std");
 const mere = @import("mere");
 const ui = mere.ui;
+const payload_mod = @import("payload.zig");
 
 /// Standard error vocabulary for CLI operations
 /// This mirrors the MereError from src/errors.zig to avoid module conflicts
@@ -148,6 +149,10 @@ pub const CommandResult = struct {
     /// Lines after a failure's error line: what each layer was doing, then
     /// the command to run next. Allocated with the message.
     notes: []const []const u8 = &.{},
+    /// The command's answer as data, rendered by the CLI. A result with a
+    /// payload carries no message or segments. Owned by the result and
+    /// allocated with the context's allocator.
+    payload: ?payload_mod.Payload = null,
 
     /// Create error result with formatted message
     pub fn createError(allocator: std.mem.Allocator, exit_code: u8, comptime fmt: []const u8, args: anytype) !CommandResult {

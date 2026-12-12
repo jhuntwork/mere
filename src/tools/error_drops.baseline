@@ -13,7 +13,7 @@
 1 cli/commands/gc.zig
 5 cli/commands/generation.zig
 1 cli/commands/install.zig
-2 cli/commands/search.zig
+1 cli/commands/search.zig
 13 cli/commands/service.zig
 5 cli/commands/shell.zig
 1 cli/commands/uninstall.zig
