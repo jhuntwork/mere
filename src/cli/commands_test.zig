@@ -557,7 +557,7 @@ fn expectDryRunCommandUnchanged(
     handler: *const fn (*mere.Context, *const types.ParsedArgs) mere.errors.MereError!types.CommandResult,
     positional: []const []const u8,
     profile_name: ?[]const u8,
-) !void {
+) !*payload.Change {
     const testing = std.testing;
     var args = try makeArgs(positional);
     defer args.deinit();
@@ -567,12 +567,36 @@ fn expectDryRunCommandUnchanged(
     var before = try mere.install.test_support.StateSnapshot.capture(testing.allocator, ctx.root_path);
     defer before.deinit();
     const result = try handler(ctx, &args);
-    defer if (result.message) |message| testing.allocator.free(message);
+    errdefer freeResult(result);
     try testing.expect(result.success);
+    try testing.expect(result.message == null);
     try testing.expect(capture.contains("dry run: no changes made"));
     var after = try mere.install.test_support.StateSnapshot.capture(testing.allocator, ctx.root_path);
     defer after.deinit();
     try before.expectUnchanged(&after);
+
+    // The plan comes back as data too, for the profile asked for.
+    try testing.expect(ctx.plan_collector == null);
+    const change = result.payload.?.change;
+    try testing.expect(change.dry_run);
+    try testing.expectEqualStrings(profile_name orelse "system", change.profile);
+    for (change.plans.plans.items) |plan| try testing.expectEqualStrings(change.profile, plan.profile);
+    return change;
+}
+
+/// Free a change that a test took out of a command result.
+fn freeChange(change: *payload.Change) void {
+    var data: payload.Payload = .{ .change = change };
+    data.deinit(std.testing.allocator);
+}
+
+fn expectOnlyEntry(change: *const payload.Change, name: []const u8, kind: mere.plan.Change) !mere.plan.Entry {
+    try std.testing.expectEqual(@as(usize, 1), change.plans.plans.items.len);
+    const entries = change.plans.plans.items[0].entries;
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    try std.testing.expectEqualStrings(name, entries[0].name);
+    try std.testing.expectEqual(kind, entries[0].change);
+    return entries[0];
 }
 
 test "install, upgrade, and uninstall --dry-run leave the store, profiles, and GC roots unchanged" {
@@ -599,8 +623,21 @@ test "install, upgrade, and uninstall --dry-run leave the store, profiles, and G
 
     // An empty root: nothing may be admitted or published, for a named
     // profile or for the default system profile.
-    try expectDryRunCommandUnchanged(&ctx, &capture, install_cmd.handleInstall, &.{"A"}, "work");
-    try expectDryRunCommandUnchanged(&ctx, &capture, install_cmd.handleInstall, &.{"A"}, null);
+    for ([_]?[]const u8{ "work", null }) |profile| {
+        const change = try expectDryRunCommandUnchanged(&ctx, &capture, install_cmd.handleInstall, &.{"A"}, profile);
+        defer freeChange(change);
+        // Without root, an install to the system profile only admits to
+        // the store and defers activation, so no profile changes.
+        if (change.plans.activation_deferred) {
+            try testing.expect(profile == null);
+            try testing.expectEqual(@as(usize, 0), change.plans.plans.items.len);
+            continue;
+        }
+        const entry = try expectOnlyEntry(change, "A", .add);
+        try testing.expect(entry.old == null);
+        try testing.expectEqualStrings("1.0.0", entry.new.?.version);
+        try testing.expect(entry.requested);
+    }
 
     var http_client = try mere.download.HttpTransferClient.init(&ctx, "mere");
     defer mere.download.HttpTransferClient.cleanupFn(&ctx, http_client);
@@ -609,14 +646,31 @@ test "install, upgrade, and uninstall --dry-run leave the store, profiles, and G
     try repo.publish();
 
     // A populated profile with an available upgrade.
-    try expectDryRunCommandUnchanged(&ctx, &capture, install_cmd.handleInstall, &.{"A"}, "work");
-    try expectDryRunCommandUnchanged(&ctx, &capture, upgrade_cmd.handleUpgrade, &.{"A"}, "work");
-    try testing.expect(capture.contains("upgrade  A  1.0.0-1 → 2.0.0-1"));
-    try expectDryRunCommandUnchanged(&ctx, &capture, uninstall_cmd.handleUninstall, &.{"C"}, "work");
-    try testing.expect(capture.contains("remove  C  1.0.0-1"));
+    freeChange(try expectDryRunCommandUnchanged(&ctx, &capture, install_cmd.handleInstall, &.{"A"}, "work"));
+    {
+        const change = try expectDryRunCommandUnchanged(&ctx, &capture, upgrade_cmd.handleUpgrade, &.{"A"}, "work");
+        defer freeChange(change);
+        try testing.expect(capture.contains("upgrade  A  1.0.0-1 → 2.0.0-1"));
+        const entry = try expectOnlyEntry(change, "A", .upgrade);
+        try testing.expectEqualStrings("1.0.0", entry.old.?.version);
+        try testing.expectEqualStrings("2.0.0", entry.new.?.version);
+        try testing.expectEqual(@as(usize, 1), change.plans.plans.items[0].unchanged);
+    }
+    {
+        const change = try expectDryRunCommandUnchanged(&ctx, &capture, uninstall_cmd.handleUninstall, &.{"C"}, "work");
+        defer freeChange(change);
+        try testing.expect(capture.contains("remove  C  1.0.0-1"));
+        const entry = try expectOnlyEntry(change, "C", .remove);
+        try testing.expectEqualStrings("1.0.0", entry.old.?.version);
+        try testing.expect(entry.new == null);
+    }
 }
 
 fn freeResult(result: types.CommandResult) void {
+    if (result.payload) |data| {
+        var owned = data;
+        owned.deinit(std.testing.allocator);
+    }
     if (result.message) |message| std.testing.allocator.free(message);
     if (result.segments) |segments| {
         for (segments) |segment| std.testing.allocator.free(segment.text);
@@ -843,9 +897,31 @@ test "profile apply makes a profile's requested packages exactly the file's" {
     var args = try makeArgs(&.{file_path});
     defer args.deinit();
     try args.flags.put("profile", .{ .string = "work" });
+    capture.clear();
     const result = try profile_cmd.handleApply(&ctx, &args);
     defer freeResult(result);
     try testing.expect(result.success);
+    try testing.expect(ctx.plan_collector == null);
+
+    // The applied plan comes back as data: B, no longer asked for, is
+    // removed, and the change names the file it applied.
+    const change = result.payload.?.change;
+    try testing.expect(!change.dry_run);
+    try testing.expectEqualStrings(file_path, change.applied_from.?);
+    try testing.expectEqualStrings("work", change.profile);
+    try testing.expectEqual(@as(usize, 1), change.plans.plans.items.len);
+    const entry = try expectOnlyEntry(change, "B", .remove);
+    try testing.expect(entry.requested);
+
+    // Rendered for people, the plan is not repeated (it was printed before
+    // the work); only the applied line follows.
+    const printed = capture.lines.items.len;
+    try testing.expect(capture.contains("remove  B  1.0.0-1"));
+    payload.renderHuman(&ctx, .profile, &result.payload.?);
+    try testing.expectEqual(printed + 1, capture.lines.items.len);
+    const applied_line = try std.fmt.allocPrint(testing.allocator, "profile applied: {s} → 'work'", .{file_path});
+    defer testing.allocator.free(applied_line);
+    try testing.expectEqualStrings(applied_line, capture.lines.items[printed]);
 
     const a = (try mere.install.test_support.profileSelection(&ctx, "work", "A")) orelse return error.TestUnexpectedResult;
     testing.allocator.free(a.version);
@@ -914,6 +990,8 @@ test "a lock whose constraint was edited past it is refused by shell and apply a
     const applied = try profile_cmd.handleApply(&ctx, &apply_args);
     defer freeResult(applied);
     try testing.expect(!applied.success);
+    try testing.expect(applied.payload == null);
+    try testing.expect(ctx.plan_collector == null);
     try testing.expectEqual(@as(u8, 2), applied.exit_code);
     // The error names the entry and how to fix it.
     const message = applied.message orelse return error.TestUnexpectedResult;
@@ -1144,4 +1222,52 @@ test "search hits render as one full line, marking local repositories" {
     try testing.expectEqual(@as(usize, 2), capture.result_lines);
     try testing.expectEqualStrings("mere / zlib 1.3.1-2 (x86_64)", capture.lines.items[0]);
     try testing.expectEqualStrings("dev [local] / zlib-dev 1.3.1-10 (aarch64)", capture.lines.items[1]);
+}
+
+test "a real install reports whether system activation was deferred" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(mere.path.currentIo(), &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    defer mere.install.test_support.releaseRoot(&ctx);
+    ctx.home_dir = ctx.root_path;
+
+    var repo = try mere.install.test_support.Repo.init(&ctx);
+    defer repo.deinit();
+    try repo.addPackage("A", "1.0.0", &.{});
+    try repo.publish();
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.custom_emitter = &capture.emitter;
+    defer ctx.custom_emitter = null;
+
+    // Without root, the system profile's change stays in the store.
+    var args = try makeArgs(&.{"A"});
+    defer args.deinit();
+    const system = try install_cmd.handleInstall(&ctx, &args);
+    defer freeResult(system);
+    try testing.expect(system.success);
+    const system_change = system.payload.?.change;
+    try testing.expect(!system_change.dry_run);
+    try testing.expectEqual(!mere.store.isPrivileged(), system_change.plans.activation_deferred);
+    try testing.expect(!system_change.plans.incomplete);
+    // A store-only change changes no profile, so it has no plan.
+    if (system_change.plans.activation_deferred) {
+        try testing.expectEqual(@as(usize, 0), system_change.plans.plans.items.len);
+    } else {
+        _ = try expectOnlyEntry(system_change, "A", .add);
+    }
+
+    // A named profile is always activated.
+    try args.flags.put("profile", .{ .string = "work" });
+    const work = try install_cmd.handleInstall(&ctx, &args);
+    defer freeResult(work);
+    const work_change = work.payload.?.change;
+    try testing.expect(!work_change.plans.activation_deferred);
+    const entry = try expectOnlyEntry(work_change, "A", .add);
+    try testing.expectEqualStrings("1.0.0", entry.new.?.version);
 }

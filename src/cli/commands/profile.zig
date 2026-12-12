@@ -583,14 +583,22 @@ pub fn handleApply(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!
     if (try command.acquireStoreLockOrResult(ctx)) |result| return result;
     defer ctx.releaseStoreLock();
 
-    const result = performApply(ctx, file_path, profile_name) catch |err| {
+    const change = try payload.Change.begin(ctx, profile_name, false);
+    // Copied before any work, so a failed allocation cannot report failure
+    // for a profile that was applied.
+    change.applied_from = change.plans.allocator().dupe(u8, file_path) catch {
+        change.abandon(ctx);
+        return MereError.OutOfMemory;
+    };
+    // Whether activation was deferred is recorded in the change.
+    _ = performApply(ctx, file_path, profile_name) catch |err| {
+        change.abandon(ctx);
         return try command.errorResult(ctx, err, null);
     };
-
-    return result;
+    return .{ .payload = change.finish(ctx) };
 }
 
-fn performApply(ctx: *mere.Context, file_path: []const u8, profile_name: []const u8) !types.CommandResult {
+fn performApply(ctx: *mere.Context, file_path: []const u8, profile_name: []const u8) !mere.install.InstallCommandOutcome {
     const specs = generation_mod.readProfilePackageSpecs(ctx.allocator, file_path) catch {
         return error.InvalidInput;
     };
@@ -605,18 +613,7 @@ fn performApply(ctx: *mere.Context, file_path: []const u8, profile_name: []const
     defer mere.download.HttpTransferClient.cleanupFn(ctx, http_client);
     const client = http_client.client();
 
-    _ = try mere.install.applyProfileSpecs(ctx, specs, client, profile_name);
-
-    const segments = [_]mere.ui.Segment{
-        .{ .text = "profile ", .kind = .normal },
-        .{ .text = "applied", .kind = .success },
-        .{ .text = ": ", .kind = .normal },
-        .{ .text = file_path, .kind = .detail },
-        .{ .text = " → '", .kind = .normal },
-        .{ .text = profile_name, .kind = .detail },
-        .{ .text = "'", .kind = .normal },
-    };
-    return types.CommandResult.createSuccessSegments(ctx.allocator, &segments);
+    return try mere.install.applyProfileSpecs(ctx, specs, client, profile_name);
 }
 
 /// Lock handler - resolves a profile.kdl and writes the resolution into it.

@@ -2,6 +2,7 @@ const std = @import("std");
 const mere = @import("mere");
 const download = mere.download;
 const types = @import("../types.zig");
+const payload = @import("../payload.zig");
 const command = @import("../command.zig");
 const sync_options = @import("../sync_options.zig");
 const MereError = types.MereError;
@@ -70,11 +71,14 @@ pub fn handleUninstall(ctx: *mere.Context, args: *const types.ParsedArgs) MereEr
         .withSubject(package_names[0]);
     ctx.withDiagnosticContext(diagnostic_ctx);
 
+    const change = try payload.Change.begin(ctx, profile_name, dry_run);
     const result = performUninstall(ctx, package_names, profile_name, verify_store, sync_policy, cascade, dry_run) catch |err| {
+        change.abandon(ctx);
         return try command.errorResult(ctx, err, null);
     };
 
     if (result) |msg| {
+        change.abandon(ctx);
         return types.CommandResult{
             .success = false,
             .exit_code = 1,
@@ -82,10 +86,7 @@ pub fn handleUninstall(ctx: *mere.Context, args: *const types.ParsedArgs) MereEr
         };
     }
 
-    return types.CommandResult{
-        .success = true,
-        .message = null,
-    };
+    return .{ .payload = change.finish(ctx) };
 }
 
 fn performUninstall(
