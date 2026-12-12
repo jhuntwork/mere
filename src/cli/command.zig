@@ -281,16 +281,20 @@ pub fn errorResult(ctx: *mere.Context, err: anyerror, message_override: ?[]const
     const message = try record.toErrorContext().formatWithMessage(ctx.allocator, user_message);
     errdefer ctx.allocator.free(message);
 
-    // Notes live in the diagnostic arena, which outlives rendering, so every
-    // caller can keep freeing only the message.
+    // Notes and the failure's parts live in the diagnostic arena, which
+    // outlives rendering, so every caller can keep freeing only the message.
     const arena = ctx.getDiagArena();
     var notes: std.ArrayList([]const u8) = .empty;
-    for (record.frameSlice()) |frame| {
+    const frames = try arena.alloc([]const u8, record.frameSlice().len);
+    for (record.frameSlice(), frames) |frame, *copy| {
+        copy.* = try arena.dupe(u8, frame);
         try notes.append(arena, try arena.print("while {s}", .{frame}));
     }
     var hint_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
     var root_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    const hint = record.hint orelse code.hint(&hint_buf, mere.errors.rootFlag(&root_buf, ctx.root_path));
+    const hint_text = record.hint orelse code.hint(&hint_buf, mere.errors.rootFlag(&root_buf, ctx.root_path));
+    // The default hint is written into `hint_buf`, so it is copied out.
+    const hint = if (hint_text) |text| try arena.dupe(u8, text) else null;
     if (hint) |text| try notes.append(arena, try arena.print("fix: {s}", .{text}));
 
     return types.CommandResult{
@@ -298,6 +302,14 @@ pub fn errorResult(ctx: *mere.Context, err: anyerror, message_override: ?[]const
         .exit_code = code.class().exitCode(),
         .message = message,
         .notes = notes.items,
+        .failure = .{
+            .code = code,
+            .summary = try arena.dupe(u8, user_message),
+            .subject = if (record.subject) |text| try arena.dupe(u8, text) else null,
+            .detail = if (record.details) |text| try arena.dupe(u8, text) else null,
+            .frames = frames,
+            .hint = hint,
+        },
     };
 }
 
@@ -345,6 +357,58 @@ test "errorResult takes the exit status from a recorded code over the error's ow
     try testing.expectEqual(@as(u8, 6), result.exit_code);
     try testing.expectEqual(@as(usize, 1), result.notes.len);
     try testing.expectEqualStrings("fix: mere --root /r profile list", result.notes[0]);
+}
+
+test "errorResult keeps the failure's parts beside the message built from them" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/r");
+    defer ctx.deinit();
+
+    var err = ctx.failWith(error.FileSystem, .{ .code = .profile_not_found, .subject = "work" }, "no {s} directory", .{"profile"});
+    err = ctx.addContext(err, "listing packages of {s}", .{"work"});
+    err = ctx.addContext(err, "running {s}", .{"profile packages"});
+    const result = try errorResult(&ctx, err, null);
+    defer ctx.allocator.free(result.message.?);
+
+    const failure = result.failure.?;
+    try testing.expectEqual(mere.errors.Code.profile_not_found, failure.code);
+    try testing.expectEqual(failure.code.class().exitCode(), result.exit_code);
+    // profile_not_found has no summary of its own, so the error's generic
+    // text is the summary.
+    try testing.expect(mere.errors.Code.profile_not_found.summary() == null);
+    try testing.expectEqualStrings(mere.errors.getUserFriendlyMessage(error.FileSystem), failure.summary);
+    try testing.expectEqualStrings("work", failure.subject.?);
+    try testing.expectEqualStrings("no profile directory", failure.detail.?);
+    try testing.expectEqual(@as(usize, 2), failure.frames.len);
+    try testing.expectEqualStrings("listing packages of work", failure.frames[0]);
+    try testing.expectEqualStrings("running profile packages", failure.frames[1]);
+    try testing.expectEqualStrings("mere --root /r profile list", failure.hint.?);
+
+    // The human error line and notes are built from the same parts.
+    const expected = try std.fmt.allocPrint(testing.allocator, "{s}: \"work\" - no profile directory", .{failure.summary});
+    defer testing.allocator.free(expected);
+    try testing.expectEqualStrings(expected, result.message.?);
+    try testing.expectEqual(@as(usize, 3), result.notes.len);
+    try testing.expectEqualStrings("while listing packages of work", result.notes[0]);
+    try testing.expectEqualStrings("fix: mere --root /r profile list", result.notes[2]);
+}
+
+test "errorResult without a record still names the failure's code and summary" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/test");
+    defer ctx.deinit();
+
+    const result = try errorResult(&ctx, error.OutOfMemory, null);
+    defer ctx.allocator.free(result.message.?);
+    const failure = result.failure.?;
+    try testing.expectEqual(mere.errors.Code.resources, failure.code);
+    try testing.expectEqualStrings(result.message.?, failure.summary);
+    try testing.expect(failure.subject == null);
+    try testing.expect(failure.detail == null);
+    try testing.expectEqual(@as(usize, 0), failure.frames.len);
+    // `resources` has no default hint, so there is none, and no notes.
+    try testing.expect(failure.hint == null);
+    try testing.expectEqual(@as(usize, 0), result.notes.len);
 }
 
 test "errorResult uses message_override for errors the generic table doesn't know" {
