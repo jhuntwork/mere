@@ -235,6 +235,7 @@ fn emitResolutionDiff(
 ) void {
     writeResolutionDiff(ctx, profile_name, sorted, phase) catch |err| {
         emit.logFmtSeverity(ctx, phase, .warn, "cannot list the changes to profile {s} ({s})", .{ profile_name, @errorName(err) });
+        if (ctx.plan_collector) |collector| collector.incomplete = true;
     };
 }
 
@@ -250,6 +251,7 @@ fn writeResolutionDiff(
     var current = (loadCurrentManifest(ctx, profile_name, profile_dir) catch |err| {
         // Listing every package as added would misstate the change.
         emit.logFmtSeverity(ctx, phase, .warn, "cannot read the current state of profile {s} ({s}), so changes are not listed", .{ profile_name, @errorName(err) });
+        if (ctx.plan_collector) |collector| collector.incomplete = true;
         return;
     });
     defer if (current) |*m| m.deinit();
@@ -286,6 +288,7 @@ fn writeResolutionDiff(
     var plan = try change_plan.planChange(ctx.allocator, current_members, next_members.items);
     defer plan.deinit();
     try emitPlan(ctx, phase, &plan);
+    if (ctx.plan_collector) |collector| try collector.record(profile_name, &plan);
 }
 
 /// One line per changed package, in aligned columns: the change, the name,
@@ -547,6 +550,7 @@ fn emitInstallPreview(
         .store_only_requested, .store_only_system_deferred => {
             emitStoreAdmissionPreview(ctx, sorted);
             if (target_behavior == .store_only_system_deferred) {
+                if (ctx.plan_collector) |collector| collector.activation_deferred = true;
                 emit.logLineSeverity(ctx, .install, .warn, "system activation would be deferred: packages would be installed to the store only; rerun as root to activate");
             }
         },
@@ -1822,6 +1826,9 @@ pub fn realizeProfile(
     expected_profile_state: ?*const generation.GenerationManifest,
 ) !InstallTargetBehavior {
     const target_behavior = determineInstallTargetBehavior(profile_name, target_profile_path, store.isPrivileged());
+    if (target_behavior == .store_only_system_deferred) {
+        if (ctx.plan_collector) |collector| collector.activation_deferred = true;
+    }
 
     var owned_profile_state: ?generation.GenerationManifest = null;
     defer if (owned_profile_state) |*state_manifest| state_manifest.deinit();
@@ -1900,9 +1907,11 @@ pub fn realizeProfile(
         installed_packages.deinit(ctx.allocator);
     }
 
-    // Emit profile diff summary
+    // A plan describes a change to a profile. A store-only target changes
+    // none, and a store-only install resolves just the requested packages,
+    // so a profile diff would list the rest of the profile as removed.
     if (profile_name) |prof_name| {
-        if (target_profile_path == null) {
+        if (target_profile_path == null and target_behavior == .activate_profile) {
             emitResolutionDiff(ctx, prof_name, resolution.plan.sorted, phase);
         }
     }

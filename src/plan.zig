@@ -77,6 +77,74 @@ pub const Plan = struct {
     }
 };
 
+/// A plan recorded for the profile it changes. It owns its strings, unlike
+/// `Plan`, so it outlives the members it was computed from.
+pub const Recorded = struct {
+    profile: []const u8,
+    entries: []const Entry,
+    unchanged: usize,
+};
+
+/// Copies of the plans an operation computed, in the order it computed them,
+/// so a caller can return them after the operation's own state is gone.
+/// Everything is allocated in one arena, freed by `deinit`.
+pub const Collector = struct {
+    arena: std.heap.ArenaAllocator,
+    plans: std.ArrayList(Recorded) = .empty,
+    /// The system profile's change was, or with a dry run would be, made in
+    /// the store only, its activation deferred until a privileged run.
+    activation_deferred: bool = false,
+    /// A plan was computed but could not be listed or recorded, so `plans`
+    /// is missing a change the operation made.
+    incomplete: bool = false,
+
+    pub fn init(child_allocator: std.mem.Allocator) Collector {
+        return .{ .arena = .init(child_allocator) };
+    }
+
+    pub fn deinit(self: *Collector) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+
+    /// The allocator the recorded plans live in, for anything that must last
+    /// as long as they do.
+    pub fn allocator(self: *Collector) std.mem.Allocator {
+        return self.arena.allocator();
+    }
+
+    pub fn record(self: *Collector, profile: []const u8, plan: *const Plan) std.mem.Allocator.Error!void {
+        const arena = self.arena.allocator();
+        const entries = try arena.alloc(Entry, plan.entries.len);
+        for (plan.entries, entries) |source, *copy| {
+            const needed_by = try arena.alloc([]const u8, source.needed_by.len);
+            for (source.needed_by, needed_by) |name, *name_copy| name_copy.* = try arena.dupe(u8, name);
+            copy.* = .{
+                .name = try arena.dupe(u8, source.name),
+                .change = source.change,
+                .old = try dupeArtifact(arena, source.old),
+                .new = try dupeArtifact(arena, source.new),
+                .requested = source.requested,
+                .needed_by = needed_by,
+            };
+        }
+        try self.plans.append(arena, .{
+            .profile = try arena.dupe(u8, profile),
+            .entries = entries,
+            .unchanged = plan.unchanged,
+        });
+    }
+};
+
+fn dupeArtifact(arena: std.mem.Allocator, artifact: ?Artifact) std.mem.Allocator.Error!?Artifact {
+    const source = artifact orelse return null;
+    return .{
+        .version = try arena.dupe(u8, source.version),
+        .release = source.release,
+        .content_hash = try arena.dupe(u8, source.content_hash),
+    };
+}
+
 /// Compare the current state with the next one. Names are unique within each
 /// state.
 pub fn planChange(

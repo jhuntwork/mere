@@ -24,12 +24,58 @@ pub const ProfileSummary = struct {
     };
 };
 
+/// What an install, upgrade, uninstall or profile apply changed, or with
+/// `--dry-run` would change.
+pub const Change = struct {
+    /// The plans, one per profile the command changed, in the order they were
+    /// computed, with whether system activation was deferred and whether a
+    /// plan is missing. Each plan was printed when it was computed, before
+    /// any work, so rendering a change for people does not print them again.
+    plans: mere.plan.Collector,
+    dry_run: bool,
+    /// `mere profile apply`: the file applied. Allocated in `plans`.
+    applied_from: ?[]const u8 = null,
+    /// The profile the command was asked to change. Allocated in `plans`.
+    profile: []const u8,
+
+    /// Start collecting the plans a command computes. The context records
+    /// into the change until `finish` or `abandon`.
+    pub fn begin(ctx: *mere.Context, profile: []const u8, dry_run: bool) !*Change {
+        const change = try ctx.allocator.create(Change);
+        errdefer ctx.allocator.destroy(change);
+        change.* = .{ .plans = .init(ctx.allocator), .dry_run = dry_run, .profile = undefined };
+        errdefer change.plans.deinit();
+        change.profile = try change.plans.allocator().dupe(u8, profile);
+        ctx.plan_collector = &change.plans;
+        return change;
+    }
+
+    /// Stop collecting and hand the change over as the command's payload.
+    pub fn finish(change: *Change, ctx: *mere.Context) Payload {
+        ctx.plan_collector = null;
+        return .{ .change = change };
+    }
+
+    /// Stop collecting and free the change, for a command that failed.
+    pub fn abandon(change: *Change, ctx: *mere.Context) void {
+        ctx.plan_collector = null;
+        destroy(change, ctx.allocator);
+    }
+
+    fn destroy(change: *Change, allocator: std.mem.Allocator) void {
+        change.plans.deinit();
+        allocator.destroy(change);
+    }
+};
+
 pub const Payload = union(enum) {
     /// `mere search`: matching packages, in the order the search returned.
     search_hits: []SearchHit,
     /// `mere profile list`: every profile, sorted by name. Null when the
     /// profiles directory does not exist.
     profiles: ?[]ProfileSummary,
+    /// `mere install`, `upgrade`, `uninstall` and `profile apply`.
+    change: *Change,
 
     /// Free everything the payload owns. Payloads are allocated with the
     /// allocator passed here.
@@ -43,6 +89,7 @@ pub const Payload = union(enum) {
                 for (profiles) |profile| allocator.free(profile.name);
                 allocator.free(profiles);
             },
+            .change => |change| Change.destroy(change, allocator),
         }
         self.* = undefined;
     }
@@ -53,7 +100,24 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
     switch (payload.*) {
         .search_hits => |hits| for (hits) |hit| renderSearchHit(ctx, phase, hit),
         .profiles => |maybe| renderProfiles(ctx, phase, maybe),
+        .change => |change| renderChange(ctx, phase, change),
     }
+}
+
+fn renderChange(ctx: *mere.Context, phase: ?ui.Phase, change: *const Change) void {
+    // The plans were printed as they were computed; only what follows the
+    // work is left.
+    const file = change.applied_from orelse return;
+    const segments = [_]ui.Segment{
+        .{ .text = "profile ", .kind = .normal },
+        .{ .text = "applied", .kind = .success },
+        .{ .text = ": ", .kind = .normal },
+        .{ .text = file, .kind = .detail },
+        .{ .text = " → '", .kind = .normal },
+        .{ .text = change.profile, .kind = .detail },
+        .{ .text = "'", .kind = .normal },
+    };
+    emit.resultSegments(ctx, phase, &segments);
 }
 
 fn renderSearchHit(ctx: *mere.Context, phase: ?ui.Phase, hit: SearchHit) void {

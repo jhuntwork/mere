@@ -2,6 +2,7 @@ const std = @import("std");
 const mere = @import("mere");
 const download = mere.download;
 const types = @import("../types.zig");
+const payload = @import("../payload.zig");
 const command = @import("../command.zig");
 const sync_options = @import("../sync_options.zig");
 const MereError = types.MereError;
@@ -66,6 +67,7 @@ pub fn handleUpgrade(ctx: *mere.Context, args: *const types.ParsedArgs) MereErro
     };
     defer download.HttpTransferClient.cleanupFn(ctx, http_client);
 
+    const change = try payload.Change.begin(ctx, profile_name, dry_run);
     _ = mere.install.upgradePackagesFromConfig(
         ctx,
         package_names,
@@ -74,9 +76,12 @@ pub fn handleUpgrade(ctx: *mere.Context, args: *const types.ParsedArgs) MereErro
         sync_policy,
         profile_name,
         dry_run,
-    ) catch |err| return try command.errorResult(ctx, err, null);
+    ) catch |err| {
+        change.abandon(ctx);
+        return try command.errorResult(ctx, err, null);
+    };
 
-    return .{ .success = true };
+    return .{ .payload = change.finish(ctx) };
 }
 
 pub fn createCommand(allocator: std.mem.Allocator) !*command.Command {

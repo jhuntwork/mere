@@ -2,6 +2,7 @@ const std = @import("std");
 const mere = @import("mere");
 const download = mere.download;
 const types = @import("../types.zig");
+const payload = @import("../payload.zig");
 const command = @import("../command.zig");
 const sync_options = @import("../sync_options.zig");
 const MereError = types.MereError;
@@ -67,16 +68,15 @@ pub fn handleInstall(ctx: *mere.Context, args: *const types.ParsedArgs) MereErro
         .withSubject(package_names[0]);
     ctx.withDiagnosticContext(diagnostic_ctx);
 
+    const change = try payload.Change.begin(ctx, profile_name, dry_run);
+
     // Error boundary: catch all errors and map them to user-friendly messages at CLI boundary
-    const success_message = performInstallation(ctx, package_names, profile_name, verify_store, sync_policy, dry_run) catch |err| {
+    // Whether activation was deferred is recorded in the change.
+    _ = performInstallation(ctx, package_names, profile_name, verify_store, sync_policy, dry_run) catch |err| {
+        change.abandon(ctx);
         return try command.errorResult(ctx, err, null);
     };
-
-    // Success case - no error logging needed
-    return types.CommandResult{
-        .success = true,
-        .message = success_message,
-    };
+    return .{ .payload = change.finish(ctx) };
 }
 
 /// Perform the actual installation logic without error logging
@@ -88,7 +88,7 @@ fn performInstallation(
     verify_store: bool,
     sync_policy: mere.repo_sync.SyncPolicy,
     dry_run: bool,
-) !?[]const u8 {
+) !mere.install.InstallCommandOutcome {
     // Ensure configuration is loaded (no logging - errors propagate)
     _ = try ctx.getConfig();
 
@@ -98,15 +98,11 @@ fn performInstallation(
     const client = http_client.client();
 
     // Perform installation (no logging - errors propagate)
-    const outcome = try mere.install.installPackagesFromConfig(ctx, package_names, client, profile_name, .{
+    return try mere.install.installPackagesFromConfig(ctx, package_names, client, profile_name, .{
         .verify_store = verify_store,
         .sync_policy = sync_policy,
         .dry_run = dry_run,
     });
-    return switch (outcome) {
-        .completed => null,
-        .store_only_system_activation_deferred => null,
-    };
 }
 
 /// Create the install command

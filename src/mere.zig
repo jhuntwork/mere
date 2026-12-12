@@ -65,6 +65,10 @@ pub const Context = struct {
     store_lock_depth: u32 = 0,
     build_cache_lock_fd: ?std.posix.fd_t = null,
     build_cache_lock_depth: u32 = 0,
+    /// When set, every plan an install, upgrade, uninstall or profile apply
+    /// computes is recorded here as well as printed, so the command can
+    /// return it.
+    plan_collector: ?*plan.Collector = null,
 
     const default_root_path = "/";
 
