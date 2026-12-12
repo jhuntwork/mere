@@ -21,6 +21,8 @@ const init_cmd = @import("commands/init.zig");
 const gc_cmd = @import("commands/gc.zig");
 const cli_mod = @import("cli.zig");
 const command = @import("command.zig");
+const describe = @import("describe.zig");
+const main_mod = @import("main.zig");
 
 const CaptureEmitter = struct {
     emitter: mere.ui.Emitter,
@@ -310,6 +312,239 @@ test "a command's message is its result on success and goes to stderr on failure
         try std.testing.expect(capture.contains(case.text));
         try std.testing.expectEqual(case.results, capture.result_lines);
     }
+}
+
+const json_test_flags = [_]types.Flag{
+    .{ .name = "json", .description = "", .flag_type = .bool },
+    .{ .name = "root", .short = 'r', .description = "", .flag_type = .string, .value_name = "PATH" },
+};
+
+/// The document a `--json` run wrote, checked to be exactly one line.
+const JsonRun = struct {
+    exit: u8,
+    parsed: std.json.Parsed(std.json.Value),
+    /// Lines the emitter would have written to stdout.
+    result_lines: usize,
+
+    fn deinit(self: *JsonRun) void {
+        self.parsed.deinit();
+    }
+
+    fn get(self: *const JsonRun, key: []const u8) std.json.Value {
+        return self.parsed.value.object.get(key).?;
+    }
+
+    fn err(self: *const JsonRun, key: []const u8) std.json.Value {
+        return self.get("error").object.get(key).?;
+    }
+};
+
+fn runJson(argv: []const []const u8, meta: command.CommandMeta, handler: command.CommandHandler) !JsonRun {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/test");
+    defer ctx.deinit();
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+
+    var cli = cli_mod.CLI.init(testing.allocator, "mere", &json_test_flags);
+    defer cli.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    cli.result_out = &out.writer;
+    var probe = command.Command.init(testing.allocator, meta, handler);
+    defer probe.deinit();
+    try cli.registerCommand(&probe);
+
+    const exit = cli.execute(argv, &ctx);
+    const text = out.written();
+    try testing.expect(text.len > 1 and text[text.len - 1] == '\n');
+    try testing.expect(std.mem.indexOfScalar(u8, text[0 .. text.len - 1], '\n') == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, text, .{ .allocate = .alloc_always });
+    errdefer parsed.deinit();
+    const doc = parsed.value.object;
+    try testing.expectEqual(@as(i64, payload.json_schema_version), doc.get("schema_version").?.integer);
+    // A failure's document carries the process's exit status.
+    try testing.expectEqual(exit == 0, doc.get("ok").?.bool);
+    if (exit != 0) try testing.expectEqual(@as(i64, exit), doc.get("exit").?.integer);
+    return .{ .exit = exit, .parsed = parsed, .result_lines = capture.result_lines };
+}
+
+fn noProfilesHandler(_: *mere.Context, _: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
+    return .{ .payload = .{ .profiles = null } };
+}
+
+test "--json writes a command's result as one document on stdout" {
+    const testing = std.testing;
+    const meta: command.CommandMeta = .{ .name = "probe", .description = "d", .result = .profiles };
+    for ([_][]const []const u8{
+        &.{ "mere", "--json", "probe" },
+        &.{ "mere", "probe", "--json" },
+    }) |argv| {
+        var run = try runJson(argv, meta, noProfilesHandler);
+        defer run.deinit();
+        try testing.expectEqual(@as(u8, 0), run.exit);
+        try testing.expectEqualStrings("probe", run.get("command").string);
+        // A missing profiles directory is an empty list, not null.
+        try testing.expectEqual(@as(usize, 0), run.get("result").object.get("profiles").?.array.items.len);
+        try testing.expectEqual(@as(usize, 0), run.result_lines);
+    }
+}
+
+test "--json writes a failure's parts as the document's error" {
+    const testing = std.testing;
+    const meta: command.CommandMeta = .{ .name = "probe", .description = "d", .result = .profiles };
+
+    var layered = try runJson(&.{ "mere", "--json", "probe" }, meta, layeredFailure);
+    defer layered.deinit();
+    try testing.expectEqual(@as(u8, 5), layered.exit);
+    try testing.expectEqualStrings("probe", layered.get("command").string);
+    try testing.expectEqualStrings("network", layered.err("code").string);
+    try testing.expectEqualStrings("transient", layered.err("class").string);
+    try testing.expectEqualStrings("https://repo.example/repo.db", layered.err("subject").string);
+    try testing.expectEqualStrings("connection refused", layered.err("detail").string);
+    try testing.expectEqualStrings("check the mirror", layered.err("hint").string);
+    const frames = layered.err("frames").array.items;
+    try testing.expectEqual(@as(usize, 2), frames.len);
+    try testing.expectEqualStrings("refreshing repository main", frames[0].string);
+    try testing.expectEqualStrings("installing jq", frames[1].string);
+
+    // A handler's own failure has no code; its exit status gives the class.
+    var refusal = try runJson(&.{ "mere", "--json", "probe" }, meta, refusingHandler);
+    defer refusal.deinit();
+    try testing.expectEqual(@as(u8, 1), refusal.exit);
+    try testing.expectEqualStrings("failed", refusal.err("code").string);
+    try testing.expectEqualStrings("failed", refusal.err("class").string);
+    try testing.expectEqualStrings("the refusal", refusal.err("message").string);
+    try testing.expect(refusal.err("subject") == .null);
+    try testing.expect(refusal.err("hint") == .null);
+    try testing.expectEqual(@as(usize, 0), refusal.err("frames").array.items.len);
+}
+
+test "--json is refused before a command without a result runs" {
+    const testing = std.testing;
+    // The handler would fail with an internal error if it ran.
+    var run = try runJson(&.{ "mere", "--json", "probe" }, .{ .name = "probe", .description = "d" }, unreachableHandler);
+    defer run.deinit();
+    try testing.expectEqual(@as(u8, 2), run.exit);
+    try testing.expectEqualStrings("json_unsupported", run.err("code").string);
+    try testing.expectEqualStrings("usage", run.err("class").string);
+    try testing.expectEqualStrings("--json is not supported by mere probe", run.err("message").string);
+
+    var help = try runJson(&.{ "mere", "--json", "probe", "--help" }, .{ .name = "probe", .description = "d", .result = .profiles }, unreachableHandler);
+    defer help.deinit();
+    try testing.expectEqualStrings("json_unsupported", help.err("code").string);
+}
+
+test "--json reports an invocation that fails before any handler as a document" {
+    const testing = std.testing;
+    const meta: command.CommandMeta = .{
+        .name = "probe",
+        .description = "d",
+        .args = &.{.{ .name = "thing", .description = "" }},
+        .result = .profiles,
+    };
+    const cases = [_]struct { argv: []const []const u8, message: []const u8, command: ?[]const u8 }{
+        .{ .argv = &.{ "mere", "--json", "probe" }, .message = "missing required argument <thing>", .command = "probe" },
+        .{ .argv = &.{ "mere", "--json", "probe", "--bogus", "x" }, .message = "unknown option '--bogus'", .command = "probe" },
+        .{ .argv = &.{ "mere", "--json", "porbe" }, .message = "unknown command 'porbe'", .command = null },
+        .{ .argv = &.{ "mere", "--json" }, .message = "missing command", .command = null },
+    };
+    for (cases) |case| {
+        var run = try runJson(case.argv, meta, unreachableHandler);
+        defer run.deinit();
+        try testing.expectEqual(@as(u8, 2), run.exit);
+        try testing.expectEqualStrings("invalid_input", run.err("code").string);
+        try testing.expectEqualStrings("usage", run.err("class").string);
+        try testing.expectEqualStrings(case.message, run.err("message").string);
+        if (case.command) |name| {
+            try testing.expectEqualStrings(name, run.get("command").string);
+        } else {
+            try testing.expect(run.get("command") == .null);
+        }
+    }
+}
+
+test "--json never writes an empty result for a command that returned none" {
+    const testing = std.testing;
+    var run = try runJson(&.{ "mere", "--json", "probe" }, .{ .name = "probe", .description = "d", .result = .profiles }, answeringHandler);
+    defer run.deinit();
+    try testing.expectEqual(@as(u8, 1), run.exit);
+    try testing.expectEqualStrings("internal", run.err("code").string);
+}
+
+test "describe writes the same description with and without --json" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cli = cli_mod.CLI.init(a, "mere", &json_test_flags);
+    var root = command.Command.init(a, .{ .name = "mere", .description = "root" }, unreachableHandler);
+    try main_mod.registerCommands(a, &cli, &root);
+    cli.setRootCommand(&root);
+    describe.setSurface("mere", &json_test_flags, &root);
+
+    var ctx = mere.Context.init(testing.allocator, "/test");
+    defer ctx.deinit();
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+
+    var outputs: [2]std.json.Parsed(std.json.Value) = undefined;
+    for ([_][]const []const u8{ &.{ "mere", "describe" }, &.{ "mere", "--json", "describe" } }, &outputs) |argv, *parsed| {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        cli.result_out = &out.writer;
+        try testing.expectEqual(@as(u8, 0), cli.execute(argv, &ctx));
+        parsed.* = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{ .allocate = .alloc_always });
+    }
+    defer for (&outputs) |*parsed| parsed.deinit();
+
+    const wrapped = outputs[1].value.object;
+    try testing.expect(wrapped.get("ok").?.bool);
+    try testing.expectEqualStrings("describe", wrapped.get("command").?.string);
+    const plain = outputs[0].value.object;
+    const inner = wrapped.get("result").?.object;
+    try testing.expectEqual(plain.count(), inner.count());
+    try testing.expectEqual(plain.get("commands").?.array.items.len, inner.get("commands").?.array.items.len);
+    try testing.expect(plain.get("results") != null);
+}
+
+fn collectResults(cmd: *const command.Command, seen: *std.EnumSet(payload.Tag)) void {
+    if (cmd.meta.result) |tag| seen.insert(tag);
+    var it = cmd.subcommands.valueIterator();
+    while (it.next()) |child| collectResults(child.*, seen);
+}
+
+test "every --json result is one some command returns" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cli = cli_mod.CLI.init(a, "mere", &.{});
+    var root = command.Command.init(a, .{ .name = "mere", .description = "root" }, unreachableHandler);
+    try main_mod.registerCommands(a, &cli, &root);
+
+    var seen: std.EnumSet(payload.Tag) = .empty;
+    collectResults(&root, &seen);
+    const all: std.EnumSet(payload.Tag) = .full;
+    var it = all.iterator();
+    while (it.next()) |tag| {
+        if (!seen.contains(tag)) {
+            std.debug.print("no command declares the result {s}\n", .{@tagName(tag)});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+/// `data` as its `--json` view, parsed back.
+fn viewOf(data: *const payload.Payload) !std.json.Parsed(std.json.Value) {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try payload.writeJson(arena.allocator(), data, &jw);
+    return std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{ .allocate = .alloc_always });
 }
 
 fn makeArgs(positional: []const []const u8) !types.ParsedArgs {
@@ -1107,6 +1342,21 @@ test "profile list returns every profile, sorted, as a payload and renders it" {
     try testing.expectEqualStrings("scratch: (empty)", capture.lines.items[1]);
     try testing.expectEqualStrings("system [system]: (no current generation, 0 generations)", capture.lines.items[2]);
     try testing.expectEqualStrings("work: root", capture.lines.items[3]);
+
+    var view = try viewOf(&data);
+    defer view.deinit();
+    const listed = view.value.object.get("profiles").?.array.items;
+    try testing.expectEqual(@as(usize, 3), listed.len);
+    const scratch = listed[0].object;
+    try testing.expectEqualStrings("named", scratch.get("kind").?.string);
+    try testing.expectEqualStrings("empty", scratch.get("state").?.string);
+    try testing.expect(scratch.get("generations").? == .null);
+    const system = listed[1].object;
+    try testing.expectEqualStrings("system", system.get("kind").?.string);
+    try testing.expect(system.get("state").? == .null);
+    try testing.expect(system.get("current_generation").? == .null);
+    try testing.expectEqual(@as(i64, 0), system.get("generations").?.integer);
+    try testing.expectEqualStrings("published", listed[2].object.get("state").?.string);
 }
 
 test "search returns matching packages as a payload and renders one line each" {
@@ -1222,6 +1472,19 @@ test "search hits render as one full line, marking local repositories" {
     try testing.expectEqual(@as(usize, 2), capture.result_lines);
     try testing.expectEqualStrings("mere / zlib 1.3.1-2 (x86_64)", capture.lines.items[0]);
     try testing.expectEqualStrings("dev [local] / zlib-dev 1.3.1-10 (aarch64)", capture.lines.items[1]);
+
+    var view = try viewOf(&data);
+    defer view.deinit();
+    const listed = view.value.object.get("hits").?.array.items;
+    try testing.expectEqual(@as(usize, 2), listed.len);
+    const local = listed[1].object;
+    try testing.expectEqualStrings("dev", local.get("repository").?.string);
+    try testing.expect(local.get("local").?.bool);
+    try testing.expectEqualStrings("zlib-dev", local.get("name").?.string);
+    try testing.expectEqualStrings("1.3.1", local.get("version").?.string);
+    try testing.expectEqual(@as(i64, 10), local.get("release").?.integer);
+    try testing.expectEqualStrings("aarch64", local.get("arch").?.string);
+    try testing.expect(!listed[0].object.get("local").?.bool);
 }
 
 test "a real install reports whether system activation was deferred" {
@@ -1270,4 +1533,27 @@ test "a real install reports whether system activation was deferred" {
     try testing.expect(!work_change.plans.activation_deferred);
     const entry = try expectOnlyEntry(work_change, "A", .add);
     try testing.expectEqualStrings("1.0.0", entry.new.?.version);
+
+    var view = try viewOf(&work.payload.?);
+    defer view.deinit();
+    const doc = view.value.object;
+    try testing.expectEqualStrings("work", doc.get("profile").?.string);
+    try testing.expect(!doc.get("dry_run").?.bool);
+    try testing.expect(!doc.get("activation_deferred").?.bool);
+    try testing.expect(!doc.get("incomplete").?.bool);
+    try testing.expect(doc.get("applied_from").? == .null);
+    const plans = doc.get("plans").?.array.items;
+    try testing.expectEqual(@as(usize, 1), plans.len);
+    try testing.expectEqualStrings("work", plans[0].object.get("profile").?.string);
+    const entries = plans[0].object.get("entries").?.array.items;
+    try testing.expectEqual(@as(usize, 1), entries.len);
+    const added = entries[0].object;
+    try testing.expectEqualStrings("A", added.get("name").?.string);
+    try testing.expectEqualStrings("add", added.get("change").?.string);
+    try testing.expect(added.get("old").? == .null);
+    try testing.expect(added.get("requested").?.bool);
+    try testing.expectEqual(@as(usize, 0), added.get("needed_by").?.array.items.len);
+    const new = added.get("new").?.object;
+    try testing.expectEqualStrings("1.0.0", new.get("version").?.string);
+    try testing.expectEqualStrings(entry.new.?.content_hash, new.get("content_hash").?.string);
 }

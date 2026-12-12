@@ -76,6 +76,9 @@ pub const Payload = union(enum) {
     profiles: ?[]ProfileSummary,
     /// `mere install`, `upgrade`, `uninstall` and `profile apply`.
     change: *Change,
+    /// `mere describe`: the description of the command surface, which the
+    /// CLI writes from the registered command tree.
+    surface,
 
     /// Free everything the payload owns. Payloads are allocated with the
     /// allocator passed here.
@@ -90,17 +93,204 @@ pub const Payload = union(enum) {
                 allocator.free(profiles);
             },
             .change => |change| Change.destroy(change, allocator),
+            .surface => {},
         }
         self.* = undefined;
     }
 };
 
-/// Write a payload as the human-readable result of a command.
+/// Which result a command returns, as `CommandMeta.result` names it.
+pub const Tag = std.meta.Tag(Payload);
+
+/// Write a payload as the human-readable result of a command. The CLI writes
+/// `surface` itself.
 pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload) void {
     switch (payload.*) {
         .search_hits => |hits| for (hits) |hit| renderSearchHit(ctx, phase, hit),
         .profiles => |maybe| renderProfiles(ctx, phase, maybe),
         .change => |change| renderChange(ctx, phase, change),
+        .surface => unreachable,
+    }
+}
+
+// JSON views. Under `--json` each payload is written as its view: a plain
+// struct that `std.json` serializes field by field, in declaration order.
+// The view types are the schema: `describe` derives each result's fields
+// from them. Within `json_schema_version`, fields and enum values are only
+// added; removing, renaming or retyping one bumps it.
+
+/// The `schema_version` of every `--json` document.
+pub const json_schema_version: u32 = 1;
+
+/// The view of each payload, written as the document's `result`. `surface`
+/// has none: its result is the `describe` document.
+pub fn View(comptime tag: Tag) type {
+    return switch (tag) {
+        .search_hits => SearchView,
+        .profiles => ProfilesView,
+        .change => ChangeView,
+        .surface => void,
+    };
+}
+
+pub const SearchView = struct {
+    hits: []const Hit,
+
+    pub const Hit = struct {
+        repository: []const u8,
+        /// From a local repository rather than a remote one.
+        local: bool,
+        name: []const u8,
+        version: []const u8,
+        release: u32,
+        arch: []const u8,
+    };
+};
+
+pub const ProfilesView = struct {
+    /// Sorted by name; empty when the root has no profiles directory.
+    profiles: []const Profile,
+
+    pub const Kind = enum { system, named };
+    pub const State = enum { published, empty };
+
+    pub const Profile = struct {
+        name: []const u8,
+        kind: Kind,
+        /// For a named profile; null for the system profile.
+        state: ?State,
+        /// For the system profile; null for a named one, and when it has no
+        /// current generation.
+        current_generation: ?u32,
+        /// For the system profile; null for a named one.
+        generations: ?usize,
+    };
+};
+
+pub const ChangeView = struct {
+    /// The profile the command was asked to change.
+    profile: []const u8,
+    dry_run: bool,
+    /// The system profile's change was, or would be, made in the store only;
+    /// a privileged run activates it.
+    activation_deferred: bool,
+    /// A plan was computed but could not be recorded, so `plans` is missing
+    /// a change the command made.
+    incomplete: bool,
+    /// `mere profile apply`: the file applied.
+    applied_from: ?[]const u8,
+    /// One per profile changed, in the order they were computed.
+    plans: []const Plan,
+
+    pub const Plan = struct {
+        profile: []const u8,
+        /// Packages the change leaves as they are.
+        unchanged: usize,
+        entries: []const Entry,
+    };
+
+    pub const Entry = struct {
+        name: []const u8,
+        change: mere.plan.Change,
+        /// Null for an added package.
+        old: ?Artifact,
+        /// Null for a removed package.
+        new: ?Artifact,
+        /// Asked for by the user, as opposed to needed by another package.
+        requested: bool,
+        /// The packages after the change that depend on this one directly.
+        needed_by: []const []const u8,
+    };
+
+    pub const Artifact = struct {
+        version: []const u8,
+        release: u32,
+        content_hash: []const u8,
+
+        fn of(artifact: ?mere.plan.Artifact) ?Artifact {
+            const source = artifact orelse return null;
+            return .{ .version = source.version, .release = source.release, .content_hash = source.content_hash };
+        }
+    };
+};
+
+/// A failure under `--json`, written as the document's `error`.
+pub const ErrorView = struct {
+    code: mere.errors.Code,
+    class: mere.errors.ExitClass,
+    /// What failed, without the subject and detail.
+    message: []const u8,
+    /// The thing that failed: a path, package, profile or URL.
+    subject: ?[]const u8,
+    detail: ?[]const u8,
+    /// What each layer above the failure was doing, innermost first.
+    frames: []const []const u8,
+    /// The command to run next.
+    hint: ?[]const u8,
+};
+
+/// Write `payload` as its view. Views borrow the payload's strings; the
+/// arrays they need are allocated in `arena`.
+pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.json.Stringify) !void {
+    switch (payload.*) {
+        .search_hits => |hits| {
+            const views = try arena.alloc(SearchView.Hit, hits.len);
+            for (hits, views) |hit, *view| view.* = .{
+                .repository = hit.repo_name,
+                .local = hit.is_local,
+                .name = hit.name,
+                .version = hit.version,
+                .release = hit.release,
+                .arch = hit.arch,
+            };
+            try jw.write(SearchView{ .hits = views });
+        },
+        .profiles => |maybe| {
+            const profiles = maybe orelse &.{};
+            const views = try arena.alloc(ProfilesView.Profile, profiles.len);
+            for (profiles, views) |profile, *view| view.* = switch (profile.state) {
+                .system => |system| .{
+                    .name = profile.name,
+                    .kind = .system,
+                    .state = null,
+                    .current_generation = system.current,
+                    .generations = system.generations,
+                },
+                .published, .empty => .{
+                    .name = profile.name,
+                    .kind = .named,
+                    .state = if (profile.state == .published) ProfilesView.State.published else ProfilesView.State.empty,
+                    .current_generation = null,
+                    .generations = null,
+                },
+            };
+            try jw.write(ProfilesView{ .profiles = views });
+        },
+        .change => |change| {
+            const recorded = change.plans.plans.items;
+            const plans = try arena.alloc(ChangeView.Plan, recorded.len);
+            for (recorded, plans) |source, *plan| {
+                const entries = try arena.alloc(ChangeView.Entry, source.entries.len);
+                for (source.entries, entries) |entry, *view| view.* = .{
+                    .name = entry.name,
+                    .change = entry.change,
+                    .old = ChangeView.Artifact.of(entry.old),
+                    .new = ChangeView.Artifact.of(entry.new),
+                    .requested = entry.requested,
+                    .needed_by = entry.needed_by,
+                };
+                plan.* = .{ .profile = source.profile, .unchanged = source.unchanged, .entries = entries };
+            }
+            try jw.write(ChangeView{
+                .profile = change.profile,
+                .dry_run = change.dry_run,
+                .activation_deferred = change.plans.activation_deferred,
+                .incomplete = change.plans.incomplete,
+                .applied_from = change.applied_from,
+                .plans = plans,
+            });
+        },
+        .surface => unreachable,
     }
 }
 

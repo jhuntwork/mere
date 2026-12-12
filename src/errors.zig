@@ -82,6 +82,8 @@ pub const Code = enum {
     failed,
     internal,
     invalid_input,
+    /// `--json` was given to a command that has no machine-readable result.
+    json_unsupported,
     package_not_found,
     root_not_initialized,
     no_repositories,
@@ -102,7 +104,7 @@ pub const Code = enum {
     pub fn class(code: Code) ExitClass {
         return switch (code) {
             .failed, .internal => .failed,
-            .invalid_input, .package_not_found => .usage,
+            .invalid_input, .json_unsupported, .package_not_found => .usage,
             .unsatisfiable, .required_by_dependents => .refused,
             .integrity => .trust,
             .network, .store_locked => .transient,
@@ -214,6 +216,7 @@ pub const Code = enum {
             .profile_not_found => std.mem.print(buf, "mere {s}profile list", .{root_flag}) catch null,
             .no_metadata => std.mem.print(buf, "mere {s}sync", .{root_flag}) catch null,
             .signing_key_missing => "mere dev key generate",
+            .json_unsupported => "mere describe (a command with a \"result\" supports --json)",
             .network => "retry; check the network connection and any proxy settings",
             .store_locked => "another mere command holds this root's store lock; retry when it finishes",
             .namespaces_unavailable => "enable unprivileged user namespaces, or run as root",

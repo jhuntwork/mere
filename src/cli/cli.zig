@@ -5,9 +5,11 @@ const payload = @import("payload.zig");
 const parser = @import("parser.zig");
 const help = @import("help.zig");
 const command = @import("command.zig");
+const describe = @import("describe.zig");
 const suggest = @import("suggest.zig");
 const MereError = mere.errors.MereError;
 const path = mere.path;
+const emit = mere.ui.emit;
 
 /// Main CLI coordinator
 pub const CLI = struct {
@@ -20,6 +22,27 @@ pub const CLI = struct {
     /// Where requested help is written. Null means stdout; tests point it at
     /// a buffer to check what a command printed there.
     help_out: ?*std.Io.Writer = null,
+    /// Where results that do not go through the emitter are written: `--json`
+    /// documents and the `describe` document. Null means stdout; `main`
+    /// passes the writer the emitter's results use, and tests a buffer.
+    result_out: ?*std.Io.Writer = null,
+    /// `result_out`, or stdout, for the invocation being executed.
+    out: *std.Io.Writer = undefined,
+    json: JsonState = .{},
+
+    /// What `--json` needs to know about the invocation being executed.
+    const JsonState = struct {
+        enabled: bool = false,
+        /// The document has been written, so nothing more goes to stdout.
+        written: bool = false,
+        /// The command the invocation names, once one has been found.
+        command: ?[]const u8 = null,
+        command_buf: [128]u8 = undefined,
+        /// The last usage error, for the document of an invocation that
+        /// failed before any handler ran.
+        usage: ?[]const u8 = null,
+        usage_buf: [256]u8 = undefined,
+    };
 
     pub fn init(allocator: std.mem.Allocator, program_name: []const u8, global_flags: []const types.Flag) CLI {
         return CLI{
@@ -46,12 +69,54 @@ pub const CLI = struct {
         self.registry.setRoot(cmd);
     }
 
-    /// Execute the CLI with given arguments
+    /// Execute the CLI with given arguments. Under `--json`, stdout gets
+    /// exactly one document, whatever happens.
     pub fn execute(self: *CLI, args: []const []const u8, ctx: *mere.Context) u8 {
+        self.json = .{ .enabled = wantsJson(args) };
+        var stdout_buffer: [4096]u8 = undefined;
+        var stdout_writer = std.Io.File.stdout().writer(path.currentIo(), &stdout_buffer);
+        self.out = self.result_out orelse &stdout_writer.interface;
+        defer ctx.ignore(self.out.flush(), "flushing stdout at exit; a document that could not be written was reported when it was");
+
+        const exit_code = self.run(args, ctx);
+        if (!self.json.enabled or self.json.written) return exit_code;
+
+        // The invocation failed before a handler ran: an unknown command or
+        // flag, a missing argument, or no memory to parse with.
+        const code: mere.errors.Code = switch (exit_code) {
+            2 => .invalid_input,
+            12 => .resources,
+            else => .failed,
+        };
+        const summary = self.json.usage orelse switch (code) {
+            .invalid_input => "invalid input",
+            .resources => "out of memory",
+            else => "failed",
+        };
+        return self.writeJsonFailure(ctx, null, .{ .code = code, .summary = summary }, if (exit_code == 0) 1 else exit_code);
+    }
+
+    /// Whether the invocation asks for `--json`: the flag anywhere before a
+    /// `--`, as global flags may be. It is read before anything else, so that
+    /// a failure to parse the rest is reported as a document too.
+    pub fn wantsJson(args: []const []const u8) bool {
+        for (args) |arg| {
+            if (std.mem.eql(u8, arg, "--")) return false;
+            if (std.mem.eql(u8, arg, "--json")) return true;
+        }
+        return false;
+    }
+
+    fn run(self: *CLI, args: []const []const u8, ctx: *mere.Context) u8 {
         // Handle the case where no arguments are provided - this is a usage error
         if (args.len < 2) {
             self.showRootHelp() catch {};
             return 2; // Usage error
+        }
+
+        // Help and version are text for people.
+        if (self.json.enabled and (self.isVersionRequest(args) or self.isHelpRequest(args))) {
+            return self.refuseJson(ctx, null, "help and --version");
         }
 
         // Check for version request before parsing
@@ -94,6 +159,9 @@ pub const CLI = struct {
             return command.exitCodeForError(err);
         };
         defer inferred_command_path.deinit(self.allocator);
+        if (inferred_command_path.items.len > 0 and self.registry.findCommand(inferred_command_path.items) != null) {
+            self.json.command = joinWords(&self.json.command_buf, inferred_command_path.items);
+        }
 
         var parsed_args = self.parseArgs(parse_args_with_program.items) catch |err| {
             // A flag can only be judged against a command that exists, so an
@@ -121,6 +189,7 @@ pub const CLI = struct {
 
         // Handle case where no command was specified - this is a usage error
         if (parsed_args.command_path.len == 0) {
+            if (self.json.enabled) return self.usageError(ctx, &.{}, null, "missing command", .{});
             self.showRootHelp() catch {};
             return 2; // Usage error
         }
@@ -137,6 +206,7 @@ pub const CLI = struct {
     pub const PrescanResult = struct {
         verbose: bool,
         no_color: bool,
+        json: bool = false,
         root: ?[]const u8,
         filtered_args: []const []const u8,
         allocator: std.mem.Allocator,
@@ -156,6 +226,7 @@ pub const CLI = struct {
     ) MereError!PrescanResult {
         var verbose = false;
         var no_color = false;
+        var json = false;
         var root: ?[]const u8 = null;
         var filtered = std.ArrayList([]const u8).empty;
         defer filtered.deinit(allocator);
@@ -195,6 +266,7 @@ pub const CLI = struct {
                 if (flag.flag_type == .bool) {
                     if (std.mem.eql(u8, flag.name, "verbose")) verbose = true;
                     if (std.mem.eql(u8, flag.name, "no-color")) no_color = true;
+                    if (std.mem.eql(u8, flag.name, "json")) json = true;
                     i += 1;
                     continue;
                 }
@@ -239,6 +311,7 @@ pub const CLI = struct {
         return PrescanResult{
             .verbose = verbose,
             .no_color = no_color,
+            .json = json,
             .root = root,
             .filtered_args = try allocator.dupe([]const u8, filtered.items),
             .allocator = allocator,
@@ -307,9 +380,17 @@ pub const CLI = struct {
     fn executeCommand(self: *CLI, cmd: *const command.Command, args: *const types.ParsedArgs, ctx: *mere.Context) u8 {
         // Check if this command has subcommands but no positional arguments were provided
         if (cmd.subcommands.count() > 0 and args.positional.len == 0 and cmd.meta.args.len == 0) {
+            if (self.json.enabled) return self.usageError(ctx, args.command_path, null, "missing subcommand", .{});
             // This command has subcommands but none was specified - show help and return usage error
             self.showCommandHelp(cmd, args.command_path) catch {};
             return 2; // Usage error
+        }
+
+        // Refused before anything runs, so a command without a result never
+        // does its work and then has nothing to write.
+        if (self.json.enabled and cmd.meta.result == null) {
+            var name_buf: [128]u8 = undefined;
+            return self.refuseJson(ctx, commandPhase(args.command_path), joinCommandPath(&name_buf, args.command_path));
         }
 
         if (cmd.firstMissingArg(args)) |arg| {
@@ -333,43 +414,207 @@ pub const CLI = struct {
             break :blk failure;
         };
 
+        const phase = commandPhase(args.command_path);
+        if (self.json.enabled) return self.finishJson(ctx, cmd, phase, args.command_path, &result);
+
         // A successful command's message is its result and goes to stdout;
         // a failure goes to stderr with everything else.
+        var exit_code = result.exit_code;
+        const had_payload = result.payload != null;
         if (result.payload) |*data| {
             defer data.deinit(ctx.allocator);
             std.debug.assert(result.message == null and result.segments == null);
-            payload.renderHuman(ctx, commandPhase(args.command_path), data);
-        } else if (result.segments) |segments| {
-            if (result.success) {
-                mere.ui.emit.resultSegments(ctx, commandPhase(args.command_path), segments);
+            if (data.* == .surface) {
+                describe.writeSurfaceDocument(ctx.allocator, self.out) catch |err| {
+                    emit.logFmtSeverity(ctx, phase, .err, "error: internal error: cannot write the description ({s})", .{@errorName(err)});
+                    exit_code = 1;
+                };
             } else {
-                mere.ui.emit.logSegmentsSeverity(ctx, commandPhase(args.command_path), .err, segments);
+                payload.renderHuman(ctx, phase, data);
             }
-        } else if (result.message) |msg| {
-            if (result.success) {
-                mere.ui.emit.resultLine(ctx, commandPhase(args.command_path), msg);
-            } else {
+        } else if (result.success) {
+            if (result.segments) |segments| {
+                emit.resultSegments(ctx, phase, segments);
+            } else if (result.message) |msg| {
+                emit.resultLine(ctx, phase, msg);
+            }
+        }
+        if (!result.success) reportFailure(ctx, phase, args.command_path, &result, had_payload);
+        return exit_code;
+    }
+
+    /// A failure's error line and notes, on stderr. A failure that carries a
+    /// payload reported it as its result, so it gets only the notes.
+    fn reportFailure(
+        ctx: *mere.Context,
+        phase: ?mere.ui.Phase,
+        command_path: []const []const u8,
+        result: *const types.CommandResult,
+        had_payload: bool,
+    ) void {
+        if (!had_payload) {
+            if (result.segments) |segments| {
+                emit.logSegmentsSeverity(ctx, phase, .err, segments);
+            } else if (result.message) |msg| {
                 const error_segments = [_]mere.ui.Segment{
                     .{ .text = "error", .kind = .err },
                     .{ .text = ": ", .kind = .normal },
                     .{ .text = msg, .kind = .normal },
                 };
-                mere.ui.emit.logSegmentsSeverity(ctx, commandPhase(args.command_path), .err, &error_segments);
+                emit.logSegmentsSeverity(ctx, phase, .err, &error_segments);
+            } else {
+                // Every failure gets exactly one error line, even from a
+                // handler that reported nothing, so a non-zero exit is never
+                // silent.
+                var name_buf: [128]u8 = undefined;
+                emit.logFmtSeverity(ctx, phase, .err, "error: {s} failed", .{joinCommandPath(&name_buf, command_path)});
             }
-        } else if (!result.success) {
-            // Every failure gets exactly one error line, even from a handler
-            // that reported nothing, so a non-zero exit is never silent.
-            var name_buf: [128]u8 = undefined;
-            const name = joinCommandPath(&name_buf, args.command_path);
-            mere.ui.emit.logFmtSeverity(ctx, commandPhase(args.command_path), .err, "error: {s} failed", .{name});
+        }
+        for (result.notes) |note| {
+            emit.logFmtSeverity(ctx, phase, .err, "  {s}", .{note});
+        }
+    }
+
+    /// Write a command's outcome as the `--json` document. stderr gets what
+    /// it gets without `--json`, except the result.
+    fn finishJson(
+        self: *CLI,
+        ctx: *mere.Context,
+        cmd: *const command.Command,
+        phase: ?mere.ui.Phase,
+        command_path: []const []const u8,
+        result: *types.CommandResult,
+    ) u8 {
+        const had_payload = result.payload != null;
+        defer if (result.payload) |*data| data.deinit(ctx.allocator);
+
+        if (result.success) {
+            if (result.payload) |*data| {
+                if (std.meta.activeTag(data.*) == cmd.meta.result.?) return self.writeJsonResult(ctx, phase, data);
+            }
+            // Never an empty document: a command that names a result and
+            // returns none, or another, is a bug.
+            const summary = "the command did not return the result it declares";
+            emit.logFmtSeverity(ctx, phase, .err, "error: internal error: {s}", .{summary});
+            return self.writeJsonFailure(ctx, phase, .{ .code = .internal, .summary = summary }, mere.errors.Code.internal.class().exitCode());
         }
 
-        if (!result.success) {
-            for (result.notes) |note| {
-                mere.ui.emit.logFmtSeverity(ctx, commandPhase(args.command_path), .err, "  {s}", .{note});
-            }
+        reportFailure(ctx, phase, command_path, result, had_payload);
+        const failure = result.failure orelse types.Failure{
+            .code = .failed,
+            .summary = result.message orelse
+                (if (result.segments) |segments| segmentText(ctx, segments) else null) orelse
+                "the command failed",
+        };
+        return self.writeJsonFailure(ctx, phase, failure, result.exit_code);
+    }
+
+    /// Write `{"ok": true, "result": ...}` and return the exit status.
+    fn writeJsonResult(self: *CLI, ctx: *mere.Context, phase: ?mere.ui.Phase, data: *const payload.Payload) u8 {
+        var arena: std.heap.ArenaAllocator = .init(ctx.allocator);
+        defer arena.deinit();
+        var doc: std.Io.Writer.Allocating = .init(ctx.allocator);
+        defer doc.deinit();
+        renderResultDocument(arena.allocator(), &doc.writer, self.json.command, data) catch |err| {
+            // Nothing has reached stdout, and nothing will.
+            self.json.written = true;
+            emit.logFmtSeverity(ctx, phase, .err, "error: cannot write the result as JSON ({s})", .{@errorName(err)});
+            return 1;
+        };
+        return self.writeJsonDocument(ctx, phase, doc.written(), 0);
+    }
+
+    /// Write `{"ok": false, "error": ...}` and return the exit status.
+    fn writeJsonFailure(self: *CLI, ctx: *mere.Context, phase: ?mere.ui.Phase, failure: types.Failure, exit_code: u8) u8 {
+        var doc: std.Io.Writer.Allocating = .init(ctx.allocator);
+        defer doc.deinit();
+        const view: payload.ErrorView = .{
+            .code = failure.code,
+            // A handler's own failure has no code, so its exit status says
+            // what kind of failure it was.
+            .class = std.enums.fromInt(mere.errors.ExitClass, exit_code) orelse failure.code.class(),
+            .message = failure.summary,
+            .subject = failure.subject,
+            .detail = failure.detail,
+            .frames = failure.frames,
+            .hint = failure.hint,
+        };
+        renderFailureDocument(&doc.writer, self.json.command, exit_code, view) catch |err| {
+            self.json.written = true;
+            emit.logFmtSeverity(ctx, phase, .err, "error: cannot write the failure as JSON ({s})", .{@errorName(err)});
+            return 1;
+        };
+        return self.writeJsonDocument(ctx, phase, doc.written(), exit_code);
+    }
+
+    fn writeJsonDocument(self: *CLI, ctx: *mere.Context, phase: ?mere.ui.Phase, bytes: []const u8, exit_code: u8) u8 {
+        self.json.written = true;
+        self.out.writeAll(bytes) catch |err| {
+            emit.logFmtSeverity(ctx, phase, .err, "error: cannot write to stdout ({s})", .{@errorName(err)});
+            return 1;
+        };
+        self.out.flush() catch |err| {
+            emit.logFmtSeverity(ctx, phase, .err, "error: cannot write to stdout ({s})", .{@errorName(err)});
+            return 1;
+        };
+        return exit_code;
+    }
+
+    fn renderResultDocument(arena: std.mem.Allocator, out: *std.Io.Writer, command_name: ?[]const u8, data: *const payload.Payload) !void {
+        var jw: std.json.Stringify = .{ .writer = out };
+        try jw.beginObject();
+        try jw.objectField("schema_version");
+        try jw.write(payload.json_schema_version);
+        try jw.objectField("ok");
+        try jw.write(true);
+        try jw.objectField("command");
+        try jw.write(command_name);
+        try jw.objectField("result");
+        if (data.* == .surface) {
+            try describe.writeSurface(arena, &jw);
+        } else {
+            try payload.writeJson(arena, data, &jw);
         }
-        return result.exit_code;
+        try jw.endObject();
+        try out.writeByte('\n');
+    }
+
+    fn renderFailureDocument(out: *std.Io.Writer, command_name: ?[]const u8, exit_code: u8, view: payload.ErrorView) !void {
+        var jw: std.json.Stringify = .{ .writer = out };
+        try jw.beginObject();
+        try jw.objectField("schema_version");
+        try jw.write(payload.json_schema_version);
+        try jw.objectField("ok");
+        try jw.write(false);
+        try jw.objectField("command");
+        try jw.write(command_name);
+        try jw.objectField("exit");
+        try jw.write(exit_code);
+        try jw.objectField("error");
+        try jw.write(view);
+        try jw.endObject();
+        try out.writeByte('\n');
+    }
+
+    /// Refuse `--json` for what has no machine-readable result: exit 2, the
+    /// error on stderr, and the document on stdout.
+    fn refuseJson(self: *CLI, ctx: *mere.Context, phase: ?mere.ui.Phase, what: []const u8) u8 {
+        var summary_buf: [192]u8 = undefined;
+        const summary = std.mem.print(&summary_buf, "--json is not supported by {s}", .{what}) catch "--json is not supported here";
+        const code: mere.errors.Code = .json_unsupported;
+        var hint_buf: [128]u8 = undefined;
+        const hint = code.hint(&hint_buf, "");
+        emit.logFmtSeverity(ctx, phase, .err, "error: {s}", .{summary});
+        if (hint) |text| emit.logFmtSeverity(ctx, phase, .err, "  fix: {s}", .{text});
+        return self.writeJsonFailure(ctx, phase, .{ .code = code, .summary = summary, .hint = hint }, code.class().exitCode());
+    }
+
+    /// The text of a handler's failure segments, in the diagnostic arena.
+    fn segmentText(ctx: *mere.Context, segments: []const mere.ui.Segment) ?[]const u8 {
+        var text: std.ArrayList(u8) = .empty;
+        const arena = ctx.getDiagArena();
+        for (segments) |segment| text.appendSlice(arena, segment.text) catch return null;
+        return text.items;
     }
 
     /// Report a usage error on stderr: what was wrong, the nearest valid
@@ -385,6 +630,11 @@ pub const CLI = struct {
     ) u8 {
         const phase = commandPhase(command_path);
         mere.ui.emit.logFmtSeverity(ctx, phase, .err, "error: " ++ fmt, fmt_args);
+        if (self.json.enabled) {
+            const printed = std.mem.print(&self.json.usage_buf, fmt, fmt_args);
+            ctx.ignore(printed, "keeping a usage error for the --json document, which then says only \"invalid input\"");
+            if (printed) |text| self.json.usage = text else |_| {}
+        }
         if (suggestion) |s| {
             mere.ui.emit.logFmtSeverity(ctx, phase, .err, "did you mean '{s}'?", .{s});
         }
@@ -784,6 +1034,16 @@ pub const CLI = struct {
             }
         }
         return null;
+    }
+
+    /// `words` joined with spaces in `buf`, or null if they do not fit.
+    fn joinWords(buf: []u8, words: []const []const u8) ?[]const u8 {
+        var writer = std.Io.Writer.fixed(buf);
+        for (words, 0..) |word, i| {
+            if (i > 0) writer.writeByte(' ') catch return null;
+            writer.writeAll(word) catch return null;
+        }
+        return writer.buffered();
     }
 
     fn joinCommandPath(buf: []u8, command_path: []const []const u8) []const u8 {

@@ -3,6 +3,7 @@ const mere = @import("mere");
 const types = @import("types.zig");
 const MereError = mere.errors.MereError;
 const help = @import("help.zig");
+const payload = @import("payload.zig");
 
 pub const build_zon = @import("build_zon");
 pub const user_agent: [*:0]const u8 = "mere/" ++ build_zon.version;
@@ -16,6 +17,9 @@ pub const CommandMeta = struct {
     hidden: bool = false,
     group: ?[]const u8 = null,
     order: u8 = 50,
+    /// The payload a successful run returns. A command with one supports
+    /// `--json`; one without refuses it.
+    result: ?payload.Tag = null,
 };
 
 /// Command handler function type

@@ -51,6 +51,7 @@ fn profileCreationSegments(
 const list_meta = command.CommandMeta{
     .name = "list",
     .description = "List all profiles",
+    .result = .profiles,
 };
 
 /// Packages subcommand metadata
@@ -105,6 +106,7 @@ const delete_meta = command.CommandMeta{
 const apply_meta = command.CommandMeta{
     .name = "apply",
     .description = "Apply a profile.kdl to a profile",
+    .result = .change,
     .args = &[_]types.Arg{
         .{
             .name = "file",

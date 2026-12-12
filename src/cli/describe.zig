@@ -4,7 +4,8 @@
 //! runtime rather than rely on being told about it out of band, and being told
 //! is exactly what goes stale (see "Current conformance" in the spec's
 //! Consumers and the Interface Contract). Everything emitted here is already
-//! declared in `CommandMeta` and `types.Flag`; this walks it and writes it out.
+//! declared in `CommandMeta`, `types.Flag`, the `--json` view types and the
+//! error codes; this walks them and writes them out.
 //!
 //! JSON rather than KDL, even though KDL is what mere reads: mere has a KDL
 //! parser and no KDL writer, and this output exists to be parsed by arbitrary
@@ -17,8 +18,8 @@
 const std = @import("std");
 const types = @import("types.zig");
 const command = @import("command.zig");
+const payload = @import("payload.zig");
 const mere = @import("mere");
-const pathmod = mere.path;
 
 /// Bump when the shape of this document changes in a way that would break a
 /// consumer parsing it. Additive fields do not require a bump.
@@ -35,7 +36,7 @@ const emitted_flag_fields = [_][]const u8{
     "name", "short", "description", "flag_type", "value_name", "value_optional", "required", "default_value",
 };
 const emitted_arg_fields = [_][]const u8{ "name", "description", "required" };
-const emitted_command_fields = [_][]const u8{ "name", "description", "args", "flags", "group" };
+const emitted_command_fields = [_][]const u8{ "name", "description", "args", "flags", "group", "result" };
 // Read by describe but deliberately absent from the output: `hidden` selects
 // what to emit, and `order` only affects how help lays commands out.
 const internal_command_fields = [_][]const u8{ "hidden", "order" };
@@ -63,7 +64,7 @@ fn assertAllFieldsAccountedFor(
 
 /// Stated explicitly rather than inferred: writeCommand and writeSubcommands
 /// are mutually recursive, and inferred error sets cannot resolve a cycle.
-pub const DescribeError = std.Io.Writer.Error || error{ OutOfMemory, NoSpaceLeft };
+pub const DescribeError = std.Io.Writer.Error || error{OutOfMemory};
 
 /// The surface being described. Held module-level and set once during CLI
 /// setup, following the same pattern as `path.setRuntimeIo`: a command handler
@@ -89,19 +90,14 @@ const describe_meta = command.CommandMeta{
     .order = 200,
     .name = "describe",
     .description = "Print a machine-readable description of the command surface",
+    .result = .surface,
 };
 
 fn handleDescribe(ctx: *mere.Context, args: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
+    _ = ctx;
     _ = args;
-    const s = surface orelse return mere.errors.MereError.Internal;
-
-    var stdout_buffer: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(pathmod.currentIo(), &stdout_buffer);
-    writeDocument(ctx.allocator, &stdout_writer.interface, s.program_name, s.global_flags, s.root) catch {
-        return mere.errors.MereError.Internal;
-    };
-    stdout_writer.interface.flush() catch return mere.errors.MereError.Internal;
-    return types.CommandResult{ .success = true };
+    if (surface == null) return mere.errors.MereError.Internal;
+    return .{ .payload = .surface };
 }
 
 pub fn createCommand(allocator: std.mem.Allocator) !*command.Command {
@@ -110,6 +106,22 @@ pub fn createCommand(allocator: std.mem.Allocator) !*command.Command {
     return cmd;
 }
 
+/// Write the registered surface as a value in `jw`, which is how `--json`
+/// carries it as a document's result.
+pub fn writeSurface(allocator: std.mem.Allocator, jw: *std.json.Stringify) (DescribeError || error{NoSurface})!void {
+    const s = surface orelse return error.NoSurface;
+    try writeValue(allocator, jw, s.program_name, s.global_flags, s.root);
+}
+
+/// Write the registered surface as a document of its own, as `describe`
+/// does without `--json`.
+pub fn writeSurfaceDocument(allocator: std.mem.Allocator, out: *std.Io.Writer) (DescribeError || error{NoSurface})!void {
+    const s = surface orelse return error.NoSurface;
+    try writeDocument(allocator, out, s.program_name, s.global_flags, s.root);
+}
+
+/// Write the description as a document of its own, indented, with a final
+/// newline.
 pub fn writeDocument(
     allocator: std.mem.Allocator,
     out: *std.Io.Writer,
@@ -117,62 +129,80 @@ pub fn writeDocument(
     global_flags: []const types.Flag,
     root: ?*const command.Command,
 ) DescribeError!void {
-    try out.writeAll("{\n");
-    try out.print("  \"schema_version\": {d},\n", .{SCHEMA_VERSION});
-    try writeStringField(out, "  ", "program", program_name, true);
-    try writeStringField(out, "  ", "version", command.build_zon.version, true);
+    var jw: std.json.Stringify = .{ .writer = out, .options = .{ .whitespace = .indent_2 } };
+    try writeValue(allocator, &jw, program_name, global_flags, root);
+    try out.writeByte('\n');
+}
 
-    try out.writeAll("  \"global_flags\": ");
-    try writeFlags(out, "  ", global_flags);
-    try out.writeAll(",\n");
+fn writeValue(
+    allocator: std.mem.Allocator,
+    jw: *std.json.Stringify,
+    program_name: []const u8,
+    global_flags: []const types.Flag,
+    root: ?*const command.Command,
+) DescribeError!void {
+    try jw.beginObject();
+    try jw.objectField("schema_version");
+    try jw.write(SCHEMA_VERSION);
+    try jw.objectField("program");
+    try jw.write(program_name);
+    try jw.objectField("version");
+    try jw.write(command.build_zon.version);
 
-    try out.writeAll("  \"commands\": ");
+    try jw.objectField("global_flags");
+    try writeFlags(jw, global_flags);
+
+    try jw.objectField("commands");
     if (root) |r| {
-        try writeSubcommands(allocator, out, "  ", r);
+        try writeSubcommands(allocator, jw, r);
     } else {
-        try out.writeAll("[]");
+        try jw.beginArray();
+        try jw.endArray();
     }
-    try out.writeAll("\n}\n");
+
+    try jw.objectField("results");
+    try writeResults(jw);
+    try jw.objectField("errors");
+    try writeErrors(jw);
+    try jw.endObject();
 }
 
 fn writeCommand(
     allocator: std.mem.Allocator,
-    out: *std.Io.Writer,
-    indent: []const u8,
+    jw: *std.json.Stringify,
     cmd: *const command.Command,
 ) DescribeError!void {
-    var child_indent_buf: [64]u8 = undefined;
-    const inner = try std.mem.print(&child_indent_buf, "{s}  ", .{indent});
-
-    try out.print("{{\n", .{});
-    try writeStringField(out, inner, "name", cmd.meta.name, true);
-    try writeStringField(out, inner, "description", cmd.meta.description, true);
+    try jw.beginObject();
+    try jw.objectField("name");
+    try jw.write(cmd.meta.name);
+    try jw.objectField("description");
+    try jw.write(cmd.meta.description);
     if (cmd.meta.group) |g| {
-        try writeStringField(out, inner, "group", g, true);
+        try jw.objectField("group");
+        try jw.write(g);
+    }
+    if (cmd.meta.result) |result| {
+        try jw.objectField("result");
+        try jw.write(result);
     }
 
-    try out.print("{s}\"args\": ", .{inner});
-    try writeArgs(out, inner, cmd.meta.args);
-    try out.writeAll(",\n");
-
-    try out.print("{s}\"flags\": ", .{inner});
-    try writeFlags(out, inner, cmd.meta.flags);
+    try jw.objectField("args");
+    try writeArgs(jw, cmd.meta.args);
+    try jw.objectField("flags");
+    try writeFlags(jw, cmd.meta.flags);
 
     if (cmd.subcommands.count() > 0) {
-        try out.writeAll(",\n");
-        try out.print("{s}\"commands\": ", .{inner});
-        try writeSubcommands(allocator, out, inner, cmd);
+        try jw.objectField("commands");
+        try writeSubcommands(allocator, jw, cmd);
     }
-
-    try out.print("\n{s}}}", .{indent});
+    try jw.endObject();
 }
 
 /// Emit a command's subcommands as a JSON array, sorted by name. Hidden
 /// commands are omitted, matching what `--help` shows.
 fn writeSubcommands(
     allocator: std.mem.Allocator,
-    out: *std.Io.Writer,
-    indent: []const u8,
+    jw: *std.json.Stringify,
     parent: *const command.Command,
 ) DescribeError!void {
     var names: std.ArrayList([]const u8) = .empty;
@@ -190,123 +220,144 @@ fn writeSubcommands(
         }
     }.lessThan);
 
-    if (names.items.len == 0) {
-        try out.writeAll("[]");
-        return;
+    try jw.beginArray();
+    for (names.items) |name| {
+        try writeCommand(allocator, jw, parent.subcommands.get(name).?);
     }
-
-    var child_indent_buf: [64]u8 = undefined;
-    const inner = try std.mem.print(&child_indent_buf, "{s}  ", .{indent});
-
-    try out.writeAll("[\n");
-    for (names.items, 0..) |name, i| {
-        const child = parent.subcommands.get(name).?;
-        try out.writeAll(inner);
-        try writeCommand(allocator, out, inner, child);
-        if (i + 1 < names.items.len) try out.writeAll(",");
-        try out.writeAll("\n");
-    }
-    try out.print("{s}]", .{indent});
+    try jw.endArray();
 }
 
-fn writeArgs(out: *std.Io.Writer, indent: []const u8, args: []const types.Arg) DescribeError!void {
-    if (args.len == 0) {
-        try out.writeAll("[]");
-        return;
+fn writeArgs(jw: *std.json.Stringify, args: []const types.Arg) DescribeError!void {
+    try jw.beginArray();
+    for (args) |arg| {
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(arg.name);
+        try jw.objectField("description");
+        try jw.write(arg.description);
+        try jw.objectField("required");
+        try jw.write(arg.required);
+        try jw.endObject();
     }
-
-    var child_indent_buf: [64]u8 = undefined;
-    const inner = try std.mem.print(&child_indent_buf, "{s}  ", .{indent});
-    var field_indent_buf: [64]u8 = undefined;
-    const field = try std.mem.print(&field_indent_buf, "{s}  ", .{inner});
-
-    try out.writeAll("[\n");
-    for (args, 0..) |arg, i| {
-        try out.print("{s}{{\n", .{inner});
-        try writeStringField(out, field, "name", arg.name, true);
-        try writeStringField(out, field, "description", arg.description, true);
-        try out.print("{s}\"required\": {s}\n", .{ field, boolText(arg.required) });
-        try out.print("{s}}}", .{inner});
-        if (i + 1 < args.len) try out.writeAll(",");
-        try out.writeAll("\n");
-    }
-    try out.print("{s}]", .{indent});
+    try jw.endArray();
 }
 
-fn writeFlags(out: *std.Io.Writer, indent: []const u8, flags: []const types.Flag) DescribeError!void {
-    if (flags.len == 0) {
-        try out.writeAll("[]");
-        return;
-    }
-
-    var child_indent_buf: [64]u8 = undefined;
-    const inner = try std.mem.print(&child_indent_buf, "{s}  ", .{indent});
-    var field_indent_buf: [64]u8 = undefined;
-    const field = try std.mem.print(&field_indent_buf, "{s}  ", .{inner});
-
-    try out.writeAll("[\n");
-    for (flags, 0..) |flag, i| {
-        try out.print("{s}{{\n", .{inner});
-        try writeStringField(out, field, "name", flag.name, true);
+fn writeFlags(jw: *std.json.Stringify, flags: []const types.Flag) DescribeError!void {
+    try jw.beginArray();
+    for (flags) |flag| {
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(flag.name);
         if (flag.short) |s| {
-            try out.print("{s}\"short\": \"", .{field});
-            try writeEscaped(out, &[_]u8{s});
-            try out.writeAll("\",\n");
+            try jw.objectField("short");
+            try jw.write(&[_]u8{s});
         }
-        try writeStringField(out, field, "description", flag.description, true);
-        try writeStringField(out, field, "type", @tagName(flag.flag_type), true);
+        try jw.objectField("description");
+        try jw.write(flag.description);
+        try jw.objectField("type");
+        try jw.write(flag.flag_type);
         if (flag.value_name) |v| {
-            try writeStringField(out, field, "value_name", v, true);
+            try jw.objectField("value_name");
+            try jw.write(v);
         }
         if (flag.default_value) |d| {
-            try writeStringField(out, field, "default", d, true);
+            try jw.objectField("default");
+            try jw.write(d);
         }
-        try out.print("{s}\"value_optional\": {s},\n", .{ field, boolText(flag.value_optional) });
-        try out.print("{s}\"required\": {s}\n", .{ field, boolText(flag.required) });
-        try out.print("{s}}}", .{inner});
-        if (i + 1 < flags.len) try out.writeAll(",");
-        try out.writeAll("\n");
+        try jw.objectField("value_optional");
+        try jw.write(flag.value_optional);
+        try jw.objectField("required");
+        try jw.write(flag.required);
+        try jw.endObject();
     }
-    try out.print("{s}]", .{indent});
+    try jw.endArray();
 }
 
-fn boolText(v: bool) []const u8 {
-    return if (v) "true" else "false";
-}
-
-fn writeStringField(
-    out: *std.Io.Writer,
-    indent: []const u8,
-    key: []const u8,
-    value: []const u8,
-    trailing_comma: bool,
-) DescribeError!void {
-    try out.print("{s}\"{s}\": \"", .{ indent, key });
-    try writeEscaped(out, value);
-    try out.writeAll(if (trailing_comma) "\",\n" else "\"\n");
-}
-
-/// Escape per RFC 8259. Descriptions are developer-authored rather than
-/// untrusted, but emitting invalid JSON because a description gained a quote is
-/// a silly way to break every consumer at once.
-fn writeEscaped(out: *std.Io.Writer, s: []const u8) DescribeError!void {
-    for (s) |c| {
-        switch (c) {
-            '"' => try out.writeAll("\\\""),
-            '\\' => try out.writeAll("\\\\"),
-            '\n' => try out.writeAll("\\n"),
-            '\r' => try out.writeAll("\\r"),
-            '\t' => try out.writeAll("\\t"),
-            0x08 => try out.writeAll("\\b"),
-            0x0c => try out.writeAll("\\f"),
-            else => {
-                if (c < 0x20) {
-                    try out.print("\\u{x:0>4}", .{c});
-                } else {
-                    try out.writeByte(c);
-                }
-            },
+/// The fields of each `--json` result, keyed by the name a command's
+/// `result` gives, derived from the view types so they cannot drift from
+/// what is written. `surface` is this document itself.
+fn writeResults(jw: *std.json.Stringify) DescribeError!void {
+    try jw.beginObject();
+    inline for (@typeInfo(payload.Tag).@"enum".field_names) |name| {
+        try jw.objectField(name);
+        const View = payload.View(@field(payload.Tag, name));
+        if (View == void) {
+            try jw.write("object");
+        } else {
+            try writeType(jw, View);
         }
+    }
+    try jw.endObject();
+}
+
+/// A `--json` failure's fields, every code with its class, and every class
+/// with its exit status.
+fn writeErrors(jw: *std.json.Stringify) DescribeError!void {
+    try jw.beginObject();
+    try jw.objectField("fields");
+    try writeType(jw, payload.ErrorView);
+    try jw.objectField("codes");
+    try jw.beginObject();
+    inline for (@typeInfo(mere.errors.Code).@"enum".field_names) |name| {
+        try jw.objectField(name);
+        try jw.write(@field(mere.errors.Code, name).class());
+    }
+    try jw.endObject();
+    try jw.objectField("classes");
+    try jw.beginObject();
+    inline for (@typeInfo(mere.errors.ExitClass).@"enum".field_names) |name| {
+        try jw.objectField(name);
+        try jw.write(@field(mere.errors.ExitClass, name).exitCode());
+    }
+    try jw.endObject();
+    try jw.endObject();
+}
+
+/// Name a view type: "string", "integer" or "boolean"; `{"enum": [names]}`;
+/// `{"nullable": type}`; `{"array": type}`; or `{"object": {field: type}}`
+/// with fields in the order they are written. A view field of any other type
+/// fails the build here, so every result `describe` lists can be named.
+fn writeType(jw: *std.json.Stringify, comptime T: type) DescribeError!void {
+    switch (@typeInfo(T)) {
+        .bool => try jw.write("boolean"),
+        .int => try jw.write("integer"),
+        .@"enum" => |info| {
+            try jw.beginObject();
+            try jw.objectField("enum");
+            try jw.beginArray();
+            inline for (info.field_names) |name| try jw.write(name);
+            try jw.endArray();
+            try jw.endObject();
+        },
+        .optional => |info| {
+            try jw.beginObject();
+            try jw.objectField("nullable");
+            try writeType(jw, info.child);
+            try jw.endObject();
+        },
+        .pointer => |info| {
+            if (info.size != .slice) @compileError("a --json view cannot hold the pointer type " ++ @typeName(T));
+            if (info.child == u8) {
+                try jw.write("string");
+            } else {
+                try jw.beginObject();
+                try jw.objectField("array");
+                try writeType(jw, info.child);
+                try jw.endObject();
+            }
+        },
+        .@"struct" => |info| {
+            try jw.beginObject();
+            try jw.objectField("object");
+            try jw.beginObject();
+            inline for (info.field_names, info.field_types) |name, field_type| {
+                try jw.objectField(name);
+                try writeType(jw, field_type);
+            }
+            try jw.endObject();
+            try jw.endObject();
+        },
+        else => @compileError("`mere describe` cannot name the type " ++ @typeName(T) ++ " in a --json view"),
     }
 }
 
@@ -349,6 +400,7 @@ test "describe emits parseable JSON carrying the declared surface" {
             .description = "Reinstall even if present",
             .flag_type = .bool,
         }},
+        .result = .change,
     }, noopHandler);
     defer child.deinit();
     try root.addSubcommand(&child);
@@ -376,6 +428,7 @@ test "describe emits parseable JSON carrying the declared surface" {
     const gf = obj.get("global_flags").?.array;
     try testing.expectEqual(@as(usize, 1), gf.items.len);
     try testing.expectEqualStrings("root", gf.items[0].object.get("name").?.string);
+    try testing.expectEqualStrings("r", gf.items[0].object.get("short").?.string);
     try testing.expectEqualStrings("string", gf.items[0].object.get("type").?.string);
     try testing.expectEqualStrings("PATH", gf.items[0].object.get("value_name").?.string);
 
@@ -384,8 +437,44 @@ test "describe emits parseable JSON carrying the declared surface" {
     const install = cmds.items[0].object;
     try testing.expectEqualStrings("install", install.get("name").?.string);
     try testing.expectEqualStrings("Package Management", install.get("group").?.string);
+    try testing.expectEqualStrings("change", install.get("result").?.string);
     try testing.expectEqualStrings("package", install.get("args").?.array.items[0].object.get("name").?.string);
     try testing.expectEqualStrings("bool", install.get("flags").?.array.items[0].object.get("type").?.string);
+}
+
+test "describe names every result's fields and every error code's class" {
+    const allocator = testing.allocator;
+    const out = try renderToBuffer(allocator, &.{}, null);
+    defer allocator.free(out);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, out, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+
+    const results = obj.get("results").?.object;
+    try testing.expectEqual(@typeInfo(payload.Tag).@"enum".field_names.len, results.count());
+    try testing.expectEqualStrings("object", results.get("surface").?.string);
+    // search_hits: {"object": {"hits": {"array": {"object": {...}}}}}
+    const hit = results.get("search_hits").?.object.get("object").?.object
+        .get("hits").?.object.get("array").?.object.get("object").?.object;
+    try testing.expectEqualStrings("string", hit.get("repository").?.string);
+    try testing.expectEqualStrings("boolean", hit.get("local").?.string);
+    try testing.expectEqualStrings("integer", hit.get("release").?.string);
+    // Field order is the order they are written in.
+    try testing.expectEqualStrings("repository", hit.keys()[0]);
+    const profile = results.get("profiles").?.object.get("object").?.object
+        .get("profiles").?.object.get("array").?.object.get("object").?.object;
+    const state = profile.get("state").?.object.get("nullable").?.object.get("enum").?.array;
+    try testing.expectEqualStrings("published", state.items[0].string);
+    try testing.expectEqualStrings("empty", state.items[1].string);
+
+    const errors = obj.get("errors").?.object;
+    const codes = errors.get("codes").?.object;
+    try testing.expectEqual(@typeInfo(mere.errors.Code).@"enum".field_names.len, codes.count());
+    try testing.expectEqualStrings("refused", codes.get("unsatisfiable").?.string);
+    try testing.expectEqualStrings("usage", codes.get("json_unsupported").?.string);
+    try testing.expectEqual(@as(i64, 5), errors.get("classes").?.object.get("transient").?.integer);
+    const fields = errors.get("fields").?.object.get("object").?.object;
+    try testing.expectEqualStrings("string", fields.get("hint").?.object.get("nullable").?.string);
 }
 
 // Subcommands live in a StringHashMap, whose iteration order is not defined. A

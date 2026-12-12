@@ -12,6 +12,7 @@ const uninstall_meta = command.CommandMeta{
     .order = 40,
     .name = "uninstall",
     .description = "Uninstall one or more packages from a profile",
+    .result = .change,
     .args = &[_]types.Arg{
         .{
             .name = "package",

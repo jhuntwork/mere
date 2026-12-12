@@ -35,6 +35,12 @@ const global_flags = [_]types.Flag{
         .flag_type = .bool,
     },
     .{
+        .name = "json",
+        .short = null,
+        .description = "Write the result, or the failure, as one JSON document on stdout",
+        .flag_type = .bool,
+    },
+    .{
         .name = "version",
         .short = null,
         .description = "Show version information",
@@ -113,7 +119,13 @@ pub fn main(init: std.process.Init) !void {
     });
     defer ui_emitter.deinit();
     ui_emitter.setResultWriter(&stdout_writer, stdout_tty and color_allowed);
+    // Under --json the document is the result, so the human one, such as
+    // a plan printed before the work, is not written anywhere.
+    var discard_buf: [256]u8 = undefined;
+    var discarding: std.Io.Writer.Discarding = .init(&discard_buf);
+    if (cli.CLI.wantsJson(args)) ui_emitter.setResultWriter(&discarding.writer, false);
     ctx.setEmitter(&ui_emitter.emitter);
+    cli_system.result_out = &stdout_writer.interface;
 
     // Create the root command
     const root_meta = command.CommandMeta{
@@ -141,7 +153,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// Register all commands with the CLI system
-fn registerCommands(allocator: std.mem.Allocator, cli_system: *cli.CLI, root_command: *command.Command) !void {
+pub fn registerCommands(allocator: std.mem.Allocator, cli_system: *cli.CLI, root_command: *command.Command) !void {
     // Create install command
     const install_command = try install.createCommand(allocator);
     try cli_system.registerCommand(install_command);

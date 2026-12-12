@@ -10,6 +10,7 @@ const search_meta = command.CommandMeta{
     .order = 20,
     .name = "search",
     .description = "Search for packages by name across all configured repositories",
+    .result = .search_hits,
     .args = &[_]types.Arg{
         .{
             .name = "term",
