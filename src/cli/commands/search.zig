@@ -4,8 +4,6 @@ const types = @import("../types.zig");
 const command = @import("../command.zig");
 const sync_options = @import("../sync_options.zig");
 const MereError = mere.errors.MereError;
-const ui = mere.ui;
-const emit = ui.emit;
 
 const search_meta = command.CommandMeta{
     .group = "Package Management",
@@ -33,7 +31,7 @@ const search_meta = command.CommandMeta{
     },
 };
 
-fn handleSearch(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {
+pub fn handleSearch(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {
     if (args.positional.len < 1) {
         return MereError.MissingArgument;
     }
@@ -49,56 +47,20 @@ fn handleSearch(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
     var results = mere.search.searchPackagesWithPolicy(ctx, term, client, sync_policy) catch |err| {
         return try command.errorResult(ctx, err, null);
     };
-    defer {
-        for (results.items) |*r| r.deinit(ctx.allocator);
-        results.deinit(ctx.allocator);
-    }
-
     if (results.items.len == 0) {
+        results.deinit(ctx.allocator);
         return types.CommandResult{
             .success = false,
             .exit_code = 1,
             .message = try ctx.allocator.print("no packages found matching '{s}'", .{term}),
         };
     }
-
-    for (results.items) |r| {
-        var release_buf: [32]u8 = undefined;
-        const release_text = std.mem.print(&release_buf, "{d}", .{r.release}) catch continue;
-        if (r.is_local) {
-            const segments = [_]ui.Segment{
-                .{ .text = r.repo_name, .kind = .label },
-                .{ .text = " ", .kind = .normal },
-                .{ .text = "[local]", .kind = .label },
-                .{ .text = " / ", .kind = .normal },
-                .{ .text = r.name, .kind = .detail },
-                .{ .text = " ", .kind = .normal },
-                .{ .text = r.version, .kind = .detail },
-                .{ .text = "-", .kind = .normal },
-                .{ .text = release_text, .kind = .detail },
-                .{ .text = " (", .kind = .normal },
-                .{ .text = r.arch, .kind = .detail },
-                .{ .text = ")", .kind = .normal },
-            };
-            emit.resultSegments(ctx, .search, &segments);
-        } else {
-            const segments = [_]ui.Segment{
-                .{ .text = r.repo_name, .kind = .label },
-                .{ .text = " / ", .kind = .normal },
-                .{ .text = r.name, .kind = .detail },
-                .{ .text = " ", .kind = .normal },
-                .{ .text = r.version, .kind = .detail },
-                .{ .text = "-", .kind = .normal },
-                .{ .text = release_text, .kind = .detail },
-                .{ .text = " (", .kind = .normal },
-                .{ .text = r.arch, .kind = .detail },
-                .{ .text = ")", .kind = .normal },
-            };
-            emit.resultSegments(ctx, .search, &segments);
-        }
+    errdefer {
+        for (results.items) |*r| r.deinit(ctx.allocator);
+        results.deinit(ctx.allocator);
     }
 
-    return types.CommandResult{ .success = true, .exit_code = 0 };
+    return .{ .payload = .{ .search_hits = try results.toOwnedSlice(ctx.allocator) } };
 }
 
 pub fn createCommand(allocator: std.mem.Allocator) !*command.Command {

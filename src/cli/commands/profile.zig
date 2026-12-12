@@ -1,6 +1,7 @@
 const std = @import("std");
 const mere = @import("mere");
 const types = @import("../types.zig");
+const payload = @import("../payload.zig");
 const command = @import("../command.zig");
 const MereError = mere.errors.MereError;
 const path = mere.path;
@@ -158,13 +159,9 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     };
     defer ctx.allocator.free(profiles_dir);
 
-    // Open profiles directory
     var dir = path.openExistingDir(profiles_dir) catch |err| {
         return switch (err) {
-            error.FileNotFound => types.CommandResult{
-                .success = true,
-                .message = try ctx.allocator.dupe(u8, "No profiles found (profiles directory does not exist)"),
-            },
+            error.FileNotFound => .{ .payload = .{ .profiles = null } },
             else => {
                 ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(profiles_dir));
                 return try command.errorResult(ctx, err, "failed to open profiles directory");
@@ -173,16 +170,15 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     };
     defer dir.close(path.currentIo());
 
-    // Build output
-    var output: std.ArrayList(u8) = .empty;
-    defer output.deinit(ctx.allocator);
-    var out_buf: std.Io.Writer.Allocating = .fromArrayList(ctx.allocator, &output);
-    const out = &out_buf.writer;
-    out.writeAll("Profiles:\n") catch return MereError.OutOfMemory;
+    // A plain defer, not errdefer: a failure below returns an error result,
+    // not a Zig error. toOwnedSlice empties the list, so a success frees
+    // nothing here.
+    var profiles: std.ArrayList(payload.ProfileSummary) = .empty;
+    defer {
+        for (profiles.items) |profile| ctx.allocator.free(profile.name);
+        profiles.deinit(ctx.allocator);
+    }
 
-    var profile_count: usize = 0;
-
-    // Iterate over profiles directory entries
     var iter = dir.iterate();
     while (iter.next(path.currentIo()) catch |err| {
         ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(profiles_dir));
@@ -191,19 +187,12 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
         if (entry.kind != .directory) continue;
 
         const profile_name = entry.name;
-        profile_count += 1;
-
-        // Get profile directory path
         const profile_path = std.fs.path.join(ctx.allocator, &.{ profiles_dir, profile_name }) catch {
             return MereError.OutOfMemory;
         };
         defer ctx.allocator.free(profile_path);
 
-        // Format output
-        const is_system = std.mem.eql(u8, profile_name, "system");
-        const kind_str = if (is_system) " [system]" else "";
-
-        if (is_system) {
+        const state: payload.ProfileSummary.State = if (std.mem.eql(u8, profile_name, "system")) blk: {
             const current_gen = generation_mod.getCurrentGeneration(profile_path) catch |err| {
                 ctx.setDiagnosticContextFmt(profile_path, "failed to read current generation: {s}", .{@errorName(err)});
                 return try command.errorResult(ctx, err, "failed to read current generation");
@@ -217,44 +206,31 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
                 return try command.errorResult(ctx, err, "failed to list generations");
             };
             defer ctx.allocator.free(generations);
-            const gen_count = generations.len;
-
-            if (current_gen) |gen| {
-                out.print("  {s}{s}: gen-{d} ({d} generations)\n", .{ profile_name, kind_str, gen, gen_count }) catch return MereError.OutOfMemory;
-            } else {
-                out.print("  {s}{s}: (no current generation, {d} generations)\n", .{ profile_name, kind_str, gen_count }) catch return MereError.OutOfMemory;
-            }
-        } else {
+            break :blk .{ .system = .{ .current = current_gen, .generations = generations.len } };
+        } else blk: {
             const root_path = profile_mod.getRootPath(ctx.allocator, profile_path) catch return MereError.OutOfMemory;
             defer ctx.allocator.free(root_path);
-
-            const has_root = blk: {
-                std.Io.Dir.accessAbsolute(path.currentIo(), root_path, .{}) catch |err| switch (err) {
-                    error.FileNotFound => break :blk false,
-                    else => {
-                        ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(root_path));
-                        return try command.errorResult(ctx, err, "failed to inspect profile root");
-                    },
-                };
-                break :blk true;
+            std.Io.Dir.accessAbsolute(path.currentIo(), root_path, .{}) catch |err| switch (err) {
+                error.FileNotFound => break :blk .empty,
+                else => {
+                    ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(root_path));
+                    return try command.errorResult(ctx, err, "failed to inspect profile root");
+                },
             };
-            if (has_root) {
-                out.print("  {s}{s}: root\n", .{ profile_name, kind_str }) catch return MereError.OutOfMemory;
-            } else {
-                out.print("  {s}{s}: (empty)\n", .{ profile_name, kind_str }) catch return MereError.OutOfMemory;
-            }
-        }
+            break :blk .published;
+        };
+
+        const name = try ctx.allocator.dupe(u8, profile_name);
+        errdefer ctx.allocator.free(name);
+        try profiles.append(ctx.allocator, .{ .name = name, .state = state });
     }
 
-    if (profile_count == 0) {
-        out.writeAll("  (no profiles found)\n") catch return MereError.OutOfMemory;
-    }
-    output = out_buf.toArrayList();
+    std.mem.sort(payload.ProfileSummary, profiles.items, {}, profileNameLessThan);
+    return .{ .payload = .{ .profiles = try profiles.toOwnedSlice(ctx.allocator) } };
+}
 
-    return types.CommandResult{
-        .success = true,
-        .message = try ctx.allocator.dupe(u8, output.items),
-    };
+fn profileNameLessThan(_: void, a: payload.ProfileSummary, b: payload.ProfileSummary) bool {
+    return std.mem.order(u8, a.name, b.name) == .lt;
 }
 
 /// List package names and versions from a profile's active realized state.

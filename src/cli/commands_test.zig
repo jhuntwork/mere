@@ -11,6 +11,8 @@ const repeat = mere.repeat;
 const types = @import("types.zig");
 const pin_cmd = @import("commands/pin.zig");
 const profile_cmd = @import("commands/profile.zig");
+const search_cmd = @import("commands/search.zig");
+const payload = @import("payload.zig");
 const shell_cmd = @import("commands/shell.zig");
 const install_cmd = @import("commands/install.zig");
 const upgrade_cmd = @import("commands/upgrade.zig");
@@ -975,4 +977,171 @@ test "profile lock rewrites a file it cannot follow in canonical form and warns"
     defer testing.allocator.free(content);
     try testing.expect(std.mem.startsWith(u8, content, "profile {\n    schema-version "));
     try testing.expect(std.mem.indexOf(u8, content, "package \"A\" version=\"1.0.0\"") != null);
+}
+
+test "profile list returns every profile, sorted, as a payload and renders it" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+
+    var args = types.ParsedArgs.init(testing.allocator);
+    defer args.deinit();
+
+    // No profiles directory at all.
+    {
+        var result = try profile_cmd.handleList(&ctx, &args);
+        try testing.expect(result.payload.?.profiles == null);
+        result.payload.?.deinit(testing.allocator);
+    }
+
+    // Created out of order: "work" published, "scratch" empty, and the
+    // system profile with no generations yet.
+    try tmp.dir.createDirPath(io, "mere/profiles/work/root");
+    try tmp.dir.createDirPath(io, "mere/profiles/scratch");
+    try tmp.dir.createDirPath(io, "mere/profiles/system");
+    try tmp.dir.createDirPath(io, "mere/store");
+
+    const result = try profile_cmd.handleList(&ctx, &args);
+    try testing.expect(result.message == null);
+    var data = result.payload.?;
+    defer data.deinit(testing.allocator);
+    const profiles = data.profiles.?;
+    try testing.expectEqual(@as(usize, 3), profiles.len);
+    try testing.expectEqualStrings("scratch", profiles[0].name);
+    try testing.expect(profiles[0].state == .empty);
+    try testing.expectEqualStrings("system", profiles[1].name);
+    try testing.expect(profiles[1].state.system.current == null);
+    try testing.expectEqual(@as(usize, 0), profiles[1].state.system.generations);
+    try testing.expectEqualStrings("work", profiles[2].name);
+    try testing.expect(profiles[2].state == .published);
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    payload.renderHuman(&ctx, .profile, &data);
+    try testing.expectEqual(@as(usize, 4), capture.result_lines);
+    try testing.expectEqualStrings("Profiles:", capture.lines.items[0]);
+    try testing.expectEqualStrings("scratch: (empty)", capture.lines.items[1]);
+    try testing.expectEqualStrings("system [system]: (no current generation, 0 generations)", capture.lines.items[2]);
+    try testing.expectEqualStrings("work: root", capture.lines.items[3]);
+}
+
+test "search returns matching packages as a payload and renders one line each" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(mere.path.currentIo(), &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    defer mere.install.test_support.releaseRoot(&ctx);
+    ctx.home_dir = ctx.root_path;
+
+    var repo = try mere.install.test_support.Repo.init(&ctx);
+    defer repo.deinit();
+    try repo.addPackage("zlib", "1.3.1", &.{});
+    try repo.addPackage("zlib-dev", "1.3.1", &.{});
+    try repo.addPackage("other", "1.0.0", &.{});
+    try repo.publish();
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.custom_emitter = &capture.emitter;
+    defer ctx.custom_emitter = null;
+
+    var args = try makeArgs(&.{"zlib"});
+    defer args.deinit();
+    const result = try search_cmd.handleSearch(&ctx, &args);
+    try testing.expect(result.message == null);
+    var data = result.payload.?;
+    defer data.deinit(testing.allocator);
+    const hits = data.search_hits;
+    try testing.expectEqual(@as(usize, 2), hits.len);
+    for (hits) |hit| {
+        try testing.expect(std.mem.startsWith(u8, hit.name, "zlib"));
+        try testing.expectEqualStrings("1.3.1", hit.version);
+    }
+
+    capture.clear();
+    payload.renderHuman(&ctx, .search, &data);
+    try testing.expectEqual(@as(usize, 2), capture.result_lines);
+    try testing.expect(capture.contains(" / zlib 1.3.1-"));
+    try testing.expect(capture.contains(" / zlib-dev 1.3.1-"));
+
+    // No match is a failure with a message, not an empty payload.
+    var none_args = try makeArgs(&.{"nothing-matches"});
+    defer none_args.deinit();
+    const none = try search_cmd.handleSearch(&ctx, &none_args);
+    defer freeResult(none);
+    try testing.expect(!none.success);
+    try testing.expect(none.payload == null);
+}
+
+test "profile list frees the profiles it collected when a later one fails" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+
+    var args = types.ParsedArgs.init(testing.allocator);
+    defer args.deinit();
+
+    for ([_][]const u8{ "p0", "p1", "p2", "p3" }) |name| {
+        var buf: [64]u8 = undefined;
+        try tmp.dir.createDirPath(io, try std.mem.print(&buf, "mere/profiles/{s}/root", .{name}));
+    }
+
+    // Break the profile the listing reaches last, so the others have been
+    // collected when it fails: its root becomes a symlink loop.
+    var profiles_dir = try tmp.dir.openDir(io, "mere/profiles", .{ .iterate = true });
+    defer profiles_dir.close(io);
+    var last_buf: [64]u8 = undefined;
+    var last: []const u8 = "";
+    var it = profiles_dir.iterate();
+    while (try it.next(io)) |entry| {
+        @memcpy(last_buf[0..entry.name.len], entry.name);
+        last = last_buf[0..entry.name.len];
+    }
+    var broken = try profiles_dir.openDir(io, last, .{});
+    defer broken.close(io);
+    try broken.deleteDir(io, "root");
+    try broken.symLink(io, "root", "root", .{});
+
+    const result = try profile_cmd.handleList(&ctx, &args);
+    defer freeResult(result);
+    try testing.expect(!result.success);
+    try testing.expect(result.payload == null);
+}
+
+test "search hits render as one full line, marking local repositories" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(mere.path.currentIo(), &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+
+    var hits = [_]payload.SearchHit{
+        .{ .repo_name = "mere", .is_local = false, .name = "zlib", .version = "1.3.1", .release = 2, .arch = "x86_64" },
+        .{ .repo_name = "dev", .is_local = true, .name = "zlib-dev", .version = "1.3.1", .release = 10, .arch = "aarch64" },
+    };
+    const data: payload.Payload = .{ .search_hits = &hits };
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    payload.renderHuman(&ctx, .search, &data);
+    try testing.expectEqual(@as(usize, 2), capture.result_lines);
+    try testing.expectEqualStrings("mere / zlib 1.3.1-2 (x86_64)", capture.lines.items[0]);
+    try testing.expectEqualStrings("dev [local] / zlib-dev 1.3.1-10 (aarch64)", capture.lines.items[1]);
 }

@@ -1,6 +1,7 @@
 const std = @import("std");
 const mere = @import("mere");
 const types = @import("types.zig");
+const payload = @import("payload.zig");
 const parser = @import("parser.zig");
 const help = @import("help.zig");
 const command = @import("command.zig");
@@ -323,7 +324,7 @@ pub const CLI = struct {
         // receives the same diagnostic formatting and exit-code mapping.
         var diagnostic_message: ?[]const u8 = null;
         defer if (diagnostic_message) |message| ctx.allocator.free(message);
-        const result = cmd.handler(ctx, args) catch |err| blk: {
+        var result = cmd.handler(ctx, args) catch |err| blk: {
             const failure = command.errorResult(ctx, err, null) catch {
                 emitFormattedCliError(ctx, commandPhase(args.command_path), err, null);
                 return command.exitCodeForError(err);
@@ -334,7 +335,11 @@ pub const CLI = struct {
 
         // A successful command's message is its result and goes to stdout;
         // a failure goes to stderr with everything else.
-        if (result.segments) |segments| {
+        if (result.payload) |*data| {
+            defer data.deinit(ctx.allocator);
+            std.debug.assert(result.message == null and result.segments == null);
+            payload.renderHuman(ctx, commandPhase(args.command_path), data);
+        } else if (result.segments) |segments| {
             if (result.success) {
                 mere.ui.emit.resultSegments(ctx, commandPhase(args.command_path), segments);
             } else {
