@@ -49,7 +49,7 @@ Repository-dependent operations use an availability-first automatic refresh poli
 
 ### Self-description
 
-`mere describe` writes a machine-readable description of the command surface to stdout, so a consumer can learn the interface at runtime instead of being told about it out of band. It reports the program name, the running version, global flags, and the command tree with each command's group, positional arguments, and flags — including each flag's type, short form, value name, default, and whether it is required.
+`mere describe` writes a machine-readable description of the command surface to stdout, so a consumer can learn the interface at runtime instead of being told about it out of band. It reports the program name, the running version, global flags, and the command tree with each command's group, positional arguments, and flags — including each flag's type, short form, value name, default, and whether it is required. It also describes what `--json` writes: each command's result, the fields of every result, and the error codes and classes (see "Machine-readable results").
 
 The output is JSON. Mere reads KDL but has no KDL writer, and this document exists to be parsed by other tools rather than edited by hand.
 
@@ -69,7 +69,22 @@ stdout carries only a command's result: what it was asked to report, or what it 
 - A failed command writes its error to stderr. It MAY also write a partial result to stdout when the result is a report of problems, as `store verify` does.
 - Each stream is styled only when it is a terminal, so piping stdout yields plain text even when stderr is a terminal.
 - While another program owns stdout, as with `mere shell -- command`, Mere writes its result to stderr as well.
-- The text of the result is for people and MAY change between releases. A consumer that needs a stable format uses `mere describe` for the command surface; machine-readable results are planned separately.
+- The text of the result is for people and MAY change between releases. A consumer that needs a stable format uses `--json` for results and `mere describe` for the command surface.
+
+### Machine-readable results
+
+The global flag `--json` replaces a command's result on stdout with one JSON document. It may appear anywhere before `--`, like `--root`.
+
+- Under `--json`, stdout MUST carry exactly one JSON document and a newline for every invocation, whether it succeeds or fails, including a failure to parse the invocation itself. If the document cannot be written, Mere exits 1 and writes nothing more to stdout.
+- stderr is unchanged: progress, warnings, the error line and its notes still go there. The human form of the result is not written anywhere.
+- Every document has `schema_version`, `ok`, and `command`: the command path joined with spaces, or null when the invocation names no command.
+- On success, `result` holds the command's result. It is always an object, never a bare array, so fields can be added beside a list.
+- On failure, `exit` is the process's exit status and `error` holds the failure: `code` (an `errors.Code` tag), `class` (its exit class), `message`, and `subject`, `detail`, `frames` and `hint` as the human error line and notes show them. Absent parts are null, and `frames` is `[]`. A failure Mere has no code for is `failed`, with the class its exit status names.
+- A command without a machine-readable result refuses `--json` before doing anything, with code `json_unsupported` and exit status 2. So do `--help` and `--version`, which are text for people.
+
+`mere describe` is the reference for what each document holds. Each command that supports `--json` carries a `result`, naming an entry in the top-level `results`, which gives that result's fields and types. They are derived from the types Mere writes, so they cannot drift from the output. The top-level `errors` gives a failure's fields, every code with its class, and every class with its exit status. `describe` itself supports `--json`: its result is its own document.
+
+Within a `schema_version`, fields and enum values are only added. Removing, renaming or retyping one MUST bump it. A consumer SHOULD ignore fields it does not know.
 
 ### Exit status
 

@@ -13,6 +13,7 @@ const install_meta = command.CommandMeta{
     .order = 30,
     .name = "install",
     .description = "Install one or more packages and all dependencies",
+    .result = .change,
     .args = &[_]types.Arg{
         .{
             .name = "package",

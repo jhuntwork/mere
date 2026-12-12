@@ -12,6 +12,7 @@ const upgrade_meta = command.CommandMeta{
     .order = 31,
     .name = "upgrade",
     .description = "Upgrade requested packages in a profile",
+    .result = .change,
     .args = &[_]types.Arg{
         .{
             .name = "package",
