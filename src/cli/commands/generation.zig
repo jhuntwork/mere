@@ -2,6 +2,7 @@ const std = @import("std");
 const mere = @import("mere");
 const types = @import("../types.zig");
 const command = @import("../command.zig");
+const payload = @import("../payload.zig");
 const MereError = mere.errors.MereError;
 const emit = mere.ui.emit;
 const path = mere.path;
@@ -69,6 +70,7 @@ const generation_meta = command.CommandMeta{
 const list_meta = command.CommandMeta{
     .name = "list",
     .description = "List all generations",
+    .result = .generations,
 };
 
 /// Recompute GC-root symlinks for `profile_dir` after a keep/unkeep change.
@@ -204,10 +206,7 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     defer ctx.allocator.free(all_gens);
 
     if (all_gens.len == 0) {
-        return types.CommandResult{
-            .success = true,
-            .message = try ctx.allocator.dupe(u8, "No generations found"),
-        };
+        return .{ .success = true, .payload = .{ .generations = &.{} } };
     }
 
     // Get rooted generations from the profile-specific gc roots directory
@@ -222,58 +221,22 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     };
     defer ctx.allocator.free(rooted_gens);
 
-    // Build output
-    var output: std.ArrayList(u8) = .empty;
-    defer output.deinit(ctx.allocator);
-    var out_buf: std.Io.Writer.Allocating = .fromArrayList(ctx.allocator, &output);
-    const out = &out_buf.writer;
-    out.writeAll("Generations for profile 'system':\n") catch return MereError.OutOfMemory;
-
-    for (all_gens) |gen| {
-        const is_current = current != null and current.? == gen;
-        const is_rooted = blk: {
-            for (rooted_gens) |r| {
-                if (r == gen) break :blk true;
-            }
-            break :blk false;
-        };
+    const summaries = try ctx.allocator.alloc(payload.GenerationSummary, all_gens.len);
+    for (all_gens, summaries) |gen, *summary| {
         const is_kept = gcroots.isExplicitlyKept(ctx.allocator, profile_dir, gen) catch |err| {
+            ctx.allocator.free(summaries);
             ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(profile_dir));
             return try command.errorResult(ctx, err, "failed to inspect generation keep state");
         };
-
-        var flags_buf: [32]u8 = undefined;
-        var flags_len: usize = 0;
-
-        if (is_current) {
-            flags_buf[flags_len] = '*';
-            flags_len += 1;
-        }
-        if (is_rooted) {
-            flags_buf[flags_len] = 'R';
-            flags_len += 1;
-        }
-        if (is_kept) {
-            flags_buf[flags_len] = 'K';
-            flags_len += 1;
-        }
-
-        const flags = if (flags_len > 0) flags_buf[0..flags_len] else "";
-
-        if (flags.len > 0) {
-            out.print("  gen-{d} [{s}]\n", .{ gen, flags }) catch return MereError.OutOfMemory;
-        } else {
-            out.print("  gen-{d}\n", .{gen}) catch return MereError.OutOfMemory;
-        }
+        summary.* = .{
+            .number = gen,
+            .current = current != null and current.? == gen,
+            .rooted = std.mem.findScalar(u32, rooted_gens, gen) != null,
+            .kept = is_kept,
+        };
     }
 
-    out.writeAll("\nLegend: * = current, R = rooted (GC protected), K = explicitly kept\n") catch return MereError.OutOfMemory;
-    output = out_buf.toArrayList();
-
-    return types.CommandResult{
-        .success = true,
-        .message = try ctx.allocator.dupe(u8, output.items),
-    };
+    return .{ .success = true, .payload = .{ .generations = summaries } };
 }
 
 /// Keep generation handler

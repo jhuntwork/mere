@@ -11,6 +11,7 @@ const repeat = mere.repeat;
 const types = @import("types.zig");
 const pin_cmd = @import("commands/pin.zig");
 const profile_cmd = @import("commands/profile.zig");
+const generation_cmd = @import("commands/generation.zig");
 const search_cmd = @import("commands/search.zig");
 const payload = @import("payload.zig");
 const shell_cmd = @import("commands/shell.zig");
@@ -1421,6 +1422,87 @@ test "profile list returns every profile, sorted, as a payload and renders it" {
     try testing.expect(system.get("current_generation").? == .null);
     try testing.expectEqual(@as(i64, 0), system.get("generations").?.integer);
     try testing.expectEqualStrings("published", listed[2].object.get("state").?.string);
+}
+
+test "generation list returns each generation's state as a payload and renders it" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+
+    var args = types.ParsedArgs.init(testing.allocator);
+    defer args.deinit();
+
+    // A profile with no generations yet.
+    try tmp.dir.createDirPath(io, "mere/profiles/system");
+    {
+        var result = try generation_cmd.handleList(&ctx, &args);
+        try testing.expect(result.message == null);
+        try testing.expectEqual(@as(usize, 0), result.payload.?.generations.len);
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        payload.renderHuman(&ctx, .generation, &result.payload.?);
+        try testing.expectEqual(@as(usize, 1), capture.result_lines);
+        try testing.expectEqualStrings("No generations found", capture.lines.items[0]);
+        var view = try viewOf(&result.payload.?);
+        defer view.deinit();
+        try testing.expectEqualStrings("system", view.value.object.get("profile").?.string);
+        try testing.expectEqual(@as(usize, 0), view.value.object.get("generations").?.array.items.len);
+        result.payload.?.deinit(testing.allocator);
+    }
+
+    // gen-3 is current, gen-1 is rooted and kept, gen-2 is neither.
+    const profile_dir = try std.fs.path.join(testing.allocator, &.{ ctx.root_path, "mere", "profiles", "system" });
+    defer testing.allocator.free(profile_dir);
+    for ([_]u32{ 3, 1, 2 }) |number| {
+        const gen_path = try std.fmt.allocPrint(testing.allocator, "{s}/gen-{d}", .{ profile_dir, number });
+        defer testing.allocator.free(gen_path);
+        try writeProfileManifest(&ctx, gen_path, number, &.{.{ .name = "zlib", .version = "1.3.1", .release = 1 }});
+    }
+    try tmp.dir.symLink(io, "gen-3", "mere/profiles/system/" ++ mere.generation.CURRENT_SYMLINK, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "mere/profiles/system/gen-1/" ++ mere.gcroots.KEEP_MARKER, .data = "" });
+    try tmp.dir.createDirPath(io, "mere/gc-roots/profiles/system/kept");
+    try tmp.dir.symLink(io, "/nowhere", "mere/gc-roots/profiles/system/kept/gen-1", .{});
+
+    const result = try generation_cmd.handleList(&ctx, &args);
+    try testing.expect(result.message == null);
+    var data = result.payload.?;
+    defer data.deinit(testing.allocator);
+    const generations = data.generations;
+    try testing.expectEqual(@as(usize, 3), generations.len);
+    try testing.expectEqual(payload.GenerationSummary{ .number = 1, .current = false, .rooted = true, .kept = true }, generations[0]);
+    try testing.expectEqual(payload.GenerationSummary{ .number = 2, .current = false, .rooted = false, .kept = false }, generations[1]);
+    try testing.expectEqual(payload.GenerationSummary{ .number = 3, .current = true, .rooted = false, .kept = false }, generations[2]);
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    payload.renderHuman(&ctx, .generation, &data);
+    const expected = [_][]const u8{
+        "Generations for profile 'system':",
+        "  gen-1 [RK]",
+        "  gen-2",
+        "  gen-3 [*]",
+        "Legend: * = current, R = rooted (GC protected), K = explicitly kept",
+    };
+    try testing.expectEqual(expected.len, capture.result_lines);
+    for (expected, capture.lines.items[0..expected.len]) |want, got| try testing.expectEqualStrings(want, got);
+
+    var view = try viewOf(&data);
+    defer view.deinit();
+    const listed = view.value.object.get("generations").?.array.items;
+    try testing.expectEqual(@as(usize, 3), listed.len);
+    const first = listed[0].object;
+    try testing.expectEqual(@as(i64, 1), first.get("number").?.integer);
+    try testing.expect(!first.get("current").?.bool);
+    try testing.expect(first.get("rooted").?.bool);
+    try testing.expect(first.get("kept").?.bool);
+    try testing.expect(listed[2].object.get("current").?.bool);
 }
 
 test "search returns matching packages as a payload and renders one line each" {

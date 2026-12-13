@@ -24,6 +24,16 @@ pub const ProfileSummary = struct {
     };
 };
 
+pub const GenerationSummary = struct {
+    number: u32,
+    /// The generation the system profile points at.
+    current: bool,
+    /// Has a GC root, so `mere store clean` keeps what it references.
+    rooted: bool,
+    /// Marked with `mere store generation keep`.
+    kept: bool,
+};
+
 /// What an install, upgrade, uninstall or profile apply changed, or with
 /// `--dry-run` would change.
 pub const Change = struct {
@@ -74,6 +84,9 @@ pub const Payload = union(enum) {
     /// `mere profile list`: every profile, sorted by name. Null when the
     /// profiles directory does not exist.
     profiles: ?[]ProfileSummary,
+    /// `mere store generation list`: the system profile's generations, oldest
+    /// first.
+    generations: []GenerationSummary,
     /// `mere install`, `upgrade`, `uninstall` and `profile apply`.
     change: *Change,
     /// `mere describe`: the description of the command surface, which the
@@ -92,6 +105,7 @@ pub const Payload = union(enum) {
                 for (profiles) |profile| allocator.free(profile.name);
                 allocator.free(profiles);
             },
+            .generations => |generations| allocator.free(generations),
             .change => |change| Change.destroy(change, allocator),
             .surface => {},
         }
@@ -108,6 +122,7 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
     switch (payload.*) {
         .search_hits => |hits| for (hits) |hit| renderSearchHit(ctx, phase, hit),
         .profiles => |maybe| renderProfiles(ctx, phase, maybe),
+        .generations => |generations| renderGenerations(ctx, phase, generations),
         .change => |change| renderChange(ctx, phase, change),
         .surface => unreachable,
     }
@@ -128,6 +143,7 @@ pub fn View(comptime tag: Tag) type {
     return switch (tag) {
         .search_hits => SearchView,
         .profiles => ProfilesView,
+        .generations => GenerationsView,
         .change => ChangeView,
         .surface => void,
     };
@@ -165,6 +181,14 @@ pub const ProfilesView = struct {
         /// For the system profile; null for a named one.
         generations: ?usize,
     };
+};
+
+pub const GenerationsView = struct {
+    /// The profile the generations belong to. Only the system profile keeps
+    /// generations.
+    profile: []const u8,
+    /// Oldest first; empty when the profile has none.
+    generations: []const GenerationSummary,
 };
 
 pub const ChangeView = struct {
@@ -266,6 +290,7 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
             };
             try jw.write(ProfilesView{ .profiles = views });
         },
+        .generations => |generations| try jw.write(GenerationsView{ .profile = "system", .generations = generations }),
         .change => |change| {
             const recorded = change.plans.plans.items;
             const plans = try arena.alloc(ChangeView.Plan, recorded.len);
@@ -292,6 +317,32 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
         },
         .surface => unreachable,
     }
+}
+
+fn renderGenerations(ctx: *mere.Context, phase: ?ui.Phase, generations: []const GenerationSummary) void {
+    if (generations.len == 0) {
+        emit.resultLine(ctx, phase, "No generations found");
+        return;
+    }
+    emit.resultLine(ctx, phase, "Generations for profile 'system':");
+    for (generations) |generation| {
+        var flags_buf: [3]u8 = undefined;
+        var flags_len: usize = 0;
+        for ([_]struct { bool, u8 }{
+            .{ generation.current, '*' },
+            .{ generation.rooted, 'R' },
+            .{ generation.kept, 'K' },
+        }) |flag| if (flag[0]) {
+            flags_buf[flags_len] = flag[1];
+            flags_len += 1;
+        };
+        if (flags_len > 0) {
+            emit.resultFmt(ctx, phase, "  gen-{d} [{s}]", .{ generation.number, flags_buf[0..flags_len] });
+        } else {
+            emit.resultFmt(ctx, phase, "  gen-{d}", .{generation.number});
+        }
+    }
+    emit.resultLine(ctx, phase, "Legend: * = current, R = rooted (GC protected), K = explicitly kept");
 }
 
 fn renderChange(ctx: *mere.Context, phase: ?ui.Phase, change: *const Change) void {
