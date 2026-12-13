@@ -43,6 +43,16 @@ pub const Verification = struct {
     gc_roots: bool,
 };
 
+/// What `mere etc diff` compared and found.
+pub const EtcDiff = struct {
+    /// The active default and the live /etc entry it was compared with.
+    /// Allocated with the allocator it holds.
+    lookup: mere.etc.ActiveTemplateLookup,
+    /// `diff -u` of the live file against the default, when both are regular
+    /// files, or the live one is missing, and they differ.
+    diff: ?[]const u8,
+};
+
 /// What an install, upgrade, uninstall or profile apply changed, or with
 /// `--dry-run` would change.
 pub const Change = struct {
@@ -103,6 +113,8 @@ pub const Payload = union(enum) {
     /// provides, sorted by path, with its state. Allocated with the allocator
     /// the status holds.
     etc_status: mere.etc.TemplateStatus,
+    /// `mere etc diff`: one /etc path against its active default.
+    etc_diff: EtcDiff,
     /// `mere install`, `upgrade`, `uninstall` and `profile apply`.
     change: *Change,
     /// `mere describe`: the description of the command surface, which the
@@ -124,6 +136,10 @@ pub const Payload = union(enum) {
             .generations => |generations| allocator.free(generations),
             .verification => |*verification| verification.report.deinit(allocator),
             .etc_status => |*status| status.deinit(),
+            .etc_diff => |*etc_diff| {
+                etc_diff.lookup.deinit();
+                if (etc_diff.diff) |text| allocator.free(text);
+            },
             .change => |change| Change.destroy(change, allocator),
             .surface => {},
         }
@@ -143,9 +159,20 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
         .generations => |generations| renderGenerations(ctx, phase, generations),
         .verification => |*verification| renderVerification(ctx, phase, verification),
         .etc_status => |*status| renderEtcStatus(ctx, phase, status),
+        .etc_diff => |*etc_diff| renderEtcDiff(ctx, phase, etc_diff),
         .change => |change| renderChange(ctx, phase, change),
         .surface => unreachable,
     }
+}
+
+/// A result the CLI writes to stdout exactly as it is, instead of rendering
+/// it with `renderHuman`: text a person may page through or a program may
+/// read, such as a diff for `patch`.
+pub fn rawHuman(payload: *const Payload) ?[]const u8 {
+    return switch (payload.*) {
+        .etc_diff => |etc_diff| etc_diff.diff,
+        else => null,
+    };
 }
 
 // JSON views. Under `--json` each payload is written as its view: a plain
@@ -166,6 +193,7 @@ pub fn View(comptime tag: Tag) type {
         .generations => GenerationsView,
         .verification => VerificationView,
         .etc_status => EtcStatusView,
+        .etc_diff => EtcDiffView,
         .change => ChangeView,
         .surface => void,
     };
@@ -252,6 +280,31 @@ pub const EtcStatusView = struct {
         state: State,
         /// The package that provides the default.
         package: []const u8,
+    };
+};
+
+pub const EtcDiffView = struct {
+    /// The live path, under the root.
+    path: []const u8,
+    /// The package that provides the default.
+    package: []const u8,
+    state: State,
+    /// What is at `path` now; null when nothing is.
+    live: ?Node,
+    /// The active default, in the store. A script that wants the content
+    /// compares the two paths itself; without `--json` the command prints
+    /// the diff.
+    default: Node,
+
+    pub const State = enum { unchanged, differing, missing };
+
+    pub const Node = struct {
+        path: []const u8,
+        kind: Kind,
+        /// A symlink's target; null for anything else.
+        target: ?[]const u8,
+
+        pub const Kind = enum { file, symlink, directory, other };
     };
 };
 
@@ -385,6 +438,33 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
                 .drift = drift[0..count],
             });
         },
+        .etc_diff => |*etc_diff| {
+            const entry = etc_diff.lookup.entry();
+            try jw.write(EtcDiffView{
+                .path = entry.etc_path,
+                .package = entry.package_name,
+                .state = switch (entry.state) {
+                    .identical => .unchanged,
+                    .different => .differing,
+                    .missing => .missing,
+                },
+                .live = if (entry.live_kind) |kind| .{
+                    .path = entry.etc_path,
+                    .kind = switch (kind) {
+                        .file => .file,
+                        .sym_link => .symlink,
+                        .directory => .directory,
+                        else => .other,
+                    },
+                    .target = entry.live_link,
+                } else null,
+                .default = .{
+                    .path = entry.source_path,
+                    .kind = if (entry.source_link != null) .symlink else .file,
+                    .target = entry.source_link,
+                },
+            });
+        },
         .change => |change| {
             const recorded = change.plans.plans.items;
             const plans = try arena.alloc(ChangeView.Plan, recorded.len);
@@ -500,6 +580,26 @@ fn renderEtcStatus(ctx: *mere.Context, phase: ?ui.Phase, status: *const mere.etc
     }
     emit.resultLine(ctx, phase, "Use 'mere etc diff <path>' to inspect the active default");
     emit.resultLine(ctx, phase, "Use 'mere etc apply <path>' to install or replace with the active default");
+}
+
+/// The diff itself is written raw (see `rawHuman`); this covers the rest.
+fn renderEtcDiff(ctx: *mere.Context, phase: ?ui.Phase, etc_diff: *const EtcDiff) void {
+    const entry = etc_diff.lookup.entry();
+    if (entry.source_link == null and (entry.live_kind == null or entry.live_kind.? == .file)) {
+        if (etc_diff.diff == null) emit.resultLine(ctx, phase, "Files are identical");
+        return;
+    }
+    if (entry.state == .identical) {
+        emit.resultLine(ctx, phase, "Symlinks are identical");
+        return;
+    }
+    const live = entry.live_link orelse if (entry.live_kind) |kind| @tagName(kind) else "missing";
+    emit.resultFmt(ctx, phase, "Current /etc entry: {s}{s}", .{ if (entry.live_link != null) "symlink -> " else "", live });
+    if (entry.source_link) |target| {
+        emit.resultFmt(ctx, phase, "Active default: symlink -> {s}", .{target});
+    } else {
+        emit.resultLine(ctx, phase, "Active default: regular file");
+    }
 }
 
 fn issueKindLabel(kind: mere.verify.IssueKind) []const u8 {

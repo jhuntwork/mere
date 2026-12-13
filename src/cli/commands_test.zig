@@ -1718,6 +1718,189 @@ test "--json etc status writes the drift as its result" {
     }
 }
 
+/// `mere etc diff <path>` on the handler, with what it renders for people.
+const EtcDiffRun = struct {
+    data: payload.Payload,
+    capture: CaptureEmitter,
+    view: std.json.Parsed(std.json.Value),
+
+    fn init(ctx: *mere.Context, path_arg: []const u8) !EtcDiffRun {
+        return initWith(ctx, path_arg, false);
+    }
+
+    fn initWith(ctx: *mere.Context, path_arg: []const u8, json: bool) !EtcDiffRun {
+        var args = try makeArgs(&.{path_arg});
+        defer args.deinit();
+        if (json) try args.global_flags.put("json", .{ .bool = true });
+        const result = try etc_cmd.handleDiff(ctx, &args);
+        try std.testing.expect(result.success and result.message == null);
+        var run: EtcDiffRun = .{ .data = result.payload.?, .capture = CaptureEmitter.init(std.testing.allocator), .view = undefined };
+        errdefer run.data.deinit(std.testing.allocator);
+        errdefer run.capture.deinit();
+        ctx.setEmitter(&run.capture.emitter);
+        payload.renderHuman(ctx, .etc, &run.data);
+        run.view = try viewOf(&run.data);
+        return run;
+    }
+
+    fn deinit(self: *EtcDiffRun) void {
+        self.view.deinit();
+        self.capture.deinit();
+        self.data.deinit(std.testing.allocator);
+    }
+
+    fn field(self: *const EtcDiffRun, key: []const u8) std.json.Value {
+        return self.view.value.object.get(key).?;
+    }
+};
+
+test "etc diff returns the comparison as a payload, with the diff as a raw result" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var ctx = mere.Context.init(testing.allocator, root);
+    defer ctx.deinit();
+    try writeEtcDrift(&ctx, tmp.dir);
+    const defaults = "mere/store/" ++ repeat("a", 64) ++ "-myapp-1.0/etc-defaults/myapp/";
+    // A default that is a symlink, where /etc has a regular file, and one
+    // where /etc has the same symlink.
+    try tmp.dir.symLink(io, "changed.conf", defaults ++ "link.conf", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "etc/myapp/link.conf", .data = "default" });
+    try tmp.dir.symLink(io, "same.conf", defaults ++ "same-link.conf", .{});
+    try tmp.dir.symLink(io, "same.conf", "etc/myapp/same-link.conf", .{});
+    const store_defaults = try std.fs.path.join(testing.allocator, &.{ root, defaults });
+    defer testing.allocator.free(store_defaults);
+
+    {
+        var run = try EtcDiffRun.init(&ctx, "/etc/myapp/changed.conf");
+        defer run.deinit();
+        const diff = payload.rawHuman(&run.data).?;
+        try testing.expect(std.mem.indexOf(u8, diff, "\n-edited") != null);
+        try testing.expect(std.mem.indexOf(u8, diff, "\n+default") != null);
+        // The diff is the whole human result.
+        try testing.expectEqual(@as(usize, 0), run.capture.result_lines);
+        const live_path = run.field("path").string;
+        try testing.expect(std.mem.endsWith(u8, live_path, "/etc/myapp/changed.conf"));
+        try testing.expectEqualStrings("myapp", run.field("package").string);
+        try testing.expectEqualStrings("differing", run.field("state").string);
+        const live = run.field("live").object;
+        try testing.expectEqualStrings(live_path, live.get("path").?.string);
+        try testing.expectEqualStrings("file", live.get("kind").?.string);
+        const default = run.field("default").object;
+        try testing.expect(std.mem.startsWith(u8, default.get("path").?.string, store_defaults));
+        try testing.expect(std.mem.endsWith(u8, default.get("path").?.string, "/changed.conf"));
+        try testing.expectEqualStrings("file", default.get("kind").?.string);
+        try testing.expect(default.get("target").? == .null);
+        // The content stays out of the JSON: a script compares the paths.
+        try testing.expect(run.view.value.object.get("diff") == null);
+    }
+    {
+        // Under --json the handler does not run diff -u at all.
+        var run = try EtcDiffRun.initWith(&ctx, "/etc/myapp/changed.conf", true);
+        defer run.deinit();
+        try testing.expect(payload.rawHuman(&run.data) == null);
+        try testing.expectEqualStrings("differing", run.field("state").string);
+    }
+    {
+        var run = try EtcDiffRun.init(&ctx, "myapp/missing.conf");
+        defer run.deinit();
+        try testing.expect(std.mem.indexOf(u8, payload.rawHuman(&run.data).?, "\n+default") != null);
+        try testing.expectEqualStrings("missing", run.field("state").string);
+        try testing.expect(run.field("live") == .null);
+    }
+    {
+        var run = try EtcDiffRun.init(&ctx, "etc/myapp/same.conf");
+        defer run.deinit();
+        try testing.expect(payload.rawHuman(&run.data) == null);
+        try testing.expectEqual(@as(usize, 1), run.capture.result_lines);
+        try testing.expectEqualStrings("Files are identical", run.capture.lines.items[0]);
+        try testing.expectEqualStrings("unchanged", run.field("state").string);
+    }
+    {
+        var run = try EtcDiffRun.init(&ctx, "myapp/link.conf");
+        defer run.deinit();
+        try testing.expect(payload.rawHuman(&run.data) == null);
+        try testing.expectEqual(@as(usize, 2), run.capture.result_lines);
+        try testing.expectEqualStrings("Current /etc entry: file", run.capture.lines.items[0]);
+        try testing.expectEqualStrings("Active default: symlink -> changed.conf", run.capture.lines.items[1]);
+        try testing.expectEqualStrings("differing", run.field("state").string);
+        const default = run.field("default").object;
+        try testing.expectEqualStrings("symlink", default.get("kind").?.string);
+        try testing.expectEqualStrings("changed.conf", default.get("target").?.string);
+    }
+    {
+        var run = try EtcDiffRun.init(&ctx, "myapp/same-link.conf");
+        defer run.deinit();
+        try testing.expect(payload.rawHuman(&run.data) == null);
+        try testing.expectEqual(@as(usize, 1), run.capture.result_lines);
+        try testing.expectEqualStrings("Symlinks are identical", run.capture.lines.items[0]);
+        try testing.expectEqualStrings("unchanged", run.field("state").string);
+        const live = run.field("live").object;
+        try testing.expectEqualStrings("symlink", live.get("kind").?.string);
+        try testing.expectEqualStrings("same.conf", live.get("target").?.string);
+        try testing.expectEqualStrings("same.conf", run.field("default").object.get("target").?.string);
+    }
+}
+
+test "etc diff writes the diff to stdout as it is, and the comparison under --json" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var ctx = mere.Context.init(testing.allocator, root);
+    defer ctx.deinit();
+    try writeEtcDrift(&ctx, tmp.dir);
+
+    const etc_command = try etc_cmd.createCommand(testing.allocator);
+    defer {
+        var names = [_][]const u8{ "status", "diff", "apply" };
+        for (&names) |name| {
+            const sub: *command.Command = @constCast(etc_command.findSubcommand(name).?);
+            sub.deinit();
+            testing.allocator.destroy(sub);
+        }
+        etc_command.deinit();
+        testing.allocator.destroy(etc_command);
+    }
+    const diff_cmd = etc_command.findSubcommand("diff").?;
+
+    var expected = try EtcDiffRun.init(&ctx, "myapp/changed.conf");
+    defer expected.deinit();
+    {
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        var cli = cli_mod.CLI.init(testing.allocator, "mere", &json_test_flags);
+        defer cli.deinit();
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        cli.result_out = &out.writer;
+        var probe = command.Command.init(testing.allocator, diff_cmd.meta, diff_cmd.handler);
+        defer probe.deinit();
+        try cli.registerCommand(&probe);
+
+        try testing.expectEqual(@as(u8, 0), cli.execute(&.{ "mere", "diff", "myapp/changed.conf" }, &ctx));
+        // Byte for byte as diff -u wrote it, so it can be fed to patch.
+        try testing.expectEqualStrings(payload.rawHuman(&expected.data).?, out.written());
+        try testing.expect(std.mem.startsWith(u8, out.written(), "--- "));
+        try testing.expectEqual(@as(usize, 0), capture.result_lines);
+    }
+
+    var run = try runJsonAt(root, &.{ "mere", "--json", "diff", "myapp/changed.conf" }, diff_cmd.meta, diff_cmd.handler);
+    defer run.deinit();
+    try testing.expectEqual(@as(u8, 0), run.exit);
+    try testing.expectEqualStrings("diff", run.get("command").string);
+    const result = run.get("result").object;
+    try testing.expectEqualStrings("differing", result.get("state").?.string);
+    try testing.expectEqualStrings(expected.field("default").object.get("path").?.string, result.get("default").?.object.get("path").?.string);
+    try testing.expect(result.get("diff") == null);
+}
+
 test "generation list returns each generation's state as a payload and renders it" {
     const testing = std.testing;
     const io = mere.path.currentIo();
