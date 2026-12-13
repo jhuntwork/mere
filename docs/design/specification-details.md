@@ -75,9 +75,9 @@ stdout carries only a command's result: what it was asked to report, or what it 
 
 The global flag `--json` replaces a command's result on stdout with one JSON document. It may appear anywhere before `--`, like `--root`.
 
-- Under `--json`, stdout MUST carry exactly one JSON document and a newline for every invocation, whether it succeeds or fails, including a failure to parse the invocation itself. If the document cannot be written, Mere exits 1 and writes nothing more to stdout.
+- Under `--json`, stdout MUST carry exactly one JSON document and a newline for every invocation, whether it succeeds or fails, including a failure to parse the invocation or to set up before it runs. If the document cannot be written, Mere exits 1 and writes nothing more to stdout, so the outcome of a command that changes state is then unknown.
 - stderr is unchanged: progress, warnings, the error line and its notes still go there. The human form of the result is not written anywhere.
-- Every document has `schema_version`, `ok`, and `command`: the command path joined with spaces, or null when the invocation names no command.
+- Every document has `schema_version`, `ok`, and `command`: the command path joined with spaces, or null when the invocation failed before a command was identified.
 - On success, `result` holds the command's result. It is always an object, never a bare array, so fields can be added beside a list.
 - On failure, `exit` is the process's exit status and `error` holds the failure: `code` (an `errors.Code` tag), `class` (its exit class), `message`, and `subject`, `detail`, `frames` and `hint` as the human error line and notes show them. Absent parts are null, and `frames` is `[]`. A failure Mere has no code for is `failed`, with the class its exit status names.
 - A command without a machine-readable result refuses `--json` before doing anything, with code `json_unsupported` and exit status 2. So do `--help` and `--version`, which are text for people.
