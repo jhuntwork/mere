@@ -18,7 +18,6 @@
 5 cli/commands/shell.zig
 1 cli/commands/uninstall.zig
 1 cli/commands/upgrade.zig
-2 cli/commands/verify.zig
 8 cli/help.zig
 3 cli/main.zig
 7 dinit.zig

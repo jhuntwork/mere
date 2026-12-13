@@ -39,31 +39,8 @@ const verify_meta = command.CommandMeta{
             .flag_type = .bool,
         },
     },
+    .result = .verification,
 };
-
-fn emitVerifySummaryRow(
-    ctx: *mere.Context,
-    subject: []const u8,
-    checked: usize,
-    checked_unit: []const u8,
-    issues: usize,
-) void {
-    var checked_buf: [32]u8 = undefined;
-    var issues_buf: [32]u8 = undefined;
-    const checked_text = std.mem.print(&checked_buf, "{d}", .{checked}) catch return;
-    const issues_text = std.mem.print(&issues_buf, "{d}", .{issues}) catch return;
-    const issue_kind: ui.SegmentKind = if (issues > 0) .warn else .detail;
-    const segments = [_]ui.Segment{
-        .{ .text = "  ", .kind = .normal },
-        .{ .text = subject, .kind = .label },
-        .{ .text = ": checked ", .kind = .normal },
-        .{ .text = checked_text, .kind = .detail },
-        .{ .text = checked_unit, .kind = .normal },
-        .{ .text = ", issues ", .kind = .normal },
-        .{ .text = issues_text, .kind = issue_kind },
-    };
-    emit.resultSegments(ctx, .verify, &segments);
-}
 
 pub fn handleVerify(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {
     const verify_store = args.getBool("store");
@@ -103,7 +80,7 @@ pub fn handleVerify(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
         emit.stepStartLast(ctx, .verify, "gc-roots", step_index == step_count);
     }
 
-    var result = verify_mod.verifyAll(ctx, opts) catch |err| {
+    const report = verify_mod.verifyAll(ctx, opts) catch |err| {
         emit.phaseEnd(ctx, .verify, false);
         const message = switch (err) {
             verify_mod.VerifyError.PermissionDenied => "permission denied",
@@ -113,58 +90,26 @@ pub fn handleVerify(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
         };
         return try command.errorResult(ctx, err, message);
     };
-    defer result.deinit(ctx.allocator);
 
-    // The summary and the issues are the report the command was asked for,
-    // so they are its result, whether or not issues were found.
-    emit.resultLine(ctx, .verify, "verify summary:");
-    if (opts.verify_store) {
-        emitVerifySummaryRow(ctx, "store", result.store_checked, "", result.store_issues);
-    }
-    if (opts.verify_profiles) {
-        emitVerifySummaryRow(ctx, "profiles", result.profile_realizations_checked, " realizations", result.profile_issues);
-    }
-    if (opts.verify_gc_roots) {
-        emitVerifySummaryRow(ctx, "gc-roots", result.gc_roots_checked, "", result.gc_roots_issues);
-    }
-
-    if (result.issues.items.len == 0) {
-        emit.resultLine(ctx, .verify, "no issues found.");
-    } else {
-        emit.resultLine(ctx, .verify, "issues:");
-        for (result.issues.items) |issue| {
-            const issue_segments = [_]ui.Segment{
-                .{ .text = "  [", .kind = .normal },
-                .{ .text = kindLabel(issue.kind), .kind = .label },
-                .{ .text = "] ", .kind = .normal },
-                .{ .text = issue.path, .kind = .detail },
-                .{ .text = ": ", .kind = .normal },
-                .{ .text = issue.message, .kind = .normal },
-            };
-            emit.resultSegments(ctx, .verify, &issue_segments);
-        }
-    }
-
-    const success = result.issues.items.len == 0;
-    const exit_code: u8 = if (success) 0 else 1;
-
-    if (opts.verify_store) emit.stepEnd(ctx, .verify, "store", result.store_issues == 0);
-    if (opts.verify_profiles) emit.stepEnd(ctx, .verify, "profiles", result.profile_issues == 0);
-    if (opts.verify_gc_roots) emit.stepEnd(ctx, .verify, "gc-roots", result.gc_roots_issues == 0);
+    const success = report.issues.items.len == 0;
+    if (opts.verify_store) emit.stepEnd(ctx, .verify, "store", report.store_issues == 0);
+    if (opts.verify_profiles) emit.stepEnd(ctx, .verify, "profiles", report.profile_issues == 0);
+    if (opts.verify_gc_roots) emit.stepEnd(ctx, .verify, "gc-roots", report.gc_roots_issues == 0);
     emit.phaseEnd(ctx, .verify, success);
 
-    return types.CommandResult{
+    // The summary and the issues are the report the command was asked for,
+    // so they are its result whether or not issues were found; issues also
+    // make it a failure.
+    return .{
         .success = success,
-        .exit_code = exit_code,
-    };
-}
-
-fn kindLabel(kind: verify_mod.IssueKind) []const u8 {
-    return switch (kind) {
-        .store => "store",
-        .profile => "profile",
-        .gc_roots => "gc-roots",
-        .trust => "trust",
+        .exit_code = if (success) 0 else 1,
+        .failure = if (success) null else .{ .code = .failed, .summary = "verification found issues" },
+        .payload = .{ .verification = .{
+            .report = report,
+            .store = opts.verify_store,
+            .profiles = opts.verify_profiles,
+            .gc_roots = opts.verify_gc_roots,
+        } },
     };
 }
 
