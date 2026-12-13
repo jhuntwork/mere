@@ -12,6 +12,7 @@ const types = @import("types.zig");
 const pin_cmd = @import("commands/pin.zig");
 const profile_cmd = @import("commands/profile.zig");
 const generation_cmd = @import("commands/generation.zig");
+const verify_cmd = @import("commands/verify.zig");
 const search_cmd = @import("commands/search.zig");
 const payload = @import("payload.zig");
 const shell_cmd = @import("commands/shell.zig");
@@ -326,7 +327,7 @@ const JsonRun = struct {
     parsed: std.json.Parsed(std.json.Value),
     /// Lines the emitter would have written to stdout.
     result_lines: usize,
-    /// stderr got the failure's error line.
+    /// stderr got an error line.
     error_line: bool,
 
     fn deinit(self: *JsonRun) void {
@@ -343,8 +344,12 @@ const JsonRun = struct {
 };
 
 fn runJson(argv: []const []const u8, meta: command.CommandMeta, handler: command.CommandHandler) !JsonRun {
+    return runJsonAt("/test", argv, meta, handler);
+}
+
+fn runJsonAt(root: []const u8, argv: []const []const u8, meta: command.CommandMeta, handler: command.CommandHandler) !JsonRun {
     const testing = std.testing;
-    var ctx = mere.Context.init(testing.allocator, "/test");
+    var ctx = mere.Context.init(testing.allocator, root);
     defer ctx.deinit();
     var capture = CaptureEmitter.init(testing.allocator);
     defer capture.deinit();
@@ -374,7 +379,9 @@ fn runJson(argv: []const []const u8, meta: command.CommandMeta, handler: command
         .exit = exit,
         .parsed = parsed,
         .result_lines = capture.result_lines,
-        .error_line = capture.contains("error: mere probe failed"),
+        .error_line = for (capture.lines.items) |line| {
+            if (std.mem.startsWith(u8, line, "error: ")) break true;
+        } else false,
     };
 }
 
@@ -518,15 +525,27 @@ fn failureWithPayload(_: *mere.Context, _: *const types.ParsedArgs) mere.errors.
     return .{ .success = false, .exit_code = 1, .payload = .{ .profiles = null } };
 }
 
-test "--json still writes the error line of a failure that carries a payload" {
+test "--json writes a failure's report beside its error, and the error line" {
     const testing = std.testing;
-    var run = try runJson(&.{ "mere", "--json", "probe" }, .{ .name = "probe", .description = "d", .result = .profiles }, failureWithPayload);
-    defer run.deinit();
-    try testing.expectEqual(@as(u8, 1), run.exit);
-    try testing.expectEqualStrings("failed", run.err("code").string);
-    // Without --json the payload is the report and the error line is left
-    // out; under --json the payload is not written, so the line is.
-    try testing.expect(run.error_line);
+    {
+        // The payload is the command's declared result: a report, such as a
+        // verification with issues, written as the document's result.
+        var run = try runJson(&.{ "mere", "--json", "probe" }, .{ .name = "probe", .description = "d", .result = .profiles }, failureWithPayload);
+        defer run.deinit();
+        try testing.expectEqual(@as(u8, 1), run.exit);
+        try testing.expect(!run.get("ok").bool);
+        try testing.expectEqualStrings("failed", run.err("code").string);
+        try testing.expectEqual(@as(usize, 0), run.get("result").object.get("profiles").?.array.items.len);
+        try testing.expect(run.error_line);
+    }
+    {
+        // Any other payload is not written.
+        var run = try runJson(&.{ "mere", "--json", "probe" }, .{ .name = "probe", .description = "d", .result = .search_hits }, failureWithPayload);
+        defer run.deinit();
+        try testing.expectEqual(@as(u8, 1), run.exit);
+        try testing.expect(run.parsed.value.object.get("result") == null);
+        try testing.expect(run.error_line);
+    }
 }
 
 test "--json never writes an empty result for a command that returned none" {
@@ -1422,6 +1441,113 @@ test "profile list returns every profile, sorted, as a payload and renders it" {
     try testing.expect(system.get("current_generation").? == .null);
     try testing.expectEqual(@as(i64, 0), system.get("generations").?.integer);
     try testing.expectEqualStrings("published", listed[2].object.get("state").?.string);
+}
+
+test "store verify returns its report as a payload, with a failure when it finds issues" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+
+    try tmp.dir.createDirPath(io, "mere/store");
+    try tmp.dir.createDirPath(io, "mere/profiles/system");
+    try tmp.dir.createDirPath(io, "mere/gc-roots");
+
+    // The store check needs trusted keys, which a test root has none of.
+    var args = types.ParsedArgs.init(testing.allocator);
+    defer args.deinit();
+    try args.flags.put("profiles", .{ .bool = true });
+    try args.flags.put("gc-roots", .{ .bool = true });
+
+    {
+        const result = try verify_cmd.handleVerify(&ctx, &args);
+        try testing.expect(result.success);
+        try testing.expect(result.failure == null);
+        var data = result.payload.?;
+        defer data.deinit(testing.allocator);
+        const verification = &data.verification;
+        try testing.expect(!verification.store and verification.profiles and verification.gc_roots);
+        try testing.expectEqual(@as(usize, 0), verification.report.issues.items.len);
+    }
+
+    // A regular file among the GC roots is an issue.
+    try tmp.dir.writeFile(io, .{ .sub_path = "mere/gc-roots/stray", .data = "" });
+    const result = try verify_cmd.handleVerify(&ctx, &args);
+    var data = result.payload.?;
+    defer data.deinit(testing.allocator);
+    try testing.expect(!result.success);
+    try testing.expectEqual(@as(u8, 1), result.exit_code);
+    try testing.expectEqual(mere.errors.Code.failed, result.failure.?.code);
+    const report = &data.verification.report;
+    try testing.expectEqual(@as(usize, 1), report.issues.items.len);
+    try testing.expectEqual(mere.verify.IssueKind.gc_roots, report.issues.items[0].kind);
+    try testing.expectEqual(@as(usize, 1), report.gc_roots_issues);
+
+    capture.clear();
+    payload.renderHuman(&ctx, .verify, &data);
+    try testing.expectEqual(@as(usize, 5), capture.result_lines);
+    try testing.expectEqualStrings("verify summary:", capture.lines.items[0]);
+    try testing.expectEqualStrings("  profiles: checked 0 realizations, issues 0", capture.lines.items[1]);
+    try testing.expect(std.mem.startsWith(u8, capture.lines.items[2], "  gc-roots: checked "));
+    try testing.expect(std.mem.endsWith(u8, capture.lines.items[2], ", issues 1"));
+    try testing.expectEqualStrings("issues:", capture.lines.items[3]);
+    try testing.expect(std.mem.startsWith(u8, capture.lines.items[4], "  [gc-roots] "));
+
+    var view = try viewOf(&data);
+    defer view.deinit();
+    const object = view.value.object;
+    try testing.expect(object.get("store").? == .null);
+    try testing.expectEqual(@as(i64, 0), object.get("profiles").?.object.get("issues").?.integer);
+    try testing.expectEqual(@as(i64, 1), object.get("gc_roots").?.object.get("issues").?.integer);
+    const issues = object.get("issues").?.array.items;
+    try testing.expectEqual(@as(usize, 1), issues.len);
+    try testing.expectEqualStrings("gc_roots", issues[0].object.get("kind").?.string);
+    try testing.expect(std.mem.endsWith(u8, issues[0].object.get("path").?.string, "stray"));
+}
+
+test "--json store verify writes its report, beside the failure when it finds issues" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.createDirPath(io, "mere/profiles/system");
+    try tmp.dir.createDirPath(io, "mere/gc-roots");
+
+    const verify = try verify_cmd.createCommand(testing.allocator);
+    defer {
+        verify.deinit();
+        testing.allocator.destroy(verify);
+    }
+    // The store check needs trusted keys, which a test root has none of.
+    const argv = [_][]const u8{ "mere", "--json", "verify", "--profiles", "--gc-roots" };
+    {
+        var run = try runJsonAt(root, &argv, verify.meta, verify.handler);
+        defer run.deinit();
+        try testing.expectEqual(@as(u8, 0), run.exit);
+        const result = run.get("result").object;
+        try testing.expect(result.get("store").? == .null);
+        try testing.expectEqual(@as(usize, 0), result.get("issues").?.array.items.len);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "mere/gc-roots/stray", .data = "" });
+    var run = try runJsonAt(root, &argv, verify.meta, verify.handler);
+    defer run.deinit();
+    try testing.expectEqual(@as(u8, 1), run.exit);
+    try testing.expectEqualStrings("failed", run.err("code").string);
+    try testing.expectEqualStrings("verification found issues", run.err("message").string);
+    const result = run.get("result").object;
+    try testing.expectEqual(@as(i64, 1), result.get("gc_roots").?.object.get("issues").?.integer);
+    try testing.expectEqual(@as(usize, 1), result.get("issues").?.array.items.len);
+    try testing.expect(run.error_line);
 }
 
 test "generation list returns each generation's state as a payload and renders it" {

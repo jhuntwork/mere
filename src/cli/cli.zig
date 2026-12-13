@@ -93,7 +93,7 @@ pub const CLI = struct {
             .resources => "out of memory",
             else => "failed",
         };
-        return self.writeJsonFailure(ctx, null, .{ .code = code, .summary = summary }, if (exit_code == 0) 1 else exit_code);
+        return self.writeJsonFailure(ctx, null, .{ .code = code, .summary = summary }, if (exit_code == 0) 1 else exit_code, null);
     }
 
     /// Report a failure in setting up, before `execute` can run. Under
@@ -122,7 +122,7 @@ pub const CLI = struct {
             .frames = &.{},
             .hint = null,
         };
-        renderFailureDocument(out, null, exit_code, view) catch |write_err| {
+        renderFailureDocument(ctx.allocator, out, null, exit_code, view, null) catch |write_err| {
             emit.logFmtSeverity(ctx, null, .err, "error: cannot write to stdout ({s})", .{@errorName(write_err)});
             return 1;
         };
@@ -457,7 +457,6 @@ pub const CLI = struct {
         // A successful command's message is its result and goes to stdout;
         // a failure goes to stderr with everything else.
         var exit_code = result.exit_code;
-        const had_payload = result.payload != null;
         if (result.payload) |*data| {
             defer data.deinit(ctx.allocator);
             std.debug.assert(result.message == null and result.segments == null);
@@ -476,36 +475,35 @@ pub const CLI = struct {
                 emit.resultLine(ctx, phase, msg);
             }
         }
-        if (!result.success) reportFailure(ctx, phase, args.command_path, &result, had_payload);
+        if (!result.success) reportFailure(ctx, phase, args.command_path, &result);
         return exit_code;
     }
 
     /// A failure's error line and notes, on stderr. A failure that carries a
-    /// payload reported it as its result, so it gets only the notes.
+    /// payload, such as a verification report with issues, gets them too:
+    /// the report is the result, and the error line says why the exit
+    /// status is not 0.
     fn reportFailure(
         ctx: *mere.Context,
         phase: ?mere.ui.Phase,
         command_path: []const []const u8,
         result: *const types.CommandResult,
-        had_payload: bool,
     ) void {
-        if (!had_payload) {
-            if (result.segments) |segments| {
-                emit.logSegmentsSeverity(ctx, phase, .err, segments);
-            } else if (result.message) |msg| {
-                const error_segments = [_]mere.ui.Segment{
-                    .{ .text = "error", .kind = .err },
-                    .{ .text = ": ", .kind = .normal },
-                    .{ .text = msg, .kind = .normal },
-                };
-                emit.logSegmentsSeverity(ctx, phase, .err, &error_segments);
-            } else {
-                // Every failure gets exactly one error line, even from a
-                // handler that reported nothing, so a non-zero exit is never
-                // silent.
-                var name_buf: [128]u8 = undefined;
-                emit.logFmtSeverity(ctx, phase, .err, "error: {s} failed", .{joinCommandPath(&name_buf, command_path)});
-            }
+        if (result.segments) |segments| {
+            emit.logSegmentsSeverity(ctx, phase, .err, segments);
+        } else if (result.message orelse if (result.failure) |failure| failure.summary else null) |msg| {
+            const error_segments = [_]mere.ui.Segment{
+                .{ .text = "error", .kind = .err },
+                .{ .text = ": ", .kind = .normal },
+                .{ .text = msg, .kind = .normal },
+            };
+            emit.logSegmentsSeverity(ctx, phase, .err, &error_segments);
+        } else {
+            // Every failure gets exactly one error line, even from a
+            // handler that reported nothing, so a non-zero exit is never
+            // silent.
+            var name_buf: [128]u8 = undefined;
+            emit.logFmtSeverity(ctx, phase, .err, "error: {s} failed", .{joinCommandPath(&name_buf, command_path)});
         }
         for (result.notes) |note| {
             emit.logFmtSeverity(ctx, phase, .err, "  {s}", .{note});
@@ -532,19 +530,24 @@ pub const CLI = struct {
             // returns none, or another, is a bug.
             const summary = "the command did not return the result it declares";
             emit.logFmtSeverity(ctx, phase, .err, "error: internal error: {s}", .{summary});
-            return self.writeJsonFailure(ctx, phase, .{ .code = .internal, .summary = summary }, mere.errors.Code.internal.class().exitCode());
+            return self.writeJsonFailure(ctx, phase, .{ .code = .internal, .summary = summary }, mere.errors.Code.internal.class().exitCode(), null);
         }
 
-        // A payload is not written for a failure, so the error line is
-        // reported even when there is one.
-        reportFailure(ctx, phase, command_path, result, false);
+        // A failure that carries the command's declared result, such as a
+        // verification that found issues, writes it beside the error. Any
+        // other payload is not written.
+        const report: ?*const payload.Payload = if (result.payload) |*data|
+            (if (std.meta.activeTag(data.*) == cmd.meta.result.? and data.* != .surface) data else null)
+        else
+            null;
+        reportFailure(ctx, phase, command_path, result);
         const failure = result.failure orelse types.Failure{
             .code = .failed,
             .summary = result.message orelse
                 (if (result.segments) |segments| segmentText(ctx, segments) else null) orelse
                 "the command failed",
         };
-        return self.writeJsonFailure(ctx, phase, failure, result.exit_code);
+        return self.writeJsonFailure(ctx, phase, failure, result.exit_code, report);
     }
 
     /// Write `{"ok": true, "result": ...}` and return the exit status.
@@ -562,8 +565,11 @@ pub const CLI = struct {
         return self.writeJsonDocument(ctx, phase, doc.written(), 0);
     }
 
-    /// Write `{"ok": false, "error": ...}` and return the exit status.
-    fn writeJsonFailure(self: *CLI, ctx: *mere.Context, phase: ?mere.ui.Phase, failure: types.Failure, exit_code: u8) u8 {
+    /// Write `{"ok": false, "error": ...}`, with the command's `result` when
+    /// the failure carries one, and return the exit status.
+    fn writeJsonFailure(self: *CLI, ctx: *mere.Context, phase: ?mere.ui.Phase, failure: types.Failure, exit_code: u8, report: ?*const payload.Payload) u8 {
+        var arena: std.heap.ArenaAllocator = .init(ctx.allocator);
+        defer arena.deinit();
         var doc: std.Io.Writer.Allocating = .init(ctx.allocator);
         defer doc.deinit();
         const view: payload.ErrorView = .{
@@ -577,7 +583,7 @@ pub const CLI = struct {
             .frames = failure.frames,
             .hint = failure.hint,
         };
-        renderFailureDocument(&doc.writer, self.json.command, exit_code, view) catch |err| {
+        renderFailureDocument(arena.allocator(), &doc.writer, self.json.command, exit_code, view, report) catch |err| {
             self.json.written = true;
             emit.logFmtSeverity(ctx, phase, .err, "error: cannot write the failure as JSON ({s})", .{@errorName(err)});
             return 1;
@@ -617,7 +623,14 @@ pub const CLI = struct {
         try out.writeByte('\n');
     }
 
-    fn renderFailureDocument(out: *std.Io.Writer, command_name: ?[]const u8, exit_code: u8, view: payload.ErrorView) !void {
+    fn renderFailureDocument(
+        arena: std.mem.Allocator,
+        out: *std.Io.Writer,
+        command_name: ?[]const u8,
+        exit_code: u8,
+        view: payload.ErrorView,
+        report: ?*const payload.Payload,
+    ) !void {
         var jw: std.json.Stringify = .{ .writer = out };
         try jw.beginObject();
         try jw.objectField("schema_version");
@@ -630,6 +643,10 @@ pub const CLI = struct {
         try jw.write(exit_code);
         try jw.objectField("error");
         try jw.write(view);
+        if (report) |data| {
+            try jw.objectField("result");
+            try payload.writeJson(arena, data, &jw);
+        }
         try jw.endObject();
         try out.writeByte('\n');
     }
@@ -644,7 +661,7 @@ pub const CLI = struct {
         const hint = code.hint(&hint_buf, "");
         emit.logFmtSeverity(ctx, phase, .err, "error: {s}", .{summary});
         if (hint) |text| emit.logFmtSeverity(ctx, phase, .err, "  fix: {s}", .{text});
-        return self.writeJsonFailure(ctx, phase, .{ .code = code, .summary = summary, .hint = hint }, code.class().exitCode());
+        return self.writeJsonFailure(ctx, phase, .{ .code = code, .summary = summary, .hint = hint }, code.class().exitCode(), null);
     }
 
     /// The text of a handler's failure segments, in the diagnostic arena.

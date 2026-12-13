@@ -34,6 +34,15 @@ pub const GenerationSummary = struct {
     kept: bool,
 };
 
+/// What `mere store verify` checked and found.
+pub const Verification = struct {
+    report: mere.verify.VerifyResult,
+    /// Which checks ran.
+    store: bool,
+    profiles: bool,
+    gc_roots: bool,
+};
+
 /// What an install, upgrade, uninstall or profile apply changed, or with
 /// `--dry-run` would change.
 pub const Change = struct {
@@ -87,6 +96,9 @@ pub const Payload = union(enum) {
     /// `mere store generation list`: the system profile's generations, oldest
     /// first.
     generations: []GenerationSummary,
+    /// `mere store verify`: the report, whether or not it found issues. A
+    /// report with issues is returned with a failure.
+    verification: Verification,
     /// `mere install`, `upgrade`, `uninstall` and `profile apply`.
     change: *Change,
     /// `mere describe`: the description of the command surface, which the
@@ -106,6 +118,7 @@ pub const Payload = union(enum) {
                 allocator.free(profiles);
             },
             .generations => |generations| allocator.free(generations),
+            .verification => |*verification| verification.report.deinit(allocator),
             .change => |change| Change.destroy(change, allocator),
             .surface => {},
         }
@@ -123,6 +136,7 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
         .search_hits => |hits| for (hits) |hit| renderSearchHit(ctx, phase, hit),
         .profiles => |maybe| renderProfiles(ctx, phase, maybe),
         .generations => |generations| renderGenerations(ctx, phase, generations),
+        .verification => |*verification| renderVerification(ctx, phase, verification),
         .change => |change| renderChange(ctx, phase, change),
         .surface => unreachable,
     }
@@ -144,6 +158,7 @@ pub fn View(comptime tag: Tag) type {
         .search_hits => SearchView,
         .profiles => ProfilesView,
         .generations => GenerationsView,
+        .verification => VerificationView,
         .change => ChangeView,
         .surface => void,
     };
@@ -189,6 +204,27 @@ pub const GenerationsView = struct {
     profile: []const u8,
     /// Oldest first; empty when the profile has none.
     generations: []const GenerationSummary,
+};
+
+pub const VerificationView = struct {
+    /// Each check is null when it did not run.
+    store: ?Check,
+    profiles: ?Check,
+    gc_roots: ?Check,
+    /// Every issue found, in the order found.
+    issues: []const Issue,
+
+    pub const Check = struct {
+        /// Store objects, profile realizations or GC roots checked.
+        checked: usize,
+        issues: usize,
+    };
+
+    pub const Issue = struct {
+        kind: mere.verify.IssueKind,
+        path: []const u8,
+        message: []const u8,
+    };
 };
 
 pub const ChangeView = struct {
@@ -291,6 +327,17 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
             try jw.write(ProfilesView{ .profiles = views });
         },
         .generations => |generations| try jw.write(GenerationsView{ .profile = "system", .generations = generations }),
+        .verification => |*verification| {
+            const report = &verification.report;
+            const issues = try arena.alloc(VerificationView.Issue, report.issues.items.len);
+            for (report.issues.items, issues) |issue, *view| view.* = .{ .kind = issue.kind, .path = issue.path, .message = issue.message };
+            try jw.write(VerificationView{
+                .store = if (verification.store) .{ .checked = report.store_checked, .issues = report.store_issues } else null,
+                .profiles = if (verification.profiles) .{ .checked = report.profile_realizations_checked, .issues = report.profile_issues } else null,
+                .gc_roots = if (verification.gc_roots) .{ .checked = report.gc_roots_checked, .issues = report.gc_roots_issues } else null,
+                .issues = issues,
+            });
+        },
         .change => |change| {
             const recorded = change.plans.plans.items;
             const plans = try arena.alloc(ChangeView.Plan, recorded.len);
@@ -343,6 +390,58 @@ fn renderGenerations(ctx: *mere.Context, phase: ?ui.Phase, generations: []const 
         }
     }
     emit.resultLine(ctx, phase, "Legend: * = current, R = rooted (GC protected), K = explicitly kept");
+}
+
+fn renderVerification(ctx: *mere.Context, phase: ?ui.Phase, verification: *const Verification) void {
+    const report = &verification.report;
+    emit.resultLine(ctx, phase, "verify summary:");
+    if (verification.store) renderVerifyCheck(ctx, phase, "store", report.store_checked, "", report.store_issues);
+    if (verification.profiles) renderVerifyCheck(ctx, phase, "profiles", report.profile_realizations_checked, " realizations", report.profile_issues);
+    if (verification.gc_roots) renderVerifyCheck(ctx, phase, "gc-roots", report.gc_roots_checked, "", report.gc_roots_issues);
+
+    if (report.issues.items.len == 0) {
+        emit.resultLine(ctx, phase, "no issues found.");
+        return;
+    }
+    emit.resultLine(ctx, phase, "issues:");
+    for (report.issues.items) |issue| {
+        const segments = [_]ui.Segment{
+            .{ .text = "  [", .kind = .normal },
+            .{ .text = issueKindLabel(issue.kind), .kind = .label },
+            .{ .text = "] ", .kind = .normal },
+            .{ .text = issue.path, .kind = .detail },
+            .{ .text = ": ", .kind = .normal },
+            .{ .text = issue.message, .kind = .normal },
+        };
+        emit.resultSegments(ctx, phase, &segments);
+    }
+}
+
+fn renderVerifyCheck(ctx: *mere.Context, phase: ?ui.Phase, subject: []const u8, checked: usize, checked_unit: []const u8, issues: usize) void {
+    var checked_buf: [32]u8 = undefined;
+    var issues_buf: [32]u8 = undefined;
+    // A usize has at most 20 digits.
+    const checked_text = std.mem.print(&checked_buf, "{d}", .{checked}) catch unreachable;
+    const issues_text = std.mem.print(&issues_buf, "{d}", .{issues}) catch unreachable;
+    const segments = [_]ui.Segment{
+        .{ .text = "  ", .kind = .normal },
+        .{ .text = subject, .kind = .label },
+        .{ .text = ": checked ", .kind = .normal },
+        .{ .text = checked_text, .kind = .detail },
+        .{ .text = checked_unit, .kind = .normal },
+        .{ .text = ", issues ", .kind = .normal },
+        .{ .text = issues_text, .kind = if (issues > 0) .warn else .detail },
+    };
+    emit.resultSegments(ctx, phase, &segments);
+}
+
+fn issueKindLabel(kind: mere.verify.IssueKind) []const u8 {
+    return switch (kind) {
+        .store => "store",
+        .profile => "profile",
+        .gc_roots => "gc-roots",
+        .trust => "trust",
+    };
 }
 
 fn renderChange(ctx: *mere.Context, phase: ?ui.Phase, change: *const Change) void {
