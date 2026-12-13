@@ -103,8 +103,8 @@ pub fn main(init: std.process.Init) !void {
 
     // Apply --root flag override (takes precedence over MERE_ROOT env)
     if (global_options.root) |root_path| {
-        ctx.setRoot(root_path) catch {
-            std.process.exit(1);
+        ctx.setRoot(root_path) catch |err| {
+            std.process.exit(cli.CLI.reportSetupFailure(&ctx, args, &stdout_writer.interface, err, "cannot use the storage root"));
         };
     }
 
@@ -136,7 +136,9 @@ pub fn main(init: std.process.Init) !void {
     defer root_command.deinit();
 
     // Create and register all commands
-    try registerCommands(allocator, &cli_system, &root_command);
+    registerCommands(allocator, &cli_system, &root_command) catch |err| {
+        std.process.exit(cli.CLI.reportSetupFailure(&ctx, args, &stdout_writer.interface, err, "cannot set up the commands"));
+    };
 
     // Set the root command
     cli_system.setRootCommand(&root_command);

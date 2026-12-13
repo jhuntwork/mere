@@ -85,6 +85,11 @@ pub fn setSurface(program_name: []const u8, global_flags: []const types.Flag, ro
     surface = .{ .program_name = program_name, .global_flags = global_flags, .root = root };
 }
 
+/// Forget the surface, for a test whose command tree is about to be freed.
+pub fn clearSurface() void {
+    surface = null;
+}
+
 const describe_meta = command.CommandMeta{
     .group = "Introspection",
     .order = 200,

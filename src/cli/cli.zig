@@ -96,6 +96,43 @@ pub const CLI = struct {
         return self.writeJsonFailure(ctx, null, .{ .code = code, .summary = summary }, if (exit_code == 0) 1 else exit_code);
     }
 
+    /// Report a failure in setting up, before `execute` can run. Under
+    /// `--json` stdout must still carry a document, so it gets one naming
+    /// no command. The error line goes to stderr either way. Returns the
+    /// exit status: the error code's, or 1 if the document cannot be written.
+    pub fn reportSetupFailure(
+        ctx: *mere.Context,
+        args: []const []const u8,
+        out: *std.Io.Writer,
+        err: anyerror,
+        summary: []const u8,
+    ) u8 {
+        const code = mere.errors.Code.of(err);
+        const exit_code = code.class().exitCode();
+        const detail = mere.errors.getUserFriendlyMessage(err);
+        emit.logFmtSeverity(ctx, null, .err, "error: {s}: {s}", .{ summary, detail });
+        if (!wantsJson(args)) return exit_code;
+
+        const view: payload.ErrorView = .{
+            .code = code,
+            .class = code.class(),
+            .message = summary,
+            .subject = null,
+            .detail = detail,
+            .frames = &.{},
+            .hint = null,
+        };
+        renderFailureDocument(out, null, exit_code, view) catch |write_err| {
+            emit.logFmtSeverity(ctx, null, .err, "error: cannot write to stdout ({s})", .{@errorName(write_err)});
+            return 1;
+        };
+        out.flush() catch |write_err| {
+            emit.logFmtSeverity(ctx, null, .err, "error: cannot write to stdout ({s})", .{@errorName(write_err)});
+            return 1;
+        };
+        return exit_code;
+    }
+
     /// Whether the invocation asks for `--json`: the flag anywhere before a
     /// `--`, as global flags may be. It is read before anything else, so that
     /// a failure to parse the rest is reported as a document too.
@@ -485,7 +522,6 @@ pub const CLI = struct {
         command_path: []const []const u8,
         result: *types.CommandResult,
     ) u8 {
-        const had_payload = result.payload != null;
         defer if (result.payload) |*data| data.deinit(ctx.allocator);
 
         if (result.success) {
@@ -499,7 +535,9 @@ pub const CLI = struct {
             return self.writeJsonFailure(ctx, phase, .{ .code = .internal, .summary = summary }, mere.errors.Code.internal.class().exitCode());
         }
 
-        reportFailure(ctx, phase, command_path, result, had_payload);
+        // A payload is not written for a failure, so the error line is
+        // reported even when there is one.
+        reportFailure(ctx, phase, command_path, result, false);
         const failure = result.failure orelse types.Failure{
             .code = .failed,
             .summary = result.message orelse

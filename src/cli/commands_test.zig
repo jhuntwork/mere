@@ -325,6 +325,8 @@ const JsonRun = struct {
     parsed: std.json.Parsed(std.json.Value),
     /// Lines the emitter would have written to stdout.
     result_lines: usize,
+    /// stderr got the failure's error line.
+    error_line: bool,
 
     fn deinit(self: *JsonRun) void {
         self.parsed.deinit();
@@ -367,7 +369,12 @@ fn runJson(argv: []const []const u8, meta: command.CommandMeta, handler: command
     // A failure's document carries the process's exit status.
     try testing.expectEqual(exit == 0, doc.get("ok").?.bool);
     if (exit != 0) try testing.expectEqual(@as(i64, exit), doc.get("exit").?.integer);
-    return .{ .exit = exit, .parsed = parsed, .result_lines = capture.result_lines };
+    return .{
+        .exit = exit,
+        .parsed = parsed,
+        .result_lines = capture.result_lines,
+        .error_line = capture.contains("error: mere probe failed"),
+    };
 }
 
 fn noProfilesHandler(_: *mere.Context, _: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
@@ -465,6 +472,62 @@ test "--json reports an invocation that fails before any handler as a document" 
     }
 }
 
+test "a failure in setting up is a document under --json and nothing on stdout without it" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/test");
+    defer ctx.deinit();
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+
+    var plain: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer plain.deinit();
+    const plain_exit = cli_mod.CLI.reportSetupFailure(&ctx, &.{ "mere", "--root", "r", "search", "x" }, &plain.writer, error.OutOfMemory, "cannot set up");
+    try testing.expectEqual(@as(u8, 12), plain_exit);
+    try testing.expectEqual(@as(usize, 0), plain.written().len);
+    // Never silent: the error line goes to stderr with or without --json.
+    try testing.expect(capture.contains("error: cannot set up: "));
+    capture.clear();
+
+    // A document that cannot be written exits 1, and says so on stderr.
+    var failing: std.Io.Writer = .failing;
+    try testing.expectEqual(@as(u8, 1), cli_mod.CLI.reportSetupFailure(&ctx, &.{ "mere", "--json", "search", "x" }, &failing, error.OutOfMemory, "cannot set up"));
+    try testing.expect(capture.contains("error: cannot set up: "));
+    try testing.expect(capture.contains("error: cannot write to stdout"));
+    capture.clear();
+
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const exit = cli_mod.CLI.reportSetupFailure(&ctx, &.{ "mere", "--root", "r", "search", "x", "--json" }, &out.writer, error.OutOfMemory, "cannot set up");
+    try testing.expectEqual(plain_exit, exit);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    const doc = parsed.value.object;
+    try testing.expect(!doc.get("ok").?.bool);
+    try testing.expect(doc.get("command").? == .null);
+    try testing.expectEqual(@as(i64, 12), doc.get("exit").?.integer);
+    const failure = doc.get("error").?.object;
+    try testing.expectEqualStrings("resources", failure.get("code").?.string);
+    try testing.expectEqualStrings("cannot set up", failure.get("message").?.string);
+    try testing.expectEqualStrings(mere.errors.getUserFriendlyMessage(error.OutOfMemory), failure.get("detail").?.string);
+    try testing.expect(capture.contains("error: cannot set up: "));
+}
+
+fn failureWithPayload(_: *mere.Context, _: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
+    return .{ .success = false, .exit_code = 1, .payload = .{ .profiles = null } };
+}
+
+test "--json still writes the error line of a failure that carries a payload" {
+    const testing = std.testing;
+    var run = try runJson(&.{ "mere", "--json", "probe" }, .{ .name = "probe", .description = "d", .result = .profiles }, failureWithPayload);
+    defer run.deinit();
+    try testing.expectEqual(@as(u8, 1), run.exit);
+    try testing.expectEqualStrings("failed", run.err("code").string);
+    // Without --json the payload is the report and the error line is left
+    // out; under --json the payload is not written, so the line is.
+    try testing.expect(run.error_line);
+}
+
 test "--json never writes an empty result for a command that returned none" {
     const testing = std.testing;
     var run = try runJson(&.{ "mere", "--json", "probe" }, .{ .name = "probe", .description = "d", .result = .profiles }, answeringHandler);
@@ -483,6 +546,7 @@ test "describe writes the same description with and without --json" {
     try main_mod.registerCommands(a, &cli, &root);
     cli.setRootCommand(&root);
     describe.setSurface("mere", &json_test_flags, &root);
+    defer describe.clearSurface();
 
     var ctx = mere.Context.init(testing.allocator, "/test");
     defer ctx.deinit();
