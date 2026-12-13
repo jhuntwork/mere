@@ -7,6 +7,7 @@ const help = @import("help.zig");
 const command = @import("command.zig");
 const describe = @import("describe.zig");
 const suggest = @import("suggest.zig");
+const pager = @import("pager.zig");
 const MereError = mere.errors.MereError;
 const path = mere.path;
 const emit = mere.ui.emit;
@@ -26,6 +27,9 @@ pub const CLI = struct {
     /// documents and the `describe` document. Null means stdout; `main`
     /// passes the writer the emitter's results use, and tests a buffer.
     result_out: ?*std.Io.Writer = null,
+    /// `result_out` is a terminal, so a long raw result such as a diff goes
+    /// through a pager.
+    result_tty: bool = false,
     /// `result_out`, or stdout, for the invocation being executed.
     out: *std.Io.Writer = undefined,
     json: JsonState = .{},
@@ -463,6 +467,11 @@ pub const CLI = struct {
             if (data.* == .surface) {
                 describe.writeSurfaceDocument(ctx.allocator, self.out) catch |err| {
                     emit.logFmtSeverity(ctx, phase, .err, "error: internal error: cannot write the description ({s})", .{@errorName(err)});
+                    exit_code = 1;
+                };
+            } else if (payload.rawHuman(data)) |bytes| {
+                pager.write(self.out, self.result_tty, bytes) catch |err| {
+                    emit.logFmtSeverity(ctx, phase, .err, "error: cannot write the result ({s})", .{@errorName(err)});
                     exit_code = 1;
                 };
             } else {

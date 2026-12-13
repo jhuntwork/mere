@@ -126,6 +126,7 @@ pub fn main(init: std.process.Init) !void {
     if (cli.CLI.wantsJson(args)) ui_emitter.setResultWriter(&discarding.writer, false);
     ctx.setEmitter(&ui_emitter.emitter);
     cli_system.result_out = &stdout_writer.interface;
+    cli_system.result_tty = stdout_tty;
 
     // Create the root command
     const root_meta = command.CommandMeta{

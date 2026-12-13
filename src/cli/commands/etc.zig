@@ -8,78 +8,6 @@ const path = mere.path;
 // Import etc module
 const etc = @import("mere").etc;
 
-fn writeStdout(bytes: []const u8) !void {
-    var stdout_buf: [4096]u8 = undefined;
-    var stdout_writer = std.Io.File.stdout().writer(path.currentIo(), &stdout_buf);
-    try stdout_writer.interface.writeAll(bytes);
-    try stdout_writer.interface.flush();
-}
-
-fn stdoutIsTty() bool {
-    return std.Io.File.stdout().isTty(path.currentIo()) catch false;
-}
-
-fn mapPagerError(err: anyerror) MereError {
-    return switch (err) {
-        error.OutOfMemory => MereError.OutOfMemory,
-        else => MereError.FileSystem,
-    };
-}
-
-fn tryPageWithArgv(argv: []const []const u8, input: []const u8) MereError!bool {
-    var child = std.process.spawn(path.currentIo(), .{
-        .argv = argv,
-        .stdin = .pipe,
-        .stdout = .inherit,
-        .stderr = .inherit,
-    }) catch |err| {
-        return switch (err) {
-            error.FileNotFound => false,
-            else => mapPagerError(err),
-        };
-    };
-    defer child.kill(path.currentIo());
-
-    if (child.stdin) |stdin_file| {
-        stdin_file.writeStreamingAll(path.currentIo(), input) catch |err| switch (err) {
-            error.BrokenPipe => {},
-            else => return mapPagerError(err),
-        };
-        stdin_file.close(path.currentIo());
-        child.stdin = null;
-    }
-
-    const term = child.wait(path.currentIo()) catch |err| return mapPagerError(err);
-    return switch (term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-}
-
-fn tryPageOutput(output: []const u8) MereError!void {
-    if (!stdoutIsTty()) {
-        writeStdout(output) catch |err| return mapPagerError(err);
-        return;
-    }
-
-    const pager_env = if (std.c.getenv("PAGER")) |pager| std.mem.span(pager) else null;
-
-    if (pager_env) |pager| {
-        if (pager.len > 0) {
-            const pager_argv = [_][]const u8{ "sh", "-c", pager };
-            if (try tryPageWithArgv(&pager_argv, output)) return;
-        }
-    }
-
-    const less_argv = [_][]const u8{"less"};
-    if (try tryPageWithArgv(&less_argv, output)) return;
-
-    const more_argv = [_][]const u8{"more"};
-    if (try tryPageWithArgv(&more_argv, output)) return;
-
-    writeStdout(output) catch |err| return mapPagerError(err);
-}
-
 fn collectUnifiedDiff(ctx: *mere.Context, left_path: []const u8, right_path: []const u8) !struct {
     identical: bool,
     output: []u8,
@@ -159,6 +87,7 @@ const status_meta = command.CommandMeta{
 const diff_meta = command.CommandMeta{
     .name = "diff",
     .description = "Show diff between /etc and the active system default",
+    .result = .etc_diff,
     .args = &[_]types.Arg{
         .{
             .name = "path",
@@ -207,40 +136,28 @@ pub fn handleDiff(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     var lookup = etc.lookupActiveTemplate(ctx, args.positional[0]) catch |err| {
         return mapActiveLookupError(ctx, args.positional[0], err);
     };
-    defer lookup.deinit();
     const entry = lookup.entry();
 
-    if (entry.source_link != null or (entry.live_kind != null and entry.live_kind.? != .file)) {
-        if (entry.state == .identical) {
-            return .{ .success = true, .message = try ctx.allocator.dupe(u8, "Symlinks are identical") };
-        }
-        const live = entry.live_link orelse if (entry.live_kind) |kind| @tagName(kind) else "missing";
-        const source = entry.source_link orelse "regular file";
-        return .{
-            .success = true,
-            .message = try ctx.allocator.print("Current /etc entry: {s}{s}\nActive default: {s}{s}", .{
-                if (entry.live_link != null) "symlink -> " else "",   live,
-                if (entry.source_link != null) "symlink -> " else "", source,
-            }),
-        };
+    // Only two regular files, or a default file that is missing from /etc,
+    // have a text diff, and only people get it: the --json result gives
+    // both paths instead.
+    if (args.getBool("json") or entry.state == .identical or
+        entry.source_link != null or (entry.live_kind != null and entry.live_kind.? != .file))
+    {
+        return .{ .success = true, .payload = .{ .etc_diff = .{ .lookup = lookup, .diff = null } } };
     }
 
     const left_path = if (entry.state == .missing) "/dev/null" else entry.etc_path;
     const diff_result = collectUnifiedDiff(ctx, left_path, entry.source_path) catch |err| {
+        lookup.deinit();
         return try command.errorResult(ctx, err, "failed to run diff -u");
     };
-    defer ctx.allocator.free(diff_result.output);
-    defer ctx.allocator.free(diff_result.stderr);
-
+    ctx.allocator.free(diff_result.stderr);
     if (diff_result.identical) {
-        return types.CommandResult{
-            .success = true,
-            .message = try ctx.allocator.dupe(u8, "Files are identical"),
-        };
+        ctx.allocator.free(diff_result.output);
+        return .{ .success = true, .payload = .{ .etc_diff = .{ .lookup = lookup, .diff = null } } };
     }
-
-    try tryPageOutput(diff_result.output);
-    return types.CommandResult{ .success = true };
+    return .{ .success = true, .payload = .{ .etc_diff = .{ .lookup = lookup, .diff = diff_result.output } } };
 }
 
 /// Apply handler - replace current /etc content with the active default
