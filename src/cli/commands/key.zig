@@ -2,6 +2,7 @@ const std = @import("std");
 const mere = @import("mere");
 const types = @import("../types.zig");
 const command = @import("../command.zig");
+const payload = @import("../payload.zig");
 const path = mere.path;
 const sign = mere.sign;
 const MereError = mere.errors.MereError;
@@ -31,6 +32,7 @@ const generate_meta = command.CommandMeta{
 const fingerprint_meta = command.CommandMeta{
     .name = "fingerprint",
     .description = "Show the fingerprint of a key file",
+    .result = .key_fingerprint,
     .args = &[_]types.Arg{
         .{
             .name = "path",
@@ -44,6 +46,7 @@ const fingerprint_meta = command.CommandMeta{
 const list_meta = command.CommandMeta{
     .name = "list",
     .description = "List keys in key directories with their fingerprints",
+    .result = .keys,
 };
 
 /// Main key command handler - shows help when no subcommand is given
@@ -178,13 +181,12 @@ fn handleFingerprint(ctx: *mere.Context, args: *const types.ParsedArgs) MereErro
     const fingerprint = pub_key.fingerprint(ctx.allocator) catch |err| {
         return try command.errorResult(ctx, err, "failed to compute fingerprint");
     };
-
-    const segments = [_]mere.ui.Segment{
-        .{ .text = "fingerprint", .kind = .label },
-        .{ .text = ": ", .kind = .normal },
-        .{ .text = fingerprint, .kind = .detail },
-    };
-    return types.CommandResult.createSuccessSegments(ctx.allocator, &segments);
+    errdefer ctx.allocator.free(fingerprint);
+    return .{ .success = true, .payload = .{ .key_fingerprint = .{
+        .path = try ctx.allocator.dupe(u8, key_path),
+        .kind = if (is_secret_key) .secret else .public,
+        .fingerprint = fingerprint,
+    } } };
 }
 
 /// List command handler
@@ -194,35 +196,20 @@ fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types
     var all_keys = sign.loadAllKeys(ctx) catch |err| {
         return try command.errorResult(ctx, err, "failed to scan key directories");
     };
-    defer {
-        for (all_keys.items) |*k| k.deinit(ctx.allocator);
-        all_keys.deinit(ctx.allocator);
-    }
+    defer all_keys.deinit(ctx.allocator);
+    errdefer for (all_keys.items) |*k| k.deinit(ctx.allocator);
 
-    if (all_keys.items.len == 0) {
-        return types.CommandResult{
-            .success = true,
-            .message = try ctx.allocator.dupe(u8, "No keys found"),
-        };
-    }
+    const system_dir = try std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "keys" });
+    defer ctx.allocator.free(system_dir);
 
-    // Build output
-    var output: std.ArrayList(u8) = .empty;
-    errdefer output.deinit(ctx.allocator);
-    var out_buf: std.Io.Writer.Allocating = .fromArrayList(ctx.allocator, &output);
-    const out = &out_buf.writer;
-
-    for (all_keys.items) |key| {
-        out.print("{s}: {s}\n", .{ std.fs.path.basename(key.path), key.fingerprint }) catch {
-            return MereError.OutOfMemory;
-        };
-    }
-    output = out_buf.toArrayList();
-
-    return types.CommandResult{
-        .success = true,
-        .message = try output.toOwnedSlice(ctx.allocator),
+    const keys = try ctx.allocator.alloc(payload.KeySummary, all_keys.items.len);
+    // The paths and fingerprints move to the payload.
+    for (all_keys.items, keys) |key, *summary| summary.* = .{
+        .path = key.path,
+        .scope = if (std.mem.eql(u8, std.fs.path.dirname(key.path) orelse "", system_dir)) .system else .user,
+        .fingerprint = key.fingerprint,
     };
+    return .{ .success = true, .payload = .{ .keys = keys } };
 }
 
 /// Create the key command with its subcommands

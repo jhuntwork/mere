@@ -536,16 +536,17 @@ test "describe omits hidden commands" {
     defer root.deinit();
     var shown = command.Command.init(allocator, .{ .name = "shown", .description = "d" }, noopHandler);
     defer shown.deinit();
-    var secret = command.Command.init(allocator, .{ .name = "secret", .description = "d", .hidden = true }, noopHandler);
-    defer secret.deinit();
+    // A name no result documents, so finding it can only mean the command.
+    var hidden = command.Command.init(allocator, .{ .name = "hidden-probe", .description = "d", .hidden = true }, noopHandler);
+    defer hidden.deinit();
     try root.addSubcommand(&shown);
-    try root.addSubcommand(&secret);
+    try root.addSubcommand(&hidden);
 
     const out = try renderToBuffer(allocator, &.{}, &root);
     defer allocator.free(out);
 
     try testing.expect(std.mem.indexOf(u8, out, "\"shown\"") != null);
-    try testing.expect(std.mem.indexOf(u8, out, "\"secret\"") == null);
+    try testing.expect(std.mem.indexOf(u8, out, "hidden-probe") == null);
 }
 
 test "describe nests subcommands and still parses" {

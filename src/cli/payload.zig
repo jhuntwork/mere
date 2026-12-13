@@ -43,6 +43,31 @@ pub const Verification = struct {
     gc_roots: bool,
 };
 
+/// `mere key fingerprint`: a key file and the fingerprint of its public key.
+pub const KeyFingerprint = struct {
+    /// As given on the command line.
+    path: []const u8,
+    /// A secret key's fingerprint is that of the public key derived from it.
+    kind: KeyKind,
+    fingerprint: []const u8,
+};
+
+pub const KeyKind = enum { public, secret };
+
+/// A public key `mere key list` found.
+pub const KeySummary = struct {
+    path: []const u8,
+    scope: Scope,
+    fingerprint: []const u8,
+
+    pub const Scope = enum {
+        /// In the root's `/mere/keys`.
+        system,
+        /// In the user's `~/.mere/keys`.
+        user,
+    };
+};
+
 /// What `mere etc diff` compared and found.
 pub const EtcDiff = struct {
     /// The active default and the live /etc entry it was compared with.
@@ -115,6 +140,10 @@ pub const Payload = union(enum) {
     etc_status: mere.etc.TemplateStatus,
     /// `mere etc diff`: one /etc path against its active default.
     etc_diff: EtcDiff,
+    /// `mere key fingerprint`.
+    key_fingerprint: KeyFingerprint,
+    /// `mere key list`: system keys, then the user's, each in directory order.
+    keys: []KeySummary,
     /// `mere install`, `upgrade`, `uninstall` and `profile apply`.
     change: *Change,
     /// `mere describe`: the description of the command surface, which the
@@ -140,6 +169,17 @@ pub const Payload = union(enum) {
                 etc_diff.lookup.deinit();
                 if (etc_diff.diff) |text| allocator.free(text);
             },
+            .key_fingerprint => |key| {
+                allocator.free(key.path);
+                allocator.free(key.fingerprint);
+            },
+            .keys => |keys| {
+                for (keys) |key| {
+                    allocator.free(key.path);
+                    allocator.free(key.fingerprint);
+                }
+                allocator.free(keys);
+            },
             .change => |change| Change.destroy(change, allocator),
             .surface => {},
         }
@@ -160,6 +200,18 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
         .verification => |*verification| renderVerification(ctx, phase, verification),
         .etc_status => |*status| renderEtcStatus(ctx, phase, status),
         .etc_diff => |*etc_diff| renderEtcDiff(ctx, phase, etc_diff),
+        .key_fingerprint => |key| {
+            const segments = [_]ui.Segment{
+                .{ .text = "fingerprint", .kind = .label },
+                .{ .text = ": ", .kind = .normal },
+                .{ .text = key.fingerprint, .kind = .detail },
+            };
+            emit.resultSegments(ctx, phase, &segments);
+        },
+        .keys => |keys| {
+            if (keys.len == 0) emit.resultLine(ctx, phase, "No keys found");
+            for (keys) |key| emit.resultFmt(ctx, phase, "{s}: {s}", .{ std.fs.path.basename(key.path), key.fingerprint });
+        },
         .change => |change| renderChange(ctx, phase, change),
         .surface => unreachable,
     }
@@ -194,6 +246,8 @@ pub fn View(comptime tag: Tag) type {
         .verification => VerificationView,
         .etc_status => EtcStatusView,
         .etc_diff => EtcDiffView,
+        .key_fingerprint => KeyFingerprint,
+        .keys => KeysView,
         .change => ChangeView,
         .surface => void,
     };
@@ -306,6 +360,12 @@ pub const EtcDiffView = struct {
 
         pub const Kind = enum { file, symlink, directory, other };
     };
+};
+
+pub const KeysView = struct {
+    /// System keys, then the user's. Whether a repository trusts a key is
+    /// its own configuration's business, not the key's.
+    keys: []const KeySummary,
 };
 
 pub const ChangeView = struct {
@@ -438,6 +498,8 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
                 .drift = drift[0..count],
             });
         },
+        .key_fingerprint => |key| try jw.write(key),
+        .keys => |keys| try jw.write(KeysView{ .keys = keys }),
         .etc_diff => |*etc_diff| {
             const entry = etc_diff.lookup.entry();
             try jw.write(EtcDiffView{
