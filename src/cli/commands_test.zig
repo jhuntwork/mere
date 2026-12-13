@@ -13,6 +13,7 @@ const pin_cmd = @import("commands/pin.zig");
 const profile_cmd = @import("commands/profile.zig");
 const generation_cmd = @import("commands/generation.zig");
 const etc_cmd = @import("commands/etc.zig");
+const key_cmd = @import("commands/key.zig");
 const verify_cmd = @import("commands/verify.zig");
 const search_cmd = @import("commands/search.zig");
 const payload = @import("payload.zig");
@@ -1899,6 +1900,144 @@ test "etc diff writes the diff to stdout as it is, and the comparison under --js
     try testing.expectEqualStrings("differing", result.get("state").?.string);
     try testing.expectEqualStrings(expected.field("default").object.get("path").?.string, result.get("default").?.object.get("path").?.string);
     try testing.expect(result.get("diff") == null);
+}
+
+/// Free a command made by a `createCommand` and its direct subcommands.
+fn destroyCommandTree(cmd: *command.Command) void {
+    var it = cmd.subcommands.valueIterator();
+    while (it.next()) |sub| {
+        const owned: *command.Command = @constCast(sub.*);
+        owned.deinit();
+        std.testing.allocator.destroy(owned);
+    }
+    cmd.deinit();
+    std.testing.allocator.destroy(cmd);
+}
+
+test "key list and key fingerprint return keys as payloads and render them" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var ctx = mere.Context.init(testing.allocator, root);
+    defer ctx.deinit();
+    const home = try std.fs.path.join(testing.allocator, &.{ root, "home" });
+    defer testing.allocator.free(home);
+
+    const key_command = try key_cmd.createCommand(testing.allocator);
+    defer destroyCommandTree(key_command);
+    const list = key_command.findSubcommand("list").?;
+    const fingerprint = key_command.findSubcommand("fingerprint").?;
+    var no_args = types.ParsedArgs.init(testing.allocator);
+    defer no_args.deinit();
+
+    {
+        const result = try list.handler(&ctx, &no_args);
+        var data = result.payload.?;
+        defer data.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 0), data.keys.len);
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        payload.renderHuman(&ctx, .key, &data);
+        try testing.expectEqual(@as(usize, 1), capture.result_lines);
+        try testing.expectEqualStrings("No keys found", capture.lines.items[0]);
+    }
+
+    // Both directories hold a mere.pub: only the JSON tells them apart.
+    const system_dir = try std.fs.path.join(testing.allocator, &.{ root, "mere", "keys" });
+    defer testing.allocator.free(system_dir);
+    const user_dir = try std.fs.path.join(testing.allocator, &.{ home, ".mere", "keys" });
+    defer testing.allocator.free(user_dir);
+    var fingerprints: [2][]const u8 = undefined;
+    for ([_][]const u8{ system_dir, user_dir }, &fingerprints) |dir, *fp| {
+        const made = try mere.sign.generateAndSaveKeyPair(&ctx, dir);
+        defer testing.allocator.free(made.public_key_path);
+        defer testing.allocator.free(made.secret_key_path);
+        const public_key = try mere.sign.PublicKey.loadFromFile(made.public_key_path);
+        fp.* = try public_key.fingerprint(testing.allocator);
+    }
+    defer for (fingerprints) |fp| testing.allocator.free(fp);
+    ctx.home_dir = home;
+
+    {
+        const result = try list.handler(&ctx, &no_args);
+        var data = result.payload.?;
+        defer data.deinit(testing.allocator);
+        const keys = data.keys;
+        try testing.expectEqual(@as(usize, 2), keys.len);
+        try testing.expectEqual(payload.KeySummary.Scope.system, keys[0].scope);
+        try testing.expectEqual(payload.KeySummary.Scope.user, keys[1].scope);
+        try testing.expectEqualStrings(fingerprints[0], keys[0].fingerprint);
+        try testing.expectEqualStrings(fingerprints[1], keys[1].fingerprint);
+        try testing.expect(std.mem.startsWith(u8, keys[1].path, user_dir));
+
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        payload.renderHuman(&ctx, .key, &data);
+        try testing.expectEqual(@as(usize, 2), capture.result_lines);
+        for (capture.lines.items[0..2], fingerprints) |line, fp| {
+            try testing.expect(std.mem.startsWith(u8, line, "mere.pub: "));
+            try testing.expectEqualStrings(fp, line["mere.pub: ".len..]);
+        }
+
+        var view = try viewOf(&data);
+        defer view.deinit();
+        const listed = view.value.object.get("keys").?.array.items;
+        try testing.expectEqual(@as(usize, 2), listed.len);
+        try testing.expectEqualStrings("system", listed[0].object.get("scope").?.string);
+        try testing.expectEqualStrings("user", listed[1].object.get("scope").?.string);
+        try testing.expectEqualStrings(keys[0].path, listed[0].object.get("path").?.string);
+        try testing.expectEqualStrings(fingerprints[0], listed[0].object.get("fingerprint").?.string);
+    }
+
+    // A secret key's fingerprint is its public key's.
+    for ([_][]const u8{ "mere.pub", "mere.key" }, [_][]const u8{ "public", "secret" }) |name, kind| {
+        const key_path = try std.fs.path.join(testing.allocator, &.{ system_dir, name });
+        defer testing.allocator.free(key_path);
+        var args = try makeArgs(&.{key_path});
+        defer args.deinit();
+        const result = try fingerprint.handler(&ctx, &args);
+        var data = result.payload.?;
+        defer data.deinit(testing.allocator);
+        try testing.expectEqualStrings(fingerprints[0], data.key_fingerprint.fingerprint);
+
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        payload.renderHuman(&ctx, .key, &data);
+        try testing.expectEqual(@as(usize, 1), capture.result_lines);
+        const line = try std.fmt.allocPrint(testing.allocator, "fingerprint: {s}", .{fingerprints[0]});
+        defer testing.allocator.free(line);
+        try testing.expectEqualStrings(line, capture.lines.items[0]);
+
+        var view = try viewOf(&data);
+        defer view.deinit();
+        try testing.expectEqualStrings(key_path, view.value.object.get("path").?.string);
+        try testing.expectEqualStrings(kind, view.value.object.get("kind").?.string);
+        try testing.expectEqualStrings(fingerprints[0], view.value.object.get("fingerprint").?.string);
+    }
+
+    // End to end. runJsonAt's context has no home directory, so it sees
+    // the system key only.
+    {
+        var run = try runJsonAt(root, &.{ "mere", "--json", "list" }, list.meta, list.handler);
+        defer run.deinit();
+        try testing.expectEqual(@as(u8, 0), run.exit);
+        const listed = run.get("result").object.get("keys").?.array.items;
+        try testing.expectEqual(@as(usize, 1), listed.len);
+        try testing.expectEqualStrings("system", listed[0].object.get("scope").?.string);
+    }
+    const pub_path = try std.fs.path.join(testing.allocator, &.{ system_dir, "mere.pub" });
+    defer testing.allocator.free(pub_path);
+    var run = try runJsonAt(root, &.{ "mere", "--json", "fingerprint", pub_path }, fingerprint.meta, fingerprint.handler);
+    defer run.deinit();
+    try testing.expectEqual(@as(u8, 0), run.exit);
+    try testing.expectEqualStrings("fingerprint", run.get("command").string);
+    try testing.expectEqualStrings(fingerprints[0], run.get("result").object.get("fingerprint").?.string);
 }
 
 test "generation list returns each generation's state as a payload and renders it" {
