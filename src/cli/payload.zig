@@ -99,6 +99,10 @@ pub const Payload = union(enum) {
     /// `mere store verify`: the report, whether or not it found issues. A
     /// report with issues is returned with a failure.
     verification: Verification,
+    /// `mere etc status`: every /etc default the active system generation
+    /// provides, sorted by path, with its state. Allocated with the allocator
+    /// the status holds.
+    etc_status: mere.etc.TemplateStatus,
     /// `mere install`, `upgrade`, `uninstall` and `profile apply`.
     change: *Change,
     /// `mere describe`: the description of the command surface, which the
@@ -119,6 +123,7 @@ pub const Payload = union(enum) {
             },
             .generations => |generations| allocator.free(generations),
             .verification => |*verification| verification.report.deinit(allocator),
+            .etc_status => |*status| status.deinit(),
             .change => |change| Change.destroy(change, allocator),
             .surface => {},
         }
@@ -137,6 +142,7 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
         .profiles => |maybe| renderProfiles(ctx, phase, maybe),
         .generations => |generations| renderGenerations(ctx, phase, generations),
         .verification => |*verification| renderVerification(ctx, phase, verification),
+        .etc_status => |*status| renderEtcStatus(ctx, phase, status),
         .change => |change| renderChange(ctx, phase, change),
         .surface => unreachable,
     }
@@ -159,6 +165,7 @@ pub fn View(comptime tag: Tag) type {
         .profiles => ProfilesView,
         .generations => GenerationsView,
         .verification => VerificationView,
+        .etc_status => EtcStatusView,
         .change => ChangeView,
         .surface => void,
     };
@@ -224,6 +231,27 @@ pub const VerificationView = struct {
         kind: mere.verify.IssueKind,
         path: []const u8,
         message: []const u8,
+    };
+};
+
+pub const EtcStatusView = struct {
+    /// Counts over every /etc path the active system generation provides a
+    /// default for.
+    differing: usize,
+    missing: usize,
+    unchanged: usize,
+    /// The paths that differ from their default or are missing, sorted by
+    /// path. Unchanged paths are only counted.
+    drift: []const Drift,
+
+    pub const State = enum { differing, missing };
+
+    pub const Drift = struct {
+        /// The live path, under the root.
+        path: []const u8,
+        state: State,
+        /// The package that provides the default.
+        package: []const u8,
     };
 };
 
@@ -338,6 +366,25 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
                 .issues = issues,
             });
         },
+        .etc_status => |*status| {
+            const drift = try arena.alloc(EtcStatusView.Drift, status.missing + status.differing);
+            var count: usize = 0;
+            for (status.entries.items) |entry| {
+                const state: EtcStatusView.State = switch (entry.state) {
+                    .identical => continue,
+                    .missing => .missing,
+                    .different => .differing,
+                };
+                drift[count] = .{ .path = entry.etc_path, .state = state, .package = entry.package_name };
+                count += 1;
+            }
+            try jw.write(EtcStatusView{
+                .differing = status.differing,
+                .missing = status.missing,
+                .unchanged = status.identical,
+                .drift = drift[0..count],
+            });
+        },
         .change => |change| {
             const recorded = change.plans.plans.items;
             const plans = try arena.alloc(ChangeView.Plan, recorded.len);
@@ -433,6 +480,26 @@ fn renderVerifyCheck(ctx: *mere.Context, phase: ?ui.Phase, subject: []const u8, 
         .{ .text = issues_text, .kind = if (issues > 0) .warn else .detail },
     };
     emit.resultSegments(ctx, phase, &segments);
+}
+
+fn renderEtcStatus(ctx: *mere.Context, phase: ?ui.Phase, status: *const mere.etc.TemplateStatus) void {
+    if (status.missing == 0 and status.differing == 0) {
+        emit.resultLine(ctx, phase, "No /etc drift relative to the active system generation");
+        return;
+    }
+    emit.resultFmt(ctx, phase, "Active system /etc status: {d} differing, {d} missing, {d} unchanged", .{
+        status.differing, status.missing, status.identical,
+    });
+    for (status.entries.items) |entry| {
+        const state_text = switch (entry.state) {
+            .identical => continue,
+            .missing => "missing",
+            .different => "differing",
+        };
+        emit.resultFmt(ctx, phase, "  {s}: {s} <- {s}", .{ state_text, entry.etc_path, entry.package_name });
+    }
+    emit.resultLine(ctx, phase, "Use 'mere etc diff <path>' to inspect the active default");
+    emit.resultLine(ctx, phase, "Use 'mere etc apply <path>' to install or replace with the active default");
 }
 
 fn issueKindLabel(kind: mere.verify.IssueKind) []const u8 {

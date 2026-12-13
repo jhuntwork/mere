@@ -152,6 +152,7 @@ fn etcPathResult(
 const status_meta = command.CommandMeta{
     .name = "status",
     .description = "Show /etc drift relative to the active system generation",
+    .result = .etc_status,
 };
 
 /// Diff subcommand metadata
@@ -191,45 +192,10 @@ fn handleEtc(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.
 pub fn handleStatus(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {
     _ = args;
 
-    var status = etc.collectActiveStatus(ctx) catch |err| {
+    const status = etc.collectActiveStatus(ctx) catch |err| {
         return mapActiveStatusError(ctx, err);
     };
-    defer status.deinit();
-
-    if (status.missing == 0 and status.differing == 0) {
-        return types.CommandResult{
-            .success = true,
-            .message = try ctx.allocator.dupe(u8, "No /etc drift relative to the active system generation"),
-        };
-    }
-
-    var output: std.ArrayList(u8) = .empty;
-    defer output.deinit(ctx.allocator);
-    var out_buf: std.Io.Writer.Allocating = .fromArrayList(ctx.allocator, &output);
-    const out = &out_buf.writer;
-    out.print(
-        "Active system /etc status: {d} differing, {d} missing, {d} unchanged\n",
-        .{ status.differing, status.missing, status.identical },
-    ) catch return MereError.OutOfMemory;
-
-    for (status.entries.items) |entry| {
-        if (entry.state == .identical) continue;
-        const state_text = switch (entry.state) {
-            .missing => "missing",
-            .different => "differing",
-            .identical => unreachable,
-        };
-        out.print("  {s}: {s} <- {s}\n", .{ state_text, entry.etc_path, entry.package_name }) catch return MereError.OutOfMemory;
-    }
-
-    out.writeAll("\nUse 'mere etc diff <path>' to inspect the active default\n") catch return MereError.OutOfMemory;
-    out.writeAll("Use 'mere etc apply <path>' to install or replace with the active default\n") catch return MereError.OutOfMemory;
-    output = out_buf.toArrayList();
-
-    return types.CommandResult{
-        .success = true,
-        .message = try ctx.allocator.dupe(u8, output.items),
-    };
+    return .{ .success = true, .payload = .{ .etc_status = status } };
 }
 
 /// Diff handler - show diff between current /etc content and the active default

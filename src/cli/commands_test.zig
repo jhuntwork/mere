@@ -12,6 +12,7 @@ const types = @import("types.zig");
 const pin_cmd = @import("commands/pin.zig");
 const profile_cmd = @import("commands/profile.zig");
 const generation_cmd = @import("commands/generation.zig");
+const etc_cmd = @import("commands/etc.zig");
 const verify_cmd = @import("commands/verify.zig");
 const search_cmd = @import("commands/search.zig");
 const payload = @import("payload.zig");
@@ -1548,6 +1549,173 @@ test "--json store verify writes its report, beside the failure when it finds is
     try testing.expectEqual(@as(i64, 1), result.get("gc_roots").?.object.get("issues").?.integer);
     try testing.expectEqual(@as(usize, 1), result.get("issues").?.array.items.len);
     try testing.expect(run.error_line);
+}
+
+/// Make `root` hold an active system generation whose one package, `myapp`,
+/// provides three /etc defaults: one changed in /etc, one missing from it and
+/// one unchanged.
+fn writeEtcDrift(ctx: *mere.Context, dir: std.Io.Dir) !void {
+    const io = mere.path.currentIo();
+    const store_name = repeat("a", 64) ++ "-myapp-1.0";
+    try dir.createDirPath(io, "mere/store/" ++ store_name ++ "/etc-defaults/myapp");
+    inline for (.{ "changed.conf", "missing.conf", "same.conf" }) |name| {
+        try dir.writeFile(io, .{ .sub_path = "mere/store/" ++ store_name ++ "/etc-defaults/myapp/" ++ name, .data = "default" });
+    }
+    try dir.createDirPath(io, "etc/myapp");
+    try dir.writeFile(io, .{ .sub_path = "etc/myapp/changed.conf", .data = "edited" });
+    try dir.writeFile(io, .{ .sub_path = "etc/myapp/same.conf", .data = "default" });
+
+    const gen_path = try std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "profiles", "system", "gen-1" });
+    defer ctx.allocator.free(gen_path);
+    var gen_dir = try mere.path.makePathAndOpenDir(gen_path);
+    gen_dir.close(io);
+    const store_path = try std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store", store_name });
+    defer ctx.allocator.free(store_path);
+    var manifest = mere.generation.GenerationManifest.init(ctx.allocator, 1);
+    defer manifest.deinit();
+    try manifest.addPackage("myapp", "1.0", 1, "x86_64", store_path, repeat("a", 64));
+    try mere.generation.writeManifest(ctx, gen_path, &manifest);
+    try dir.symLink(io, "gen-1", "mere/profiles/system/" ++ mere.generation.CURRENT_SYMLINK, .{});
+}
+
+test "etc status returns each default's state as a payload and renders the drift" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var ctx = mere.Context.init(testing.allocator, root);
+    defer ctx.deinit();
+    var args = types.ParsedArgs.init(testing.allocator);
+    defer args.deinit();
+
+    try writeEtcDrift(&ctx, tmp.dir);
+    const changed = try std.fs.path.join(testing.allocator, &.{ root, "etc", "myapp", "changed.conf" });
+    defer testing.allocator.free(changed);
+    const missing = try std.fs.path.join(testing.allocator, &.{ root, "etc", "myapp", "missing.conf" });
+    defer testing.allocator.free(missing);
+
+    {
+        const result = try etc_cmd.handleStatus(&ctx, &args);
+        try testing.expect(result.message == null);
+        var data = result.payload.?;
+        defer data.deinit(testing.allocator);
+        const status = &data.etc_status;
+        try testing.expectEqual(@as(usize, 1), status.differing);
+        try testing.expectEqual(@as(usize, 1), status.missing);
+        try testing.expectEqual(@as(usize, 1), status.identical);
+
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        payload.renderHuman(&ctx, .etc, &data);
+        const differing_line = try std.fmt.allocPrint(testing.allocator, "  differing: {s} <- myapp", .{changed});
+        defer testing.allocator.free(differing_line);
+        const missing_line = try std.fmt.allocPrint(testing.allocator, "  missing: {s} <- myapp", .{missing});
+        defer testing.allocator.free(missing_line);
+        const expected = [_][]const u8{
+            "Active system /etc status: 1 differing, 1 missing, 1 unchanged",
+            differing_line,
+            missing_line,
+            "Use 'mere etc diff <path>' to inspect the active default",
+            "Use 'mere etc apply <path>' to install or replace with the active default",
+        };
+        try testing.expectEqual(expected.len, capture.result_lines);
+        for (expected, capture.lines.items[0..expected.len]) |want, got| try testing.expectEqualStrings(want, got);
+
+        var view = try viewOf(&data);
+        defer view.deinit();
+        const object = view.value.object;
+        try testing.expectEqual(@as(i64, 1), object.get("differing").?.integer);
+        try testing.expectEqual(@as(i64, 1), object.get("missing").?.integer);
+        try testing.expectEqual(@as(i64, 1), object.get("unchanged").?.integer);
+        const drift = object.get("drift").?.array.items;
+        try testing.expectEqual(@as(usize, 2), drift.len);
+        try testing.expectEqualStrings(changed, drift[0].object.get("path").?.string);
+        try testing.expectEqualStrings("differing", drift[0].object.get("state").?.string);
+        try testing.expectEqualStrings("myapp", drift[0].object.get("package").?.string);
+        try testing.expectEqualStrings(missing, drift[1].object.get("path").?.string);
+        try testing.expectEqualStrings("missing", drift[1].object.get("state").?.string);
+    }
+
+    // With /etc back in line with the defaults there is no drift to list.
+    try tmp.dir.writeFile(io, .{ .sub_path = "etc/myapp/changed.conf", .data = "default" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "etc/myapp/missing.conf", .data = "default" });
+    const result = try etc_cmd.handleStatus(&ctx, &args);
+    var data = result.payload.?;
+    defer data.deinit(testing.allocator);
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    payload.renderHuman(&ctx, .etc, &data);
+    try testing.expectEqual(@as(usize, 1), capture.result_lines);
+    try testing.expectEqualStrings("No /etc drift relative to the active system generation", capture.lines.items[0]);
+    var view = try viewOf(&data);
+    defer view.deinit();
+    try testing.expectEqual(@as(i64, 3), view.value.object.get("unchanged").?.integer);
+    try testing.expectEqual(@as(usize, 0), view.value.object.get("drift").?.array.items.len);
+}
+
+test "etc status fails without an active system generation" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(mere.path.currentIo(), &path_buf)];
+    var ctx = mere.Context.init(testing.allocator, root);
+    defer ctx.deinit();
+    var args = types.ParsedArgs.init(testing.allocator);
+    defer args.deinit();
+
+    const result = try etc_cmd.handleStatus(&ctx, &args);
+    defer freeResult(result);
+    try testing.expect(!result.success);
+    try testing.expect(result.payload == null);
+    try testing.expectEqualStrings("system profile has no active generation", result.failure.?.summary);
+}
+
+test "--json etc status writes the drift as its result" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const etc_command = try etc_cmd.createCommand(testing.allocator);
+    defer {
+        var names = [_][]const u8{ "status", "diff", "apply" };
+        for (&names) |name| {
+            const sub: *command.Command = @constCast(etc_command.findSubcommand(name).?);
+            sub.deinit();
+            testing.allocator.destroy(sub);
+        }
+        etc_command.deinit();
+        testing.allocator.destroy(etc_command);
+    }
+    const status = etc_command.findSubcommand("status").?;
+    const argv = [_][]const u8{ "mere", "--json", "status" };
+    var ctx = mere.Context.init(testing.allocator, root);
+    defer ctx.deinit();
+    try writeEtcDrift(&ctx, tmp.dir);
+    var run = try runJsonAt(root, &argv, status.meta, status.handler);
+    defer run.deinit();
+    try testing.expectEqual(@as(u8, 0), run.exit);
+    try testing.expectEqualStrings("status", run.get("command").string);
+    const result = run.get("result").object;
+    try testing.expectEqual(@as(i64, 1), result.get("differing").?.integer);
+    try testing.expectEqual(@as(i64, 1), result.get("missing").?.integer);
+    try testing.expectEqual(@as(i64, 1), result.get("unchanged").?.integer);
+    const drift = result.get("drift").?.array.items;
+    try testing.expectEqual(@as(usize, 2), drift.len);
+    for (drift, [_][]const u8{ "changed.conf", "missing.conf" }, [_][]const u8{ "differing", "missing" }) |entry, file, state| {
+        const path = try std.fs.path.join(testing.allocator, &.{ root, "etc", "myapp", file });
+        defer testing.allocator.free(path);
+        try testing.expectEqualStrings(path, entry.object.get("path").?.string);
+        try testing.expectEqualStrings(state, entry.object.get("state").?.string);
+        try testing.expectEqualStrings("myapp", entry.object.get("package").?.string);
+    }
 }
 
 test "generation list returns each generation's state as a payload and renders it" {

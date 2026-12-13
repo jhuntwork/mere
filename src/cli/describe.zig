@@ -471,6 +471,19 @@ test "describe names every result's fields and every error code's class" {
     const state = profile.get("state").?.object.get("nullable").?.object.get("enum").?.array;
     try testing.expectEqualStrings("published", state.items[0].string);
     try testing.expectEqualStrings("empty", state.items[1].string);
+    // etc_status: counts, then each drifted path with a nested enum.
+    const etc_status = results.get("etc_status").?.object.get("object").?.object;
+    for ([_][]const u8{ "differing", "missing", "unchanged", "drift" }, etc_status.keys()) |want, got| {
+        try testing.expectEqualStrings(want, got);
+    }
+    try testing.expectEqualStrings("integer", etc_status.get("unchanged").?.string);
+    const drift = etc_status.get("drift").?.object.get("array").?.object.get("object").?.object;
+    try testing.expectEqualStrings("string", drift.get("path").?.string);
+    try testing.expectEqualStrings("string", drift.get("package").?.string);
+    const drift_state = drift.get("state").?.object.get("enum").?.array;
+    try testing.expectEqual(@as(usize, 2), drift_state.items.len);
+    try testing.expectEqualStrings("differing", drift_state.items[0].string);
+    try testing.expectEqualStrings("missing", drift_state.items[1].string);
 
     const errors = obj.get("errors").?.object;
     const codes = errors.get("codes").?.object;
