@@ -484,6 +484,13 @@ test "describe names every result's fields and every error code's class" {
     try testing.expectEqual(@as(usize, 2), drift_state.items.len);
     try testing.expectEqualStrings("differing", drift_state.items[0].string);
     try testing.expectEqualStrings("missing", drift_state.items[1].string);
+    // service_status: detail is a nullable nested object.
+    const service = results.get("service_status").?.object.get("object").?.object
+        .get("services").?.object.get("array").?.object.get("object").?.object;
+    try testing.expectEqualStrings("string", service.get("state").?.string);
+    try testing.expectEqualStrings("essential", service.get("boot").?.object.get("enum").?.array.items[2].string);
+    const detail = service.get("detail").?.object.get("nullable").?.object.get("object").?.object;
+    try testing.expectEqualStrings("string", detail.get("logs").?.object.get("nullable").?.string);
 
     const errors = obj.get("errors").?.object;
     const codes = errors.get("codes").?.object;

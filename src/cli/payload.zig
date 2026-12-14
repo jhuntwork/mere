@@ -78,6 +78,14 @@ pub const EtcDiff = struct {
     diff: ?[]const u8,
 };
 
+/// What `mere status` found: every service, or one service in detail.
+pub const ServiceStatus = union(enum) {
+    /// Sorted by name.
+    list: []mere.services.ListEntry,
+    /// The service named. The payload owns all of it, name included.
+    detail: mere.services.StatusDetail,
+};
+
 /// What an install, upgrade, uninstall or profile apply changed, or with
 /// `--dry-run` would change.
 pub const Change = struct {
@@ -144,6 +152,8 @@ pub const Payload = union(enum) {
     key_fingerprint: KeyFingerprint,
     /// `mere key list`: system keys, then the user's, each in directory order.
     keys: []KeySummary,
+    /// `mere status`.
+    service_status: ServiceStatus,
     /// `mere install`, `upgrade`, `uninstall` and `profile apply`.
     change: *Change,
     /// `mere describe`: the description of the command surface, which the
@@ -180,6 +190,16 @@ pub const Payload = union(enum) {
                 }
                 allocator.free(keys);
             },
+            .service_status => |*status| switch (status.*) {
+                .list => |entries| {
+                    for (entries) |entry| allocator.free(entry.name);
+                    allocator.free(entries);
+                },
+                .detail => |*detail| {
+                    allocator.free(detail.name);
+                    detail.deinit(allocator);
+                },
+            },
             .change => |change| Change.destroy(change, allocator),
             .surface => {},
         }
@@ -211,6 +231,10 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
         .keys => |keys| {
             if (keys.len == 0) emit.resultLine(ctx, phase, "No keys found");
             for (keys) |key| emit.resultFmt(ctx, phase, "{s}: {s}", .{ std.fs.path.basename(key.path), key.fingerprint });
+        },
+        .service_status => |*status| switch (status.*) {
+            .list => |entries| renderServiceList(ctx, phase, entries),
+            .detail => |*detail| renderServiceDetail(ctx, phase, detail),
         },
         .change => |change| renderChange(ctx, phase, change),
         .surface => unreachable,
@@ -248,6 +272,7 @@ pub fn View(comptime tag: Tag) type {
         .etc_diff => EtcDiffView,
         .key_fingerprint => KeyFingerprint,
         .keys => KeysView,
+        .service_status => ServicesView,
         .change => ChangeView,
         .surface => void,
     };
@@ -366,6 +391,34 @@ pub const KeysView = struct {
     /// System keys, then the user's. Whether a repository trusts a key is
     /// its own configuration's business, not the key's.
     keys: []const KeySummary,
+};
+
+pub const ServicesView = struct {
+    /// `mere status`: every service, sorted by name, without `detail`.
+    /// `mere status <name>`: that service alone, with it.
+    services: []const Service,
+
+    pub const Service = struct {
+        name: []const u8,
+        /// The state in the init system's own words, which differ between
+        /// providers: s6-rc's list says up, failing or -, dinit's says
+        /// started, stopped or failed, and a detail gives dinit's full state.
+        state: []const u8,
+        /// Whether the service starts at boot.
+        boot: mere.services.BootState,
+        detail: ?Detail,
+    };
+
+    pub const Detail = struct {
+        kind: mere.services.ServiceKind,
+        /// The services it depends on directly. They are read from s6-rc
+        /// only, so under dinit this is empty.
+        dependencies: []const []const u8,
+        /// The s6-rc pipeline a daemon belongs to, if any.
+        pipeline: ?[]const u8,
+        /// Where a daemon logs: a directory under s6-rc, a file under dinit.
+        logs: ?[]const u8,
+    };
 };
 
 pub const ChangeView = struct {
@@ -500,6 +553,29 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
         },
         .key_fingerprint => |key| try jw.write(key),
         .keys => |keys| try jw.write(KeysView{ .keys = keys }),
+        .service_status => |*status| switch (status.*) {
+            .list => |entries| {
+                const views = try arena.alloc(ServicesView.Service, entries.len);
+                for (entries, views) |entry, *view| view.* = .{
+                    .name = entry.name,
+                    .state = entry.state,
+                    .boot = entry.boot_state,
+                    .detail = null,
+                };
+                try jw.write(ServicesView{ .services = views });
+            },
+            .detail => |*detail| try jw.write(ServicesView{ .services = &.{.{
+                .name = detail.name,
+                .state = detail.state,
+                .boot = detail.boot_state,
+                .detail = .{
+                    .kind = detail.kind,
+                    .dependencies = detail.dependencies.items,
+                    .pipeline = detail.pipeline,
+                    .logs = detail.log_dir,
+                },
+            }} }),
+        },
         .etc_diff => |*etc_diff| {
             const entry = etc_diff.lookup.entry();
             try jw.write(EtcDiffView{
@@ -662,6 +738,25 @@ fn renderEtcDiff(ctx: *mere.Context, phase: ?ui.Phase, etc_diff: *const EtcDiff)
     } else {
         emit.resultLine(ctx, phase, "Active default: regular file");
     }
+}
+
+fn renderServiceList(ctx: *mere.Context, phase: ?ui.Phase, entries: []const mere.services.ListEntry) void {
+    emit.resultFmt(ctx, phase, "{s:<24}{s:<14}{s}", .{ "Service", "Status", "OnBoot" });
+    emit.resultFmt(ctx, phase, "{s:<24}{s:<14}{s}", .{ "-------", "------", "------" });
+    for (entries) |entry| emit.resultFmt(ctx, phase, "{s:<24}{s:<14}{s}", .{ entry.name, entry.state, entry.boot_state.label() });
+}
+
+fn renderServiceDetail(ctx: *mere.Context, phase: ?ui.Phase, detail: *const mere.services.StatusDetail) void {
+    emit.resultFmt(ctx, phase, "  Service: {s}", .{detail.name});
+    emit.resultFmt(ctx, phase, "     Type: {s}", .{detail.kind.label()});
+    emit.resultFmt(ctx, phase, "   OnBoot: {s}", .{detail.boot_state.label()});
+    emit.resultFmt(ctx, phase, "   Status: {s}", .{detail.state});
+    for (detail.dependencies.items, 0..) |dep, i| {
+        emit.resultFmt(ctx, phase, "{s}: {s}", .{ if (i == 0) "  Depends" else "         ", dep });
+    }
+    if (detail.kind != .daemon) return;
+    if (detail.pipeline) |pipeline| emit.resultFmt(ctx, phase, " Pipeline: {s}", .{pipeline});
+    if (detail.log_dir) |log_dir| emit.resultFmt(ctx, phase, "     Logs: {s}", .{log_dir});
 }
 
 fn issueKindLabel(kind: mere.verify.IssueKind) []const u8 {

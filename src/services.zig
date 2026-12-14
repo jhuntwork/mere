@@ -63,8 +63,8 @@ pub const StatusDetail = struct {
     pipeline: ?[]const u8 = null,
     log_dir: ?[]const u8 = null,
 
-    pub fn deinit(self: *StatusDetail, ctx: *mere.Context) void {
-        const allocator = ctx.allocator;
+    /// Free what the detail owns, which is all of it but `name`.
+    pub fn deinit(self: *StatusDetail, allocator: std.mem.Allocator) void {
         allocator.free(self.state);
         for (self.dependencies.items) |dep| allocator.free(dep);
         self.dependencies.deinit(allocator);
@@ -74,8 +74,10 @@ pub const StatusDetail = struct {
 };
 
 pub const ListEntry = struct {
+    /// Owned; free with `freeList`.
     name: []const u8,
     boot_state: BootState,
+    /// A static string.
     state: []const u8,
 };
 
@@ -164,7 +166,7 @@ fn statusS6Rc(ctx: *mere.Context, name: []const u8) ServiceError!StatusDetail {
         .state = try queryState(ctx, name, kind, is_up),
         .dependencies = .empty,
     };
-    errdefer detail.deinit(ctx);
+    errdefer detail.deinit(ctx.allocator);
 
     try queryDependencies(ctx, name, &detail.dependencies);
 
@@ -672,12 +674,12 @@ test "dinit status and list report an essential service as essential" {
     try fx.write(fx.pkg_dir, "ordinary", "type = process\ncommand = /bin/true\n");
 
     var detail = try status(&fx.env.ctx, "must-run");
-    defer detail.deinit(&fx.env.ctx);
+    defer detail.deinit(fx.env.ctx.allocator);
     try std.testing.expectEqual(BootState.essential, detail.boot_state);
     try std.testing.expectEqualStrings("essential", detail.boot_state.label());
 
     var plain = try status(&fx.env.ctx, "ordinary");
-    defer plain.deinit(&fx.env.ctx);
+    defer plain.deinit(fx.env.ctx.allocator);
     try std.testing.expect(plain.boot_state != BootState.essential);
 
     const entries = try list(&fx.env.ctx);
@@ -806,7 +808,7 @@ test "s6rc status, list and lifecycle commands release their output" {
     try fx.service(fx.admin_dir, "beta");
 
     var detail = try status(&fx.env.ctx, "alpha");
-    detail.deinit(&fx.env.ctx);
+    detail.deinit(fx.env.ctx.allocator);
 
     const entries = try list(&fx.env.ctx);
     freeList(&fx.env.ctx, entries);
@@ -864,7 +866,7 @@ fn sweepFacade(allocator: std.mem.Allocator, root: []const u8, provider: mere.co
     freeList(&ctx, entries);
 
     var detail = status(&ctx, "alpha") catch return error.OutOfMemory;
-    detail.deinit(&ctx);
+    detail.deinit(ctx.allocator);
 }
 
 test "s6rc list and status release their allocations on every failure point" {

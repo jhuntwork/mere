@@ -64,6 +64,7 @@ const status_meta = command.CommandMeta{
     .name = "status",
     .description = "Show service status (all services, or detail for one)",
     .args = &[_]types.Arg{.{ .name = "name", .description = "Service name (optional)", .required = false }},
+    .result = .service_status,
 };
 
 const logs_meta = command.CommandMeta{
@@ -130,35 +131,17 @@ fn handleReload(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
 }
 
 fn handleStatus(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {
-    if (args.positional.len == 0) return handleList(ctx, args);
-    const name = args.positional[0];
-    var detail = services.status(ctx, name) catch |err|
+    if (args.positional.len == 0) {
+        const entries = services.list(ctx) catch |err|
+            return serviceFailure(ctx, err, "failed to scan service sources");
+        return .{ .success = true, .payload = .{ .service_status = .{ .list = entries } } };
+    }
+    var detail = services.status(ctx, args.positional[0]) catch |err|
         return serviceFailure(ctx, err, "failed to read service status");
-    defer detail.deinit(ctx);
-
-    const stderr = std.Io.File.stderr();
-    const sio = mere.path.currentIo();
-    var buf: [8192]u8 = undefined;
-    var writer = stderr.writer(sio, &buf);
-
-    writer.interface.print(
-        "\n  Service: {s}\n     Type: {s}\n   OnBoot: {s}\n   Status: {s}\n",
-        .{ detail.name, detail.kind.label(), detail.boot_state.label(), detail.state },
-    ) catch {};
-
-    for (detail.dependencies.items, 0..) |dep, i| {
-        const label: []const u8 = if (i == 0) "  Depends" else "         ";
-        writer.interface.print("{s}: {s}\n", .{ label, dep }) catch {};
-    }
-
-    if (detail.kind == .daemon) {
-        if (detail.pipeline) |pipeline| writer.interface.print(" Pipeline: {s}\n", .{pipeline}) catch {};
-        if (detail.log_dir) |log_dir| writer.interface.print("     Logs: {s}\n", .{log_dir}) catch {};
-    }
-
-    writer.interface.print("\n", .{}) catch {};
-    writer.interface.flush() catch {};
-    return .{ .success = true };
+    errdefer detail.deinit(ctx.allocator);
+    // The detail borrows the name from the arguments; the payload outlives them.
+    detail.name = try ctx.allocator.dupe(u8, detail.name);
+    return .{ .success = true, .payload = .{ .service_status = .{ .detail = detail } } };
 }
 
 fn handleLogs(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {
@@ -179,27 +162,6 @@ fn handleLogs(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types
     var buf: [4096]u8 = undefined;
     var writer = stdout.writer(sio, &buf);
     writer.interface.writeAll(output) catch {};
-    writer.interface.flush() catch {};
-
-    return .{ .success = true };
-}
-
-fn handleList(ctx: *mere.Context, _: *const types.ParsedArgs) MereError!types.CommandResult {
-    const sio = mere.path.currentIo();
-
-    const entries = services.list(ctx) catch |err|
-        return serviceFailure(ctx, err, "failed to scan service sources");
-    defer services.freeList(ctx, entries);
-
-    const stdout = std.Io.File.stdout();
-    var buf: [8192]u8 = undefined;
-    var writer = stdout.writer(sio, &buf);
-    writer.interface.print("\n{s:<24}{s:<14}{s}\n", .{ "Service", "Status", "OnBoot" }) catch {};
-    writer.interface.print("{s:<24}{s:<14}{s}\n", .{ "-------", "------", "------" }) catch {};
-    for (entries) |entry| {
-        writer.interface.print("{s:<24}{s:<14}{s}\n", .{ entry.name, entry.state, entry.boot_state.label() }) catch {};
-    }
-    writer.interface.print("\n", .{}) catch {};
     writer.interface.flush() catch {};
 
     return .{ .success = true };

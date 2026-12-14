@@ -14,6 +14,7 @@ const profile_cmd = @import("commands/profile.zig");
 const generation_cmd = @import("commands/generation.zig");
 const etc_cmd = @import("commands/etc.zig");
 const key_cmd = @import("commands/key.zig");
+const service_cmd = @import("commands/service.zig");
 const verify_cmd = @import("commands/verify.zig");
 const search_cmd = @import("commands/search.zig");
 const payload = @import("payload.zig");
@@ -2038,6 +2039,169 @@ test "key list and key fingerprint return keys as payloads and render them" {
     try testing.expectEqual(@as(u8, 0), run.exit);
     try testing.expectEqualStrings("fingerprint", run.get("command").string);
     try testing.expectEqualStrings(fingerprints[0], run.get("result").object.get("fingerprint").?.string);
+}
+
+/// Stands in for every s6-rc command: each succeeds and prints a line.
+fn fakeS6Rc(allocator: std.mem.Allocator, _: []const []const u8) anyerror!std.process.RunResult {
+    const stdout = try allocator.dupe(u8, "output\n");
+    errdefer allocator.free(stdout);
+    return .{ .term = .{ .exited = 0 }, .stdout = stdout, .stderr = try allocator.dupe(u8, "") };
+}
+
+test "status returns the services an s6-rc provider reports, owning every name" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var ctx = mere.Context.init(testing.allocator, root);
+    defer ctx.deinit();
+    var cfg = mere.config.Config.init(&ctx, testing.allocator);
+    cfg.init_provider = .s6rc;
+    ctx.configuration = cfg;
+
+    try tmp.dir.createDirPath(io, "pkg/beta");
+    try tmp.dir.createDirPath(io, "pkg/alpha");
+    try tmp.dir.createDirPath(io, "admin");
+    const pkg_dir = try std.fs.path.join(testing.allocator, &.{ root, "pkg" });
+    defer testing.allocator.free(pkg_dir);
+    const admin_dir = try std.fs.path.join(testing.allocator, &.{ root, "admin" });
+    defer testing.allocator.free(admin_dir);
+    mere.s6rc.setSourceDirsForTest(pkg_dir, admin_dir);
+    defer mere.s6rc.setSourceDirsForTest(null, null);
+    mere.s6rc.setRunnerForTest(fakeS6Rc);
+    defer mere.s6rc.setRunnerForTest(null);
+
+    const cmds = try service_cmd.createCommands(testing.allocator);
+    defer for (cmds) |cmd| destroyCommandTree(cmd);
+    const status = for (cmds) |cmd| {
+        if (std.mem.eql(u8, cmd.meta.name, "status")) break cmd;
+    } else unreachable;
+    try testing.expectEqual(payload.Tag.service_status, status.meta.result.?);
+
+    {
+        var no_args = types.ParsedArgs.init(testing.allocator);
+        defer no_args.deinit();
+        const result = try status.handler(&ctx, &no_args);
+        var data = result.payload.?;
+        defer data.deinit(testing.allocator);
+        const entries = data.service_status.list;
+        try testing.expectEqual(@as(usize, 2), entries.len);
+        try testing.expectEqualStrings("alpha", entries[0].name);
+        try testing.expectEqualStrings("beta", entries[1].name);
+    }
+
+    // The name is copied out of the arguments, which are freed first here,
+    // as they may be before the CLI renders the payload.
+    var args = try makeArgs(&.{"alpha"});
+    const name_arg = args.positional[0];
+    const result = status.handler(&ctx, &args) catch |err| {
+        args.deinit();
+        return err;
+    };
+    var data = result.payload.?;
+    defer data.deinit(testing.allocator);
+    try testing.expect(data.service_status.detail.name.ptr != name_arg.ptr);
+    args.deinit();
+    try testing.expectEqualStrings("alpha", data.service_status.detail.name);
+
+    var view = try viewOf(&data);
+    defer view.deinit();
+    const listed = view.value.object.get("services").?.array.items;
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    try testing.expectEqualStrings("alpha", listed[0].object.get("name").?.string);
+    try testing.expect(listed[0].object.get("detail").? == .object);
+}
+
+// The handler cannot choose what a provider reports, so these build the
+// payloads to check every field's rendering.
+test "status renders the service list and its view" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/");
+    defer ctx.deinit();
+
+    const entries = try testing.allocator.alloc(mere.services.ListEntry, 2);
+    entries[0] = .{ .name = try testing.allocator.dupe(u8, "dhcpcd"), .boot_state = .enabled, .state = "up" };
+    entries[1] = .{ .name = try testing.allocator.dupe(u8, "sshd"), .boot_state = .disabled, .state = "-" };
+    var data: payload.Payload = .{ .service_status = .{ .list = entries } };
+    defer data.deinit(testing.allocator);
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    payload.renderHuman(&ctx, .service, &data);
+    try testing.expectEqual(@as(usize, 4), capture.result_lines);
+    try testing.expectEqualStrings("Service                 Status        OnBoot", capture.lines.items[0]);
+    try testing.expectEqualStrings("dhcpcd                  up            enabled", capture.lines.items[2]);
+    try testing.expectEqualStrings("sshd                    -             disabled", capture.lines.items[3]);
+
+    var view = try viewOf(&data);
+    defer view.deinit();
+    const listed = view.value.object.get("services").?.array.items;
+    try testing.expectEqual(@as(usize, 2), listed.len);
+    try testing.expectEqualStrings("dhcpcd", listed[0].object.get("name").?.string);
+    try testing.expectEqualStrings("up", listed[0].object.get("state").?.string);
+    try testing.expectEqualStrings("enabled", listed[0].object.get("boot").?.string);
+    try testing.expect(listed[0].object.get("detail").? == .null);
+    try testing.expectEqualStrings("disabled", listed[1].object.get("boot").?.string);
+}
+
+test "status renders one service's detail and its view" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    var ctx = mere.Context.init(allocator, "/");
+    defer ctx.deinit();
+
+    var detail: mere.services.StatusDetail = .{
+        .name = try allocator.dupe(u8, "sshd"),
+        .kind = .daemon,
+        .boot_state = .essential,
+        .state = try allocator.dupe(u8, "up (pid 42) 9 seconds"),
+        .dependencies = .empty,
+        .pipeline = try allocator.dupe(u8, "sshd-pipeline"),
+        .log_dir = try allocator.dupe(u8, "/var/log/sshd"),
+    };
+    for ([_][]const u8{ "network", "mount-var" }) |dep| try detail.dependencies.append(allocator, try allocator.dupe(u8, dep));
+    var data: payload.Payload = .{ .service_status = .{ .detail = detail } };
+    defer data.deinit(allocator);
+
+    var capture = CaptureEmitter.init(allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    payload.renderHuman(&ctx, .service, &data);
+    const want = [_][]const u8{
+        "  Service: sshd",
+        "     Type: longrun",
+        "   OnBoot: essential",
+        "   Status: up (pid 42) 9 seconds",
+        "  Depends: network",
+        "         : mount-var",
+        " Pipeline: sshd-pipeline",
+        "     Logs: /var/log/sshd",
+    };
+    try testing.expectEqual(want.len, capture.result_lines);
+    for (want, capture.lines.items) |line, got| try testing.expectEqualStrings(line, got);
+
+    var view = try viewOf(&data);
+    defer view.deinit();
+    const listed = view.value.object.get("services").?.array.items;
+    try testing.expectEqual(@as(usize, 1), listed.len);
+    const service = listed[0].object;
+    try testing.expectEqualStrings("sshd", service.get("name").?.string);
+    try testing.expectEqualStrings("essential", service.get("boot").?.string);
+    const shown = service.get("detail").?.object;
+    try testing.expectEqualStrings("daemon", shown.get("kind").?.string);
+    try testing.expectEqualStrings("mount-var", shown.get("dependencies").?.array.items[1].string);
+    try testing.expectEqualStrings("sshd-pipeline", shown.get("pipeline").?.string);
+    try testing.expectEqualStrings("/var/log/sshd", shown.get("logs").?.string);
+
+    // A oneshot shows no pipeline or logs, even if the provider gave them.
+    capture.clear();
+    data.service_status.detail.kind = .oneshot;
+    payload.renderHuman(&ctx, .service, &data);
+    try testing.expectEqual(@as(usize, 6), capture.result_lines);
+    try testing.expectEqualStrings("     Type: oneshot", capture.lines.items[1]);
 }
 
 test "generation list returns each generation's state as a payload and renders it" {
