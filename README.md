@@ -116,6 +116,9 @@ mere profile packages -p test
 # see why a package is installed
 mere why -p test zlib-ng
 
+# describe a package and whether it is installed
+mere info curl
+
 # inspect the store
 ls /mere/store/
 

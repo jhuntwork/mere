@@ -194,6 +194,8 @@ pub const Payload = union(enum) {
     service_status: ServiceStatus,
     /// `mere why`.
     why: *Why,
+    /// `mere info`.
+    info: *mere.package_info.Info,
     /// `mere install`, `upgrade`, `uninstall` and `profile apply`.
     change: *Change,
     /// `mere describe`: the description of the command surface, which the
@@ -241,6 +243,7 @@ pub const Payload = union(enum) {
                 },
             },
             .why => |why| why.destroy(allocator),
+            .info => |info| info.destroy(allocator),
             .change => |change| Change.destroy(change, allocator),
             .surface => {},
         }
@@ -278,6 +281,7 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
             .detail => |*detail| renderServiceDetail(ctx, phase, detail),
         },
         .why => |why| renderWhy(ctx, phase, why),
+        .info => |info| renderInfo(ctx, phase, info),
         .change => |change| renderChange(ctx, phase, change),
         .surface => unreachable,
     }
@@ -316,6 +320,7 @@ pub fn View(comptime tag: Tag) type {
         .keys => KeysView,
         .service_status => ServicesView,
         .why => WhyView,
+        .info => InfoView,
         .change => ChangeView,
         .surface => void,
     };
@@ -486,6 +491,54 @@ pub const WhyView = struct {
     matches_installed: bool,
 };
 
+pub const InfoView = struct {
+    package: []const u8,
+    /// The build the resolver would choose: the newest version across the
+    /// repositories that could be read, then the higher-priority
+    /// repository's, then this architecture's over "any". Null when none
+    /// offers it.
+    offered: ?Offered,
+    /// The package as installed in the profile looked in; null when it is
+    /// not installed there.
+    installed: ?Installed,
+    /// Repositories whose metadata could not be read and were skipped; when
+    /// `offered` is null the package may be in one of them.
+    skipped_repositories: usize,
+
+    pub const Offered = struct {
+        repository: []const u8,
+        version: []const u8,
+        release: u32,
+        arch: []const u8,
+        /// Recorded by the build from the package's recipe; null, or empty,
+        /// for builds that recorded none.
+        description: ?[]const u8,
+        url: ?[]const u8,
+        licenses: []const []const u8,
+        source_urls: []const []const u8,
+        /// What the build needs, sorted by resource.
+        needs: []const Resource,
+        /// What the build provides, sorted by resource.
+        provides: []const Resource,
+    };
+
+    /// `resource` is a soname, an interpreter path, a command or a
+    /// package; `kind` says which: "elf-needed", "elf-interpreter",
+    /// "script-interpreter", "split-runtime", "elf-soname" or "bin".
+    pub const Resource = mere.package_info.Resource;
+
+    pub const Installed = struct {
+        profile: []const u8,
+        version: []const u8,
+        release: u32,
+        /// The package was asked for, rather than installed for another.
+        requested: bool,
+        /// Total bytes of the files in its store object; null when the
+        /// store object could not be read.
+        size: ?u64,
+    };
+};
+
 pub const ChangeView = struct {
     /// The profile the command was asked to change.
     profile: []const u8,
@@ -641,6 +694,7 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
                 },
             }} }),
         },
+        .info => |info| try writeInfo(jw, info),
         .why => |why| try jw.write(WhyView{
             .profile = why.profile,
             .package = why.package,
@@ -812,6 +866,104 @@ fn renderEtcDiff(ctx: *mere.Context, phase: ?ui.Phase, etc_diff: *const EtcDiff)
         emit.resultFmt(ctx, phase, "Active default: symlink -> {s}", .{target});
     } else {
         emit.resultLine(ctx, phase, "Active default: regular file");
+    }
+}
+
+fn writeInfo(jw: *std.json.Stringify, info: *const mere.package_info.Info) std.Io.Writer.Error!void {
+    // Both sides are plain structs of the same shape; the view is spelled
+    // out so the schema does not move when the lookup's types do.
+    var view: InfoView = .{
+        .package = info.name,
+        .offered = null,
+        .installed = null,
+        .skipped_repositories = info.skipped_repositories,
+    };
+    if (info.offered) |offered| view.offered = .{
+        .repository = offered.repository,
+        .version = offered.version,
+        .release = offered.release,
+        .arch = offered.arch,
+        .description = offered.description,
+        .url = offered.url,
+        .licenses = offered.licenses,
+        .source_urls = offered.source_urls,
+        .needs = offered.needs,
+        .provides = offered.provides,
+    };
+    if (info.installed) |installed| view.installed = .{
+        .profile = installed.profile,
+        .version = installed.version,
+        .release = installed.release,
+        .requested = installed.requested,
+        .size = installed.size,
+    };
+    try jw.write(view);
+}
+
+fn renderInfo(ctx: *mere.Context, phase: ?ui.Phase, info: *const mere.package_info.Info) void {
+    var line: std.Io.Writer.Allocating = .init(ctx.allocator);
+    defer line.deinit();
+    writeInfoLines(ctx, phase, &line, info) catch {
+        emit.logFmtSeverity(ctx, phase, .warn, "cannot format a result line (OutOfMemory)", .{});
+    };
+}
+
+fn writeInfoLines(ctx: *mere.Context, phase: ?ui.Phase, line: *std.Io.Writer.Allocating, info: *const mere.package_info.Info) std.Io.Writer.Error!void {
+    if (info.offered) |offered| {
+        emit.resultFmt(ctx, phase, "{s} {s}-{d} ({s}) from repository {s}", .{ info.name, offered.version, offered.release, offered.arch, offered.repository });
+        if (offered.description) |text| if (text.len > 0) emit.resultFmt(ctx, phase, "  {s}", .{text});
+        if (offered.url) |url| if (url.len > 0) emit.resultFmt(ctx, phase, "  homepage:  {s}", .{url});
+        if (offered.licenses.len > 0) {
+            line.clearRetainingCapacity();
+            try line.writer.writeAll("  licenses:  ");
+            try writeJoined(&line.writer, offered.licenses);
+            emit.resultLine(ctx, phase, line.written());
+        }
+    } else {
+        const installed = info.installed.?;
+        const which = if (info.skipped_repositories > 0) "no repository that could be read" else "no repository";
+        emit.resultFmt(ctx, phase, "{s} {s}-{d}: {s} offers it", .{ info.name, installed.version, installed.release, which });
+    }
+
+    line.clearRetainingCapacity();
+    try line.writer.writeAll("  installed: ");
+    if (info.installed) |installed| {
+        const same = if (info.offered) |offered|
+            std.mem.eql(u8, offered.version, installed.version) and offered.release == installed.release
+        else
+            true;
+        if (same) try line.writer.writeAll("yes") else try line.writer.print("{s}-{d}", .{ installed.version, installed.release });
+        try line.writer.print(", {s}, in profile '{s}'", .{ if (installed.requested) "requested" else "a dependency", installed.profile });
+        if (installed.size) |size| {
+            var buf: [32]u8 = undefined;
+            try line.writer.print(" ({s})", .{ui.render_progress.formatBytes(&buf, size)});
+        }
+    } else {
+        try line.writer.writeAll("no");
+    }
+    emit.resultLine(ctx, phase, line.written());
+
+    if (info.offered) |offered| {
+        for ([_]struct { []const u8, []const mere.package_info.Resource }{
+            .{ "needs:    ", offered.needs },
+            .{ "provides: ", offered.provides },
+        }) |row| {
+            if (row[1].len == 0) continue;
+            line.clearRetainingCapacity();
+            try line.writer.print("  {s} ", .{row[0]});
+            for (row[1], 0..) |resource, i| {
+                if (i > 0) try line.writer.writeAll(", ");
+                try line.writer.writeAll(resource.resource);
+            }
+            emit.resultLine(ctx, phase, line.written());
+        }
+    }
+}
+
+fn writeJoined(writer: *std.Io.Writer, items: []const []const u8) std.Io.Writer.Error!void {
+    for (items, 0..) |item, i| {
+        if (i > 0) try writer.writeAll(", ");
+        try writer.writeAll(item);
     }
 }
 

@@ -143,7 +143,7 @@ pub const Code = enum {
             error.DuplicateTemplate,
             error.TemplateNotFound,
             => .invalid_input,
-            error.PackageNotFound => .package_not_found,
+            error.PackageNotFound, error.NotInReadableRepositories => .package_not_found,
 
             error.UnsatisfiableDependencies,
             error.MissingDependency,
@@ -343,6 +343,7 @@ pub fn getUserFriendlyMessage(err: anyerror) []const u8 {
         // Install module errors
         error.MissingDependency => "dependency not found in any repository",
         error.PackageNotFound => "package not found in any repository",
+        error.NotInReadableRepositories => "package not found in the repositories that could be read",
         error.NoRepositories => "no repositories are available",
         error.ConflictingProvision => "multiple packages provide the same file path",
         error.SymlinkEscapesBoundary => "package contains symlink that escapes installation boundary",
@@ -549,6 +550,7 @@ test "Code.of classifies errors into exit classes" {
         .{ .err = error.InvalidInput, .class = .usage },
         .{ .err = error.MissingArgument, .class = .usage },
         .{ .err = error.PackageNotFound, .class = .usage },
+        .{ .err = error.NotInReadableRepositories, .class = .usage },
         .{ .err = error.UnsatisfiableDependencies, .class = .refused },
         .{ .err = error.ConflictingProvision, .class = .refused },
         .{ .err = error.RequiredByDependents, .class = .refused },

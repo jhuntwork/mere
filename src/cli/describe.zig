@@ -488,6 +488,13 @@ test "describe names every result's fields and every error code's class" {
     const why = results.get("why").?.object.get("object").?.object;
     try testing.expectEqualStrings("string", why.get("chains").?.object.get("array").?.object.get("array").?.string);
     try testing.expectEqualStrings("boolean", why.get("matches_installed").?.string);
+    // info: offered is a nullable object whose needs are objects.
+    const info = results.get("info").?.object.get("object").?.object;
+    const offered = info.get("offered").?.object.get("nullable").?.object.get("object").?.object;
+    const need = offered.get("needs").?.object.get("array").?.object.get("object").?.object;
+    try testing.expectEqualStrings("string", need.get("kind").?.string);
+    const installed = info.get("installed").?.object.get("nullable").?.object.get("object").?.object;
+    try testing.expectEqualStrings("integer", installed.get("size").?.object.get("nullable").?.string);
     // service_status: detail is a nullable nested object.
     const service = results.get("service_status").?.object.get("object").?.object
         .get("services").?.object.get("array").?.object.get("object").?.object;

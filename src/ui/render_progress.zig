@@ -553,7 +553,8 @@ fn appendBytesToWriter(writer: *render_default.Writer, bytes: u64) !void {
     try writer.writeAll(slice);
 }
 
-fn formatBytes(buf: []u8, bytes: u64) []const u8 {
+/// A byte count as a person reads it: "512 B", "4.2 MiB", "12 GiB".
+pub fn formatBytes(buf: []u8, bytes: u64) []const u8 {
     const units = [_][]const u8{ "B", "KiB", "MiB", "GiB", "TiB" };
     var value = bytes;
     var unit_index: usize = 0;
