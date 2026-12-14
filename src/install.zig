@@ -1810,6 +1810,117 @@ pub fn resolveProfile(
     };
 }
 
+/// A profile as it is installed, with how its packages depend on one another.
+pub const InstalledProfile = struct {
+    /// The profile's current manifest: what is installed, and which
+    /// packages were asked for.
+    manifest: generation.GenerationManifest,
+    /// The requested packages resolved again with every installed version
+    /// held. The manifest does not record dependencies; this does.
+    resolution: ProfileResolution,
+    /// The resolution chose exactly the installed packages. When a
+    /// repository no longer offers an installed version, the resolver picks
+    /// another, and the dependencies it reports are the other version's.
+    matches_installed: bool,
+    repocaches: std.ArrayList(*RepoCache),
+    allocator: std.mem.Allocator,
+
+    pub fn deinit(self: *InstalledProfile) void {
+        self.resolution.deinit();
+        for (self.repocaches.items) |rc| {
+            rc.deinit();
+            self.allocator.destroy(rc);
+        }
+        self.repocaches.deinit(self.allocator);
+        self.manifest.deinit();
+    }
+};
+
+/// The current manifest of a profile: what is installed in it and which
+/// packages were asked for. Null when the profile exists but has nothing
+/// installed; a profile that does not exist is a profile_not_found failure.
+pub fn loadInstalledManifest(ctx: *Context, profile_name: []const u8) !?generation.GenerationManifest {
+    const profile_dir = try getProfileDir(ctx, profile_name);
+    defer ctx.allocator.free(profile_dir);
+    std.Io.Dir.accessAbsolute(path.currentIo(), profile_dir, .{}) catch |err| switch (err) {
+        error.FileNotFound => return ctx.failWith(error.ProfileNotFound, .{ .subject = profile_name }, "{s} does not exist", .{profile_dir}),
+        error.AccessDenied => return ctx.fail(error.PermissionDenied, profile_dir, "cannot read the profile"),
+        else => return ctx.fail(error.FileSystem, profile_dir, "cannot read the profile"),
+    };
+    return loadCurrentManifest(ctx, profile_name, profile_dir) catch |err| {
+        return failCurrentStateRead(ctx, profile_dir, "failed to read current profile manifest", err);
+    };
+}
+
+/// Resolve the requested packages of `manifest_data`, a profile's current
+/// manifest, again from cached repository metadata and holding every
+/// installed version, to learn how its packages depend on one another.
+/// Uninstall finds a package's dependents the same way. Takes ownership of
+/// the manifest, also on failure.
+pub fn resolveInstalledProfile(ctx: *Context, manifest_data: generation.GenerationManifest, client: download.TransferClient) !InstalledProfile {
+    var owned_manifest = manifest_data;
+    errdefer owned_manifest.deinit();
+    const config = ctx.configuration orelse {
+        return ctx.fail(error.InvalidConfig, "configuration", "no configuration loaded");
+    };
+    config.validate() catch {
+        return ctx.fail(error.InvalidConfig, "configuration", "invalid repository configuration");
+    };
+
+    var repocaches = try repo_sources.createCaches(ctx, &config);
+    errdefer {
+        for (repocaches.items) |rc| {
+            rc.deinit();
+            ctx.allocator.destroy(rc);
+        }
+        repocaches.deinit(ctx.allocator);
+    }
+    try repo_sources.requireRepositories(ctx, repocaches.items);
+
+    var requirements: std.ArrayList(resolver.Requirement) = .empty;
+    defer requirements.deinit(ctx.allocator);
+    for (owned_manifest.packages.items) |pkg| {
+        if (!pkg.requested) continue;
+        try requirements.append(ctx.allocator, .{ .name = pkg.name, .constraint_expr = pkg.constraint_expr });
+    }
+
+    const selections = try ctx.allocator.alloc(resolver.PreferredSelection, owned_manifest.packages.items.len);
+    defer ctx.allocator.free(selections);
+    for (owned_manifest.packages.items, selections) |pkg, *selection| selection.* = .{
+        .name = pkg.name,
+        .version = pkg.version,
+        .release = pkg.release,
+        .arch = pkg.arch,
+        .content_hash = pkg.content_hash,
+        .allow_upgrade = false,
+    };
+
+    // A repository that no longer offers a requested package fails here;
+    // nothing short of the whole resolution can say what depends on what.
+    var resolution = resolveProfile(ctx, repocaches.items, requirements.items, selections, client, .no_sync) catch |err|
+        return ctx.addContext(err, "resolving the profile's requested packages from cached repository metadata", .{});
+    errdefer resolution.deinit();
+
+    var matches = resolution.plan.sorted.len == owned_manifest.packages.items.len;
+    if (matches) for (owned_manifest.packages.items) |pkg| {
+        const found = for (resolution.plan.sorted) |resolved| {
+            if (std.mem.eql(u8, resolved.pkg.name orelse "", pkg.name)) break resolved;
+        } else null;
+        if (found == null or !std.mem.eql(u8, found.?.pkg.content_hash, pkg.content_hash)) {
+            matches = false;
+            break;
+        }
+    };
+
+    return .{
+        .manifest = owned_manifest,
+        .resolution = resolution,
+        .matches_installed = matches,
+        .repocaches = repocaches,
+        .allocator = ctx.allocator,
+    };
+}
+
 /// Realize a resolved profile: download archives outside the store lock, then
 /// admit packages, create generations, and activate while the lock is held.
 /// The profile state is rechecked before publication.
@@ -6189,6 +6300,146 @@ test "uninstallPackagesFromConfig cascade handles multiple independently-require
         // No profile root at all (everything removed) is also an acceptable
         // outcome, depending on how publishProfileRoot handles an empty set.
     }
+}
+
+test "resolveInstalledProfile reports how installed packages depend on one another" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+
+    ctx.configuration = config_mod.Config.init(ctx, ctx.allocator);
+    defer {
+        if (ctx.configuration) |*cfg| cfg.deinit();
+        ctx.configuration = null;
+    }
+
+    const repo_dir = try std.fs.path.join(allocator, &.{ test_env.path, "repo" });
+    defer allocator.free(repo_dir);
+    const packages_dir = try std.fs.path.join(allocator, &.{ repo_dir, "packages" });
+    defer allocator.free(packages_dir);
+    try path.ensureDirExists(packages_dir);
+    const staging_root = try std.fs.path.join(allocator, &.{ test_env.path, "staging" });
+    defer allocator.free(staging_root);
+    try path.ensureDirExists(staging_root);
+
+    const keypair = try sign.generateKeyPair();
+    const key_path = try std.fs.path.join(allocator, &.{ repo_dir, "repo.key" });
+    defer allocator.free(key_path);
+    try keypair.secret_key.saveToFile(key_path);
+
+    var repo = try Repository.init(ctx, repo_dir, false);
+    defer repo.deinit();
+    // app needs mid, which needs lib. Only app is asked for.
+    try createSignedTestPackage(ctx, &repo, staging_root, packages_dir, key_path, "lib", "1.0.0", &.{});
+    try createSignedTestPackage(ctx, &repo, staging_root, packages_dir, key_path, "mid", "1.0.0", &.{"lib"});
+    try createSignedTestPackage(ctx, &repo, staging_root, packages_dir, key_path, "app", "1.0.0", &.{"mid"});
+
+    const db_path = try std.fs.path.join(allocator, &.{ repo_dir, "repo.db" });
+    defer allocator.free(db_path);
+    const sig_path = try std.fs.path.join(allocator, &.{ repo_dir, "repo.db.sig" });
+    defer allocator.free(sig_path);
+    ctx.signing_key_path = key_path;
+    _ = try sign.writeSignatureFileWithResolver(ctx, db_path, sig_path, null, null);
+
+    const user_keys_dir = try std.fs.path.join(allocator, &.{ test_env.path, ".mere", "keys" });
+    defer allocator.free(user_keys_dir);
+    try path.ensureDirExists(user_keys_dir);
+    const pubkey_path = try std.fs.path.join(allocator, &.{ user_keys_dir, "testrepo.pub" });
+    defer allocator.free(pubkey_path);
+    try keypair.public_key.saveToFile(pubkey_path);
+    const fingerprint = try keypair.public_key.fingerprint(allocator);
+    defer allocator.free(fingerprint);
+    var fps: std.ArrayList([]const u8) = .empty;
+    try fps.append(allocator, try allocator.dupe(u8, fingerprint));
+    const repo_url = try allocator.print("file://{s}", .{repo_dir});
+    defer allocator.free(repo_url);
+    try ctx.configuration.?.repos.append(allocator, config_mod.RepoConfig{
+        .name = try allocator.dupe(u8, "testrepo"),
+        .url = try allocator.dupe(u8, repo_url),
+        .priority = 100,
+        .trusted_fingerprints = fps,
+    });
+
+    var http_client = try download.HttpTransferClient.init(ctx, "mere");
+    defer download.HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
+
+    // The profile does not exist yet.
+    try std.testing.expectError(error.ProfileNotFound, loadInstalledManifest(ctx, "testprofile"));
+    try std.testing.expectEqual(mere.errors.Code.profile_not_found, mere.errors.Code.of(ctx.getDiagnosticContext().err.?));
+
+    _ = try installPackagesFromConfig(ctx, &.{"app"}, client, "testprofile", .{});
+
+    {
+        var installed = try resolveInstalledProfile(ctx, (try loadInstalledManifest(ctx, "testprofile")).?, client);
+        defer installed.deinit();
+        try std.testing.expect(installed.matches_installed);
+        try std.testing.expectEqual(@as(usize, 3), installed.manifest.packages.items.len);
+
+        const sorted = installed.resolution.plan.sorted;
+        const nodes = try allocator.alloc(mere.dependents.Node, sorted.len);
+        defer allocator.free(nodes);
+        for (sorted, nodes) |resolved, *node| node.* = .{ .name = resolved.pkg.name.?, .dependencies = resolved.dependency_names };
+        var answer = try mere.dependents.explain(allocator, nodes, &.{"app"}, "lib");
+        defer answer.deinit();
+        try std.testing.expectEqual(@as(usize, 1), answer.needed_by.len);
+        try std.testing.expectEqualStrings("mid", answer.needed_by[0]);
+        try std.testing.expectEqual(@as(usize, 1), answer.chains.len);
+        const chain = answer.chains[0];
+        try std.testing.expectEqual(@as(usize, 3), chain.len);
+        for ([_][]const u8{ "lib", "mid", "app" }, chain) |want, got| try std.testing.expectEqualStrings(want, got);
+    }
+
+    // The repository replaces the installed lib with another version. The
+    // resolution takes the one offered, and says it no longer matches.
+    try repo.db.deletePackage("lib", "1.0.0", 1, th.host_arch);
+    try createSignedTestPackage(ctx, &repo, staging_root, packages_dir, key_path, "lib", "1.0.1", &.{});
+    _ = try sign.writeSignatureFileWithResolver(ctx, db_path, sig_path, null, null);
+    try refreshRepoCachesForTest(ctx, client);
+    {
+        var installed = try resolveInstalledProfile(ctx, (try loadInstalledManifest(ctx, "testprofile")).?, client);
+        defer installed.deinit();
+        try std.testing.expect(!installed.matches_installed);
+    }
+
+    // The repository drops app, the requested package, altogether. Nothing
+    // can be resolved, and the failure says what was being attempted.
+    try repo.db.deletePackage("app", "1.0.0", 1, th.host_arch);
+    _ = try sign.writeSignatureFileWithResolver(ctx, db_path, sig_path, null, null);
+    try refreshRepoCachesForTest(ctx, client);
+    if (resolveInstalledProfile(ctx, (try loadInstalledManifest(ctx, "testprofile")).?, client)) |unexpected| {
+        var installed = unexpected;
+        installed.deinit();
+        return error.TestUnexpectedResult;
+    } else |_| {
+        const frames = ctx.getDiagnosticContext().frameSlice();
+        try std.testing.expect(frames.len > 0);
+        try std.testing.expect(std.mem.startsWith(u8, frames[frames.len - 1], "resolving the profile's requested packages"));
+    }
+}
+
+/// Fetch every configured repository's metadata into its cache again.
+fn refreshRepoCachesForTest(ctx: *Context, client: download.TransferClient) !void {
+    var repocaches = try repo_sources.createCaches(ctx, &ctx.configuration.?);
+    defer {
+        for (repocaches.items) |rc| {
+            rc.deinit();
+            ctx.allocator.destroy(rc);
+        }
+        repocaches.deinit(ctx.allocator);
+    }
+    var keys = try sign.loadAllKeys(ctx);
+    defer {
+        for (keys.items) |*key| key.deinit(ctx.allocator);
+        keys.deinit(ctx.allocator);
+    }
+    var result = try repo_sync.synchronize(ctx, repocaches.items, client, .{ .policy = .force }, keys.items);
+    defer result.deinit(ctx.allocator);
 }
 
 test "determineInstallTargetBehavior preserves explicit store-only and profile targets" {

@@ -86,6 +86,44 @@ pub const ServiceStatus = union(enum) {
     detail: mere.services.StatusDetail,
 };
 
+/// What `mere why` found. Everything but the struct itself is allocated in
+/// `arena`.
+pub const Why = struct {
+    arena: std.heap.ArenaAllocator,
+    profile: []const u8,
+    package: []const u8,
+    version: []const u8,
+    release: u32,
+    requested: bool,
+    /// See `WhyView`.
+    needed_by: []const []const u8,
+    chains: []const []const []const u8,
+    matches_installed: bool,
+
+    /// An empty answer about nothing, allocated with `allocator`; fill it in
+    /// with `arena`'s allocator.
+    pub fn create(allocator: std.mem.Allocator) !*Why {
+        const why = try allocator.create(Why);
+        why.* = .{
+            .arena = .init(allocator),
+            .profile = "",
+            .package = "",
+            .version = "",
+            .release = 0,
+            .requested = false,
+            .needed_by = &.{},
+            .chains = &.{},
+            .matches_installed = true,
+        };
+        return why;
+    }
+
+    pub fn destroy(self: *Why, allocator: std.mem.Allocator) void {
+        self.arena.deinit();
+        allocator.destroy(self);
+    }
+};
+
 /// What an install, upgrade, uninstall or profile apply changed, or with
 /// `--dry-run` would change.
 pub const Change = struct {
@@ -154,6 +192,8 @@ pub const Payload = union(enum) {
     keys: []KeySummary,
     /// `mere status`.
     service_status: ServiceStatus,
+    /// `mere why`.
+    why: *Why,
     /// `mere install`, `upgrade`, `uninstall` and `profile apply`.
     change: *Change,
     /// `mere describe`: the description of the command surface, which the
@@ -200,6 +240,7 @@ pub const Payload = union(enum) {
                     detail.deinit(allocator);
                 },
             },
+            .why => |why| why.destroy(allocator),
             .change => |change| Change.destroy(change, allocator),
             .surface => {},
         }
@@ -236,6 +277,7 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
             .list => |entries| renderServiceList(ctx, phase, entries),
             .detail => |*detail| renderServiceDetail(ctx, phase, detail),
         },
+        .why => |why| renderWhy(ctx, phase, why),
         .change => |change| renderChange(ctx, phase, change),
         .surface => unreachable,
     }
@@ -273,6 +315,7 @@ pub fn View(comptime tag: Tag) type {
         .key_fingerprint => KeyFingerprint,
         .keys => KeysView,
         .service_status => ServicesView,
+        .why => WhyView,
         .change => ChangeView,
         .surface => void,
     };
@@ -419,6 +462,28 @@ pub const ServicesView = struct {
         /// Where a daemon logs: a directory under s6-rc, a file under dinit.
         logs: ?[]const u8,
     };
+};
+
+pub const WhyView = struct {
+    profile: []const u8,
+    package: []const u8,
+    /// The installed version.
+    version: []const u8,
+    release: u32,
+    /// The package was asked for, rather than installed for another.
+    requested: bool,
+    /// The installed packages that depend on it directly, sorted by name.
+    needed_by: []const []const u8,
+    /// One per requested package that needs it, sorted by that package's
+    /// name: the shortest chain from this package to it, each name
+    /// depending directly on the one before. Empty when nothing requested
+    /// needs it.
+    chains: []const []const []const u8,
+    /// Dependencies come from resolving the profile again with the
+    /// installed versions held. False when a repository no longer offers
+    /// an installed version, so the answer describes the version it offers
+    /// instead.
+    matches_installed: bool,
 };
 
 pub const ChangeView = struct {
@@ -576,6 +641,16 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
                 },
             }} }),
         },
+        .why => |why| try jw.write(WhyView{
+            .profile = why.profile,
+            .package = why.package,
+            .version = why.version,
+            .release = why.release,
+            .requested = why.requested,
+            .needed_by = why.needed_by,
+            .chains = why.chains,
+            .matches_installed = why.matches_installed,
+        }),
         .etc_diff => |*etc_diff| {
             const entry = etc_diff.lookup.entry();
             try jw.write(EtcDiffView{
@@ -738,6 +813,34 @@ fn renderEtcDiff(ctx: *mere.Context, phase: ?ui.Phase, etc_diff: *const EtcDiff)
     } else {
         emit.resultLine(ctx, phase, "Active default: regular file");
     }
+}
+
+fn renderWhy(ctx: *mere.Context, phase: ?ui.Phase, why: *const Why) void {
+    const kind = if (why.requested) "requested" else "a dependency";
+    const note = if (why.requested) "" else " (not requested)";
+    emit.resultFmt(ctx, phase, "{s} {s}-{d} is {s} in profile '{s}'{s}", .{ why.package, why.version, why.release, kind, why.profile, note });
+    if (why.chains.len == 0 and !why.requested) {
+        emit.resultLine(ctx, phase, "  no requested package needs it");
+    }
+    var line: std.Io.Writer.Allocating = .init(ctx.allocator);
+    defer line.deinit();
+    for (why.chains) |chain| {
+        line.clearRetainingCapacity();
+        writeChain(&line.writer, chain) catch {
+            emit.logFmtSeverity(ctx, phase, .warn, "cannot format a result line (OutOfMemory)", .{});
+            return;
+        };
+        emit.resultLine(ctx, phase, line.written());
+    }
+}
+
+/// "  needed by curl, needed by git (requested)" for zlib -> curl -> git.
+fn writeChain(writer: *std.Io.Writer, chain: []const []const u8) std.Io.Writer.Error!void {
+    try writer.writeAll(" ");
+    for (chain[1..], 1..) |name, i| {
+        try writer.print("{s} needed by {s}", .{ if (i == 1) "" else ",", name });
+    }
+    try writer.writeAll(" (requested)");
 }
 
 fn renderServiceList(ctx: *mere.Context, phase: ?ui.Phase, entries: []const mere.services.ListEntry) void {

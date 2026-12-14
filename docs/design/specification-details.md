@@ -1801,6 +1801,19 @@ generation. `mere uninstall` does the same but removes a requested package.
 realized `profile.kdl` is always the source of truth for what is installed and
 for what was asked for — no separate bookkeeping file.
 
+**Why a package is installed**: `mere why [-p <profile>] <pkg>` says whether
+the package was requested, and for each requested package that needs it, the
+shortest chain of dependencies that leads to it. `profile.kdl` does not record
+dependencies, so the requested packages are resolved again from cached
+repository metadata, never the network, with every installed version held —
+the way `mere uninstall` finds a package's dependents. Whether the package is
+installed is decided from `profile.kdl` first, without the repositories. When
+a repository no longer offers an installed version, the resolver picks another
+and the answer describes that version's dependencies; the command warns, and
+its `--json` result says so in `matches_installed`. When a repository no
+longer offers a requested package at all, or the resolution leaves out the
+package asked about, the command fails and says so rather than guess.
+
 **Project-local discovery**: A `profile.kdl` placed in any directory serves as
 a declarative environment specification for `mere shell` (see §15.12).
 

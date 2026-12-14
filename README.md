@@ -113,6 +113,9 @@ mere install -p test busybox curl git
 mere profile packages
 mere profile packages -p test
 
+# see why a package is installed
+mere why -p test zlib-ng
+
 # inspect the store
 ls /mere/store/
 
