@@ -15,6 +15,7 @@ const generation_cmd = @import("commands/generation.zig");
 const etc_cmd = @import("commands/etc.zig");
 const key_cmd = @import("commands/key.zig");
 const service_cmd = @import("commands/service.zig");
+const why_cmd = @import("commands/why.zig");
 const verify_cmd = @import("commands/verify.zig");
 const search_cmd = @import("commands/search.zig");
 const payload = @import("payload.zig");
@@ -2039,6 +2040,132 @@ test "key list and key fingerprint return keys as payloads and render them" {
     try testing.expectEqual(@as(u8, 0), run.exit);
     try testing.expectEqualStrings("fingerprint", run.get("command").string);
     try testing.expectEqualStrings(fingerprints[0], run.get("result").object.get("fingerprint").?.string);
+}
+
+fn makeWhy(package: []const u8, requested: bool, needed_by: []const []const u8, chains: []const []const []const u8) !*payload.Why {
+    const why = try payload.Why.create(std.testing.allocator);
+    errdefer why.destroy(std.testing.allocator);
+    const a = why.arena.allocator();
+    why.profile = "system";
+    why.package = package;
+    why.version = "1.3.1";
+    why.release = 2;
+    why.requested = requested;
+    why.needed_by = try a.dupe([]const u8, needed_by);
+    why.chains = try a.dupe([]const []const u8, chains);
+    return why;
+}
+
+fn renderLines(ctx: *mere.Context, data: *const payload.Payload, capture: *CaptureEmitter) void {
+    capture.clear();
+    ctx.setEmitter(&capture.emitter);
+    payload.renderHuman(ctx, null, data);
+}
+
+test "why renders each chain to a requested package and its view" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/");
+    defer ctx.deinit();
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+
+    {
+        var data: payload.Payload = .{ .why = try makeWhy("zlib", false, &.{ "curl", "python" }, &.{
+            &.{ "zlib", "curl", "git" },
+            &.{ "zlib", "python" },
+        }) };
+        defer data.deinit(testing.allocator);
+        renderLines(&ctx, &data, &capture);
+        const want = [_][]const u8{
+            "zlib 1.3.1-2 is a dependency in profile 'system' (not requested)",
+            "  needed by curl, needed by git (requested)",
+            "  needed by python (requested)",
+        };
+        try testing.expectEqual(want.len, capture.result_lines);
+        for (want, capture.lines.items) |line, got| try testing.expectEqualStrings(line, got);
+
+        var view = try viewOf(&data);
+        defer view.deinit();
+        const obj = view.value.object;
+        try testing.expectEqualStrings("zlib", obj.get("package").?.string);
+        try testing.expectEqual(@as(i64, 2), obj.get("release").?.integer);
+        try testing.expect(!obj.get("requested").?.bool);
+        try testing.expectEqualStrings("python", obj.get("needed_by").?.array.items[1].string);
+        const chain = obj.get("chains").?.array.items[0].array.items;
+        try testing.expectEqual(@as(usize, 3), chain.len);
+        try testing.expectEqualStrings("git", chain[2].string);
+        try testing.expect(obj.get("matches_installed").?.bool);
+    }
+    {
+        var data: payload.Payload = .{ .why = try makeWhy("git", true, &.{}, &.{}) };
+        defer data.deinit(testing.allocator);
+        renderLines(&ctx, &data, &capture);
+        try testing.expectEqual(@as(usize, 1), capture.result_lines);
+        try testing.expectEqualStrings("git 1.3.1-2 is requested in profile 'system'", capture.lines.items[0]);
+    }
+    {
+        var data: payload.Payload = .{ .why = try makeWhy("orphan", false, &.{}, &.{}) };
+        defer data.deinit(testing.allocator);
+        renderLines(&ctx, &data, &capture);
+        try testing.expectEqual(@as(usize, 2), capture.result_lines);
+        try testing.expectEqualStrings("  no requested package needs it", capture.lines.items[1]);
+    }
+}
+
+/// Run `mere why` on `name` in `profile` and expect it to fail with
+/// `code`, its message starting with `summary`.
+fn expectWhyFailure(ctx: *mere.Context, profile: []const u8, name: []const u8, code: mere.errors.Code, summary: []const u8) !void {
+    const testing = std.testing;
+    var args = try makeArgs(&.{name});
+    defer args.deinit();
+    try args.flags.put("profile", .{ .string = profile });
+    const result = try why_cmd.handleWhy(ctx, &args);
+    defer freeResult(result);
+    try testing.expect(!result.success);
+    try testing.expectEqual(code.class().exitCode(), result.exit_code);
+    // The recorded code, else the error's own, as the CLI decides it.
+    const record = ctx.getDiagnosticContext();
+    try testing.expectEqual(code, record.code orelse mere.errors.Code.of(record.err.?));
+    try testing.expect(std.mem.startsWith(u8, result.message.?, summary));
+}
+
+test "why says what is missing before it resolves anything" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(mere.path.currentIo(), &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+
+    // The root has no repositories, so reaching the resolver would fail
+    // differently: each of these is decided from the profile alone.
+    try expectWhyFailure(&ctx, "work", "zlib", .profile_not_found, "profile not found: \"work\"");
+
+    const profile_dir = try std.fs.path.join(testing.allocator, &.{ ctx.root_path, "mere", "profiles", "system" });
+    defer testing.allocator.free(profile_dir);
+    try mere.path.ensureDirExists(profile_dir);
+    try expectWhyFailure(&ctx, "system", "zlib", .no_generation, "profile has nothing installed");
+
+    const gen_path = try std.fs.path.join(testing.allocator, &.{ profile_dir, "gen-1" });
+    defer testing.allocator.free(gen_path);
+    try writeProfileManifest(&ctx, gen_path, 1, &.{.{ .name = "busybox", .version = "1.36.1", .release = 4 }});
+    var profile_handle = try std.Io.Dir.openDirAbsolute(mere.path.currentIo(), profile_dir, .{});
+    defer profile_handle.close(mere.path.currentIo());
+    try profile_handle.symLink(mere.path.currentIo(), "gen-1", mere.generation.CURRENT_SYMLINK, .{});
+    try expectWhyFailure(&ctx, "system", "zlib", .package_not_found, "package is not installed: \"zlib\" - in profile 'system'");
+}
+
+test "why refuses a missing package name and declares its result" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/");
+    defer ctx.deinit();
+    const cmd = try why_cmd.createCommand(testing.allocator);
+    defer destroyCommandTree(cmd);
+    try testing.expectEqual(payload.Tag.why, cmd.meta.result.?);
+    var no_args = types.ParsedArgs.init(testing.allocator);
+    defer no_args.deinit();
+    try testing.expectError(mere.errors.MereError.MissingArgument, cmd.handler(&ctx, &no_args));
 }
 
 /// Stands in for every s6-rc command: each succeeds and prints a line.

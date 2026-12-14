@@ -484,6 +484,10 @@ test "describe names every result's fields and every error code's class" {
     try testing.expectEqual(@as(usize, 2), drift_state.items.len);
     try testing.expectEqualStrings("differing", drift_state.items[0].string);
     try testing.expectEqualStrings("missing", drift_state.items[1].string);
+    // why: chains are arrays of arrays of names.
+    const why = results.get("why").?.object.get("object").?.object;
+    try testing.expectEqualStrings("string", why.get("chains").?.object.get("array").?.object.get("array").?.string);
+    try testing.expectEqualStrings("boolean", why.get("matches_installed").?.string);
     // service_status: detail is a nullable nested object.
     const service = results.get("service_status").?.object.get("object").?.object
         .get("services").?.object.get("array").?.object.get("object").?.object;
