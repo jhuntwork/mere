@@ -16,6 +16,7 @@ const etc_cmd = @import("commands/etc.zig");
 const key_cmd = @import("commands/key.zig");
 const service_cmd = @import("commands/service.zig");
 const why_cmd = @import("commands/why.zig");
+const info_cmd = @import("commands/info.zig");
 const verify_cmd = @import("commands/verify.zig");
 const search_cmd = @import("commands/search.zig");
 const payload = @import("payload.zig");
@@ -2110,6 +2111,153 @@ test "why renders each chain to a requested package and its view" {
         try testing.expectEqual(@as(usize, 2), capture.result_lines);
         try testing.expectEqualStrings("  no requested package needs it", capture.lines.items[1]);
     }
+}
+
+const info_test_needs = [_]mere.package_info.Resource{
+    .{ .resource = "libc.so", .kind = "elf-needed" },
+    .{ .resource = "libz.so.1", .kind = "elf-needed" },
+};
+const info_test_provides = [_]mere.package_info.Resource{
+    .{ .resource = "/usr/bin/openssl", .kind = "bin" },
+    .{ .resource = "libssl.so.3", .kind = "elf-soname" },
+};
+
+fn makeInfo(offered: ?mere.package_info.Offered, installed: ?mere.package_info.Installed) !*mere.package_info.Info {
+    const info = try mere.package_info.Info.create(std.testing.allocator);
+    info.name = "openssl";
+    info.offered = offered;
+    info.installed = installed;
+    return info;
+}
+
+const info_test_offered: mere.package_info.Offered = .{
+    .repository = "mere",
+    .version = "3.6.5",
+    .release = 1,
+    .arch = "x86_64",
+    .description = "TLS and general-purpose cryptography library",
+    .url = "https://www.openssl.org/",
+    .licenses = &.{ "Apache-2.0", "BSD" },
+    .source_urls = &.{"https://example.org/openssl-3.6.5.tar.gz"},
+    .needs = &info_test_needs,
+    .provides = &info_test_provides,
+};
+
+test "info renders a package as offered and installed, and its view" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/");
+    defer ctx.deinit();
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+
+    {
+        var data: payload.Payload = .{ .info = try makeInfo(info_test_offered, .{
+            .profile = "system",
+            .version = "3.6.5",
+            .release = 1,
+            .requested = true,
+            .size = 4404020,
+        }) };
+        defer data.deinit(testing.allocator);
+        renderLines(&ctx, &data, &capture);
+        const want = [_][]const u8{
+            "openssl 3.6.5-1 (x86_64) from repository mere",
+            "  TLS and general-purpose cryptography library",
+            "  homepage:  https://www.openssl.org/",
+            "  licenses:  Apache-2.0, BSD",
+            "  installed: yes, requested, in profile 'system' (4.2 MiB)",
+            "  needs:     libc.so, libz.so.1",
+            "  provides:  /usr/bin/openssl, libssl.so.3",
+        };
+        try testing.expectEqual(want.len, capture.result_lines);
+        for (want, capture.lines.items) |line, got| try testing.expectEqualStrings(line, got);
+
+        var view = try viewOf(&data);
+        defer view.deinit();
+        const obj = view.value.object;
+        try testing.expectEqualStrings("openssl", obj.get("package").?.string);
+        const offered = obj.get("offered").?.object;
+        try testing.expectEqualStrings("mere", offered.get("repository").?.string);
+        try testing.expectEqualStrings("BSD", offered.get("licenses").?.array.items[1].string);
+        try testing.expectEqualStrings("https://example.org/openssl-3.6.5.tar.gz", offered.get("source_urls").?.array.items[0].string);
+        const need = offered.get("needs").?.array.items[1].object;
+        try testing.expectEqualStrings("libz.so.1", need.get("resource").?.string);
+        try testing.expectEqualStrings("elf-needed", need.get("kind").?.string);
+        const installed = obj.get("installed").?.object;
+        try testing.expectEqual(@as(i64, 4404020), installed.get("size").?.integer);
+        try testing.expect(installed.get("requested").?.bool);
+        try testing.expectEqual(@as(i64, 0), obj.get("skipped_repositories").?.integer);
+    }
+    {
+        // An older build installed as a dependency, its size unknown, and
+        // a build that recorded no description.
+        var bare = info_test_offered;
+        bare.description = null;
+        bare.url = null;
+        bare.licenses = &.{};
+        bare.provides = &.{};
+        var data: payload.Payload = .{ .info = try makeInfo(bare, .{
+            .profile = "work",
+            .version = "3.6.4",
+            .release = 2,
+            .requested = false,
+            .size = null,
+        }) };
+        defer data.deinit(testing.allocator);
+        renderLines(&ctx, &data, &capture);
+        const want = [_][]const u8{
+            "openssl 3.6.5-1 (x86_64) from repository mere",
+            "  installed: 3.6.4-2, a dependency, in profile 'work'",
+            "  needs:     libc.so, libz.so.1",
+        };
+        try testing.expectEqual(want.len, capture.result_lines);
+        for (want, capture.lines.items) |line, got| try testing.expectEqualStrings(line, got);
+
+        var view = try viewOf(&data);
+        defer view.deinit();
+        const offered = view.value.object.get("offered").?.object;
+        try testing.expect(offered.get("description").? == .null);
+        try testing.expect(view.value.object.get("installed").?.object.get("size").? == .null);
+    }
+    {
+        var data: payload.Payload = .{ .info = try makeInfo(info_test_offered, null) };
+        defer data.deinit(testing.allocator);
+        renderLines(&ctx, &data, &capture);
+        try testing.expectEqualStrings("  installed: no", capture.lines.items[4]);
+        var view = try viewOf(&data);
+        defer view.deinit();
+        try testing.expect(view.value.object.get("installed").? == .null);
+    }
+    {
+        // Installed, but no repository that could be read offers it.
+        const info = try makeInfo(null, .{ .profile = "system", .version = "3.6.5", .release = 1, .requested = true, .size = 512 });
+        info.skipped_repositories = 1;
+        var data: payload.Payload = .{ .info = info };
+        defer data.deinit(testing.allocator);
+        renderLines(&ctx, &data, &capture);
+        const want = [_][]const u8{
+            "openssl 3.6.5-1: no repository that could be read offers it",
+            "  installed: yes, requested, in profile 'system' (512 B)",
+        };
+        try testing.expectEqual(want.len, capture.result_lines);
+        for (want, capture.lines.items) |line, got| try testing.expectEqualStrings(line, got);
+        var view = try viewOf(&data);
+        defer view.deinit();
+        try testing.expect(view.value.object.get("offered").? == .null);
+        try testing.expectEqual(@as(i64, 1), view.value.object.get("skipped_repositories").?.integer);
+    }
+}
+
+test "info refuses a missing package name and declares its result" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/");
+    defer ctx.deinit();
+    const cmd = try info_cmd.createCommand(testing.allocator);
+    defer destroyCommandTree(cmd);
+    try testing.expectEqual(payload.Tag.info, cmd.meta.result.?);
+    var no_args = types.ParsedArgs.init(testing.allocator);
+    defer no_args.deinit();
+    try testing.expectError(mere.errors.MereError.MissingArgument, cmd.handler(&ctx, &no_args));
 }
 
 /// Run `mere why` on `name` in `profile` and expect it to fail with

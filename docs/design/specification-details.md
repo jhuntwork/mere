@@ -1814,6 +1814,24 @@ its `--json` result says so in `matches_installed`. When a repository no
 longer offers a requested package at all, or the resolution leaves out the
 package asked about, the command fails and says so rather than guess.
 
+**Describing a package**: `mere info [-p <profile>] <pkg>` shows the build of
+the package the resolver would choose from the repositories: the newest
+version across all of them, then the higher-priority repository's, then one
+for this architecture over one for any. It shows its version, the
+description, homepage and licenses its build recorded (older builds recorded
+none), and what it needs and provides.
+It also says whether the package is installed in the profile, as which
+version, whether it was requested, and how much space its store object takes:
+each file counted once however many hard links name it, symbolic links by
+their own size. Repository metadata records no sizes, so a package that is not
+installed has none. A default `system` profile that does not exist means
+nothing is installed; a profile named with `-p` that does not exist is an
+error. A repository that cannot be read is skipped with a warning, and an
+installed package is described even when no repository is configured. The
+package must be offered or installed, or the command fails with
+`package_not_found`, whose message says when some repositories could not be
+read rather than claim that none offers the package.
+
 **Project-local discovery**: A `profile.kdl` placed in any directory serves as
 a declarative environment specification for `mere shell` (see §15.12).
 
