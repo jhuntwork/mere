@@ -16,6 +16,7 @@
 const std = @import("std");
 const repeat = @import("repeat.zig").repeat;
 const generation = @import("generation.zig");
+const profile_layout = @import("profile_layout.zig");
 const gcroots = @import("gcroots.zig");
 const scratch = @import("scratch.zig");
 const mere = @import("mere.zig");
@@ -594,18 +595,44 @@ fn collectNamedProfileReachable(
         };
         defer allocator.free(profile_dir);
 
-        const root_dir = std.fs.path.join(allocator, &.{ profile_dir, "root" }) catch {
-            return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory building profile root path");
-        };
-        defer allocator.free(root_dir);
+        try collectNamedProfileRealizations(ctx, profile_dir, reachable);
+    }
+}
 
-        std.Io.Dir.accessAbsolute(io, root_dir, .{}) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            error.AccessDenied => return ctx.fail(GCError.PermissionDenied, root_dir, "permission denied accessing profile root"),
-            else => return ctx.fail(GCError.FileSystem, root_dir, "failed to access profile root"),
-        };
+/// Root every realization a named profile holds: a single-root `root/`
+/// directory and every `gen-N` directory (§15.3.1). Named profile
+/// generations are not pruned, so each one kept on disk must keep its
+/// store objects. Symlinks among the profile's own entries are not
+/// followed: `root` may be the compatibility link to `current`, and a
+/// link where a realization is expected is never trusted.
+fn collectNamedProfileRealizations(
+    ctx: *mere.Context,
+    profile_dir: []const u8,
+    reachable: *std.StringHashMap(void),
+) GCError!void {
+    const allocator = ctx.allocator;
+    const io = path_mod.currentIo();
+    var dir = std.Io.Dir.openDirAbsolute(io, profile_dir, .{ .iterate = true, .follow_symlinks = false }) catch |err| return switch (err) {
+        error.FileNotFound => {},
+        error.AccessDenied => ctx.fail(GCError.PermissionDenied, profile_dir, "permission denied opening profile directory"),
+        else => ctx.fail(GCError.FileSystem, profile_dir, "failed to open profile directory"),
+    };
+    defer dir.close(io);
 
-        try collectFromRoot(ctx, root_dir, reachable);
+    var iter = dir.iterate();
+    while (true) {
+        const entry = iter.next(io) catch |err| {
+            return ctx.fail(mapGcFsError(err), profile_dir, "failed to iterate profile directory");
+        } orelse break;
+        if (entry.kind != .directory) continue;
+        const is_root = std.mem.eql(u8, entry.name, profile_layout.ROOT_NAME);
+        if (!is_root and profile_layout.parseGenerationName(entry.name) == null) continue;
+
+        const realization_dir = std.fs.path.join(allocator, &.{ profile_dir, entry.name }) catch {
+            return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory building realization path");
+        };
+        defer allocator.free(realization_dir);
+        try collectFromRoot(ctx, realization_dir, reachable);
     }
 }
 
@@ -1145,6 +1172,65 @@ test "collectGarbage collects from generation manifest" {
     gc_roots_handle.symLink(path_mod.currentIo(), gen_dir, "gen-1", .{}) catch {};
 
     // GC should only want to delete unreachable (old-0.1)
+    var gc_result = try collectGarbageAtPaths(&test_env.ctx, gc_roots_dir, store_dir, profiles_dir, .{ .dry_run = true });
+    defer gc_result.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), gc_result.deleted_paths.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, gc_result.deleted_paths.items[0], "-old-0.1"));
+}
+
+test "collectGarbage keeps every generation of a generational named profile" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+
+    const allocator = test_env.ctx.allocator;
+    const io = path_mod.currentIo();
+
+    const gc_roots_dir = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "gc-roots" });
+    defer allocator.free(gc_roots_dir);
+    try path_mod.ensureDirExists(gc_roots_dir);
+    const store_dir = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store" });
+    defer allocator.free(store_dir);
+    try path_mod.ensureDirExists(store_dir);
+    const profiles_dir = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "profiles" });
+    defer allocator.free(profiles_dir);
+    const profile_dir = try std.fs.path.join(allocator, &.{ profiles_dir, "dev" });
+    defer allocator.free(profile_dir);
+    try path_mod.ensureDirExists(profile_dir);
+
+    const hashes = [_][]const u8{
+        "aaa1110000000000000000000000000000000000000000000000000000000000",
+        "bbb2220000000000000000000000000000000000000000000000000000000000",
+    };
+    const names = [_][]const u8{ "older", "newer" };
+    for (hashes, names, 0..) |hash, name, i| {
+        const store_path = try allocator.print("{s}/{s}-{s}-1.0", .{ store_dir, hash, name });
+        defer allocator.free(store_path);
+        try path_mod.ensureDirExists(store_path);
+
+        const number: u32 = @intCast(i + 1);
+        const gen_dir = try allocator.print("{s}/gen-{d}", .{ profile_dir, number });
+        defer allocator.free(gen_dir);
+        try path_mod.ensureDirExists(gen_dir);
+        var manifest = generation.GenerationManifest.init(allocator, number);
+        defer manifest.deinit();
+        try manifest.addPackage(name, "1.0", 1, "x86_64", store_path, hash);
+        try generation.writeManifest(&test_env.ctx, gen_dir, &manifest);
+    }
+    const unreachable_path = try std.fs.path.join(allocator, &.{ store_dir, "ccc3330000000000000000000000000000000000000000000000000000000000-old-0.1" });
+    defer allocator.free(unreachable_path);
+    try path_mod.ensureDirExists(unreachable_path);
+
+    // current names gen-2, and root is the compatibility link to it.
+    var profile_handle = try std.Io.Dir.openDirAbsolute(io, profile_dir, .{});
+    defer profile_handle.close(io);
+    try profile_handle.symLink(io, "gen-2", "current", .{});
+    try profile_handle.symLink(io, "current", "root", .{});
+
     var gc_result = try collectGarbageAtPaths(&test_env.ctx, gc_roots_dir, store_dir, profiles_dir, .{ .dry_run = true });
     defer gc_result.deinit();
 

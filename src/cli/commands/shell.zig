@@ -63,11 +63,18 @@ fn handleShell(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!type
     };
     defer ctx.allocator.free(profile_name);
 
-    const profile_root = resolveProfileRoot(ctx.allocator, ctx.root_path, profile_name) catch |err| {
-        const diag_ctx = mere.errors.DiagnosticContext.init()
-            .withSubject(profile_name)
-            .withDetails("failed to resolve profile path");
-        ctx.withDiagnosticContext(diag_ctx);
+    const profile_root = resolveProfileRoot(ctx, profile_name) catch |err| {
+        // A broken or unreadable profile left a record naming why.
+        const explained = if (ctx.diagnostic_context) |record|
+            (if (record.err) |bound| bound == err else false)
+        else
+            false;
+        if (!explained) {
+            const diag_ctx = mere.errors.DiagnosticContext.init()
+                .withSubject(profile_name)
+                .withDetails("failed to resolve profile path");
+            ctx.withDiagnosticContext(diag_ctx);
+        }
 
         return try command.errorResult(ctx, err, null);
     };
@@ -200,11 +207,11 @@ pub fn buildProfileFromFile(ctx: *mere.Context, file_path: []const u8) ![]const 
     const profile_name = try ctx.allocator.print("shell-{s}", .{full_hash[0..12]});
     errdefer ctx.allocator.free(profile_name);
 
-    const profiles_base = try std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "profiles" });
-    defer ctx.allocator.free(profiles_base);
-    const root_path = try std.fs.path.join(ctx.allocator, &.{ profiles_base, profile_name, "root" });
-    defer ctx.allocator.free(root_path);
-    const realized = if (std.Io.Dir.accessAbsolute(io, root_path, .{})) |_| true else |_| false;
+    const profile_dir = try std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "profiles", profile_name });
+    defer ctx.allocator.free(profile_dir);
+    const store_root = try std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store" });
+    defer ctx.allocator.free(store_root);
+    const realized = (try mere.profile_layout.activeRealization(ctx, store_root, profile_dir)) != null;
 
     // An entry without a content hash tracks the repository, so a realized
     // shell is refreshed for it. A fully locked file names exact artifacts
@@ -291,18 +298,22 @@ test "a file is fully locked only when every entry, requested or not, has a cont
     try std.testing.expect(hasUnlockedEntry(&pinned_version));
 }
 
-fn resolveProfileRoot(allocator: std.mem.Allocator, root_path: []const u8, profile_name: []const u8) ![]const u8 {
-    const profiles_base = try std.fs.path.join(allocator, &.{ root_path, "mere", "profiles" });
-    defer allocator.free(profiles_base);
-
-    const profile_dir = try std.fs.path.join(allocator, &.{ profiles_base, profile_name });
+/// The directory the shell enters. A named profile's active realization is
+/// resolved once, on entry (§15.11); one with nothing installed gives the
+/// path its single root would have, which does not exist.
+fn resolveProfileRoot(ctx: *mere.Context, profile_name: []const u8) ![]const u8 {
+    const allocator = ctx.allocator;
+    const profile_dir = try std.fs.path.join(allocator, &.{ ctx.root_path, "mere", "profiles", profile_name });
     defer allocator.free(profile_dir);
 
     if (std.mem.eql(u8, profile_name, "system")) {
         return try std.fs.path.join(allocator, &.{ profile_dir, "current" });
     }
 
-    return try profile.getRootPath(allocator, profile_dir);
+    const store_root = try std.fs.path.join(allocator, &.{ ctx.root_path, "mere", "store" });
+    defer allocator.free(store_root);
+    if (try mere.profile_layout.activeDir(ctx, store_root, profile_dir)) |active_dir| return active_dir;
+    return try std.fs.path.join(allocator, &.{ profile_dir, mere.profile_layout.ROOT_NAME });
 }
 
 pub fn createCommand(allocator: std.mem.Allocator) !*command.Command {

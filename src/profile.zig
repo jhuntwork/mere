@@ -16,6 +16,7 @@ const repeat = @import("repeat.zig").repeat;
 const package_manifest = @import("manifest.zig");
 const path_safety = @import("path_safety.zig");
 const generation = @import("generation.zig");
+const profile_layout = @import("profile_layout.zig");
 const projection_index = @import("projection_index.zig");
 const meta = @import("meta.zig");
 const namespace = @import("namespace.zig");
@@ -1101,6 +1102,19 @@ fn publishProfileRootLocked(
         return ctx.fail(ProfileError.InvalidInput, profile_dir, "system profile uses generations");
     }
 
+    // This publisher writes only the single-root layout. A profile already
+    // in the generational layout is read through `current`, so a root/
+    // published beside it would never be read: refuse to change it.
+    const active = profile_layout.resolveUnlocked(ctx.allocator, store_root, profile_dir) catch |err|
+        return ctx.fail(err, profile_dir, "failed to read profile layout");
+    switch (active) {
+        .none => {},
+        .realization => |r| if (r.rule != .single_root) {
+            return ctx.fail(ProfileError.InvalidInput, profile_dir, "profile uses the generational layout, which this release cannot change");
+        },
+        .broken => |why| return ctx.failFmt(ProfileError.InvalidInput, profile_dir, "profile is broken: {s}", .{why.describe()}),
+    }
+
     const sorted_packages = try canonicalizePackages(ctx.allocator, packages);
     defer ctx.allocator.free(sorted_packages);
 
@@ -1737,18 +1751,51 @@ test "profile directory publication failures preserve the visibility boundary" {
     var manifest = try generation.readManifest(allocator, store_root, gen_path);
     defer manifest.deinit();
 
-    const root_path = try getRootPath(allocator, profile_dir);
+    // A profile in the single-root layout of its own: the one above has a
+    // generation, which this publisher refuses to change.
+    const root_profile_dir = try std.fs.path.join(allocator, &.{ env.path, "profiles", "dev-root" });
+    defer allocator.free(root_profile_dir);
+    try path.ensureDirExists(root_profile_dir);
+    const root_path = try getRootPath(allocator, root_profile_dir);
     defer allocator.free(root_path);
     faults.setForTest(.publish_directory_before_rename, .fail);
-    try std.testing.expectError(ProfileError.FileSystem, publishProfileRoot(&env.ctx, profile_dir, store_root, &.{}));
+    try std.testing.expectError(ProfileError.FileSystem, publishProfileRoot(&env.ctx, root_profile_dir, store_root, &.{}));
     try errors.expectExplained(&env.ctx, ProfileError.FileSystem, .{});
     try std.testing.expect(!path.fileExists(root_path));
-    _ = try publishProfileRoot(&env.ctx, profile_dir, store_root, &.{});
+    _ = try publishProfileRoot(&env.ctx, root_profile_dir, store_root, &.{});
     faults.setForTest(.publish_directory_after_rename, .fail);
-    try std.testing.expectError(ProfileError.FileSystem, publishProfileRoot(&env.ctx, profile_dir, store_root, &.{}));
+    try std.testing.expectError(ProfileError.FileSystem, publishProfileRoot(&env.ctx, root_profile_dir, store_root, &.{}));
     try errors.expectExplained(&env.ctx, ProfileError.FileSystem, .{});
     var root_manifest = try generation.readManifest(allocator, store_root, root_path);
     defer root_manifest.deinit();
+}
+
+test "publishProfileRoot refuses a profile in the generational layout" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const allocator = test_env.ctx.allocator;
+    const store_root = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store" });
+    defer allocator.free(store_root);
+    try path.ensureDirExists(store_root);
+    const profile_dir = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "profiles", "dev" });
+    defer allocator.free(profile_dir);
+    try path.ensureDirExists(profile_dir);
+
+    _ = try createGeneration(&test_env.ctx, profile_dir, store_root, &.{}, null);
+    const io = path.currentIo();
+    var dir = try std.Io.Dir.openDirAbsolute(io, profile_dir, .{});
+    defer dir.close(io);
+    try dir.symLink(io, "gen-1", "current", .{});
+
+    try std.testing.expectError(ProfileError.InvalidInput, publishProfileRoot(&test_env.ctx, profile_dir, store_root, &.{}));
+    try std.testing.expectEqualStrings("profile uses the generational layout, which this release cannot change", test_env.ctx.getDiagnosticContext().details.?);
+    const root_path = try getRootPath(allocator, profile_dir);
+    defer allocator.free(root_path);
+    try std.testing.expect(!path.fileExists(root_path));
 }
 
 test "createGeneration creates full generation" {

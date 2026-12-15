@@ -210,16 +210,14 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
             defer ctx.allocator.free(generations);
             break :blk .{ .system = .{ .current = current_gen, .generations = generations.len } };
         } else blk: {
-            const root_path = profile_mod.getRootPath(ctx.allocator, profile_path) catch return MereError.OutOfMemory;
-            defer ctx.allocator.free(root_path);
-            std.Io.Dir.accessAbsolute(path.currentIo(), root_path, .{}) catch |err| switch (err) {
-                error.FileNotFound => break :blk .empty,
-                else => {
-                    ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(root_path));
-                    return try command.errorResult(ctx, err, "failed to inspect profile root");
-                },
+            const store_root = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store" }) catch {
+                return MereError.OutOfMemory;
             };
-            break :blk .published;
+            defer ctx.allocator.free(store_root);
+            const active = mere.profile_layout.activeRealization(ctx, store_root, profile_path) catch |err| {
+                return try command.errorResult(ctx, err, "failed to inspect profile");
+            };
+            break :blk if (active == null) .empty else .published;
         };
 
         const name = try ctx.allocator.dupe(u8, profile_name);
@@ -271,23 +269,15 @@ pub fn handlePackages(ctx: *mere.Context, args: *const types.ParsedArgs) MereErr
         };
         break :blk generation_mod.getGenerationPath(ctx.allocator, profile_dir, generation) catch return MereError.OutOfMemory;
     } else blk: {
-        const root_path = profile_mod.getRootPath(ctx.allocator, profile_dir) catch return MereError.OutOfMemory;
-        std.Io.Dir.accessAbsolute(path.currentIo(), root_path, .{}) catch |err| switch (err) {
-            error.FileNotFound => {
-                ctx.allocator.free(root_path);
-                return types.CommandResult{
-                    .success = true,
-                    .message = try ctx.allocator.print("Profile '{s}' has no active realized state", .{profile_name}),
-                };
-            },
-            else => {
-                ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(root_path));
-                const failure = try command.errorResult(ctx, err, "failed to inspect profile state");
-                ctx.allocator.free(root_path);
-                return failure;
-            },
+        const active_dir = mere.profile_layout.activeDir(ctx, store_root, profile_dir) catch |err| {
+            return try command.errorResult(ctx, err, "failed to inspect profile state");
+        } orelse {
+            return types.CommandResult{
+                .success = true,
+                .message = try ctx.allocator.print("Profile '{s}' has no active realized state", .{profile_name}),
+            };
         };
-        break :blk root_path;
+        break :blk active_dir;
     };
     defer ctx.allocator.free(active_path);
 
@@ -423,6 +413,11 @@ pub fn handleCreate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
         };
         base_dir.close(path.currentIo());
 
+        const store_root = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store" }) catch {
+            return MereError.OutOfMemory;
+        };
+        defer ctx.allocator.free(store_root);
+
         const base_realization_path = if (std.mem.eql(u8, base_name, "system")) blk: {
             const current_gen = generation_mod.getCurrentGeneration(base_path) catch |err| {
                 ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(base_path));
@@ -437,29 +432,18 @@ pub fn handleCreate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
 
             break :blk generation_mod.getGenerationPath(ctx.allocator, base_path, current_gen) catch return MereError.OutOfMemory;
         } else blk: {
-            const root_path = profile_mod.getRootPath(ctx.allocator, base_path) catch return MereError.OutOfMemory;
-            std.Io.Dir.accessAbsolute(path.currentIo(), root_path, .{}) catch |err| {
-                if (err == error.FileNotFound) {
-                    ctx.allocator.free(root_path);
-                    return types.CommandResult{
-                        .success = false,
-                        .exit_code = 2,
-                        .message = try ctx.allocator.print("Base profile '{s}' has no realized state", .{base_name}),
-                    };
-                }
-                ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(root_path));
-                const failure = try command.errorResult(ctx, err, "failed to inspect base profile state");
-                ctx.allocator.free(root_path);
-                return failure;
+            const active_dir = mere.profile_layout.activeDir(ctx, store_root, base_path) catch |err| {
+                return try command.errorResult(ctx, err, "failed to inspect base profile state");
+            } orelse {
+                return types.CommandResult{
+                    .success = false,
+                    .exit_code = 2,
+                    .message = try ctx.allocator.print("Base profile '{s}' has no realized state", .{base_name}),
+                };
             };
-            break :blk root_path;
+            break :blk active_dir;
         };
         defer ctx.allocator.free(base_realization_path);
-
-        const store_root = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store" }) catch {
-            return MereError.OutOfMemory;
-        };
-        defer ctx.allocator.free(store_root);
 
         var manifest = generation_mod.readManifest(ctx.allocator, store_root, base_realization_path) catch |err| {
             ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(base_realization_path));
