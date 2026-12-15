@@ -2497,7 +2497,7 @@ test "generation list returns each generation's state as a payload and renders i
     {
         var result = try generation_cmd.handleList(&ctx, &args);
         try testing.expect(result.message == null);
-        try testing.expectEqual(@as(usize, 0), result.payload.?.generations.len);
+        try testing.expectEqual(@as(usize, 0), result.payload.?.generations.list.len);
         var capture = CaptureEmitter.init(testing.allocator);
         defer capture.deinit();
         ctx.setEmitter(&capture.emitter);
@@ -2528,7 +2528,7 @@ test "generation list returns each generation's state as a payload and renders i
     try testing.expect(result.message == null);
     var data = result.payload.?;
     defer data.deinit(testing.allocator);
-    const generations = data.generations;
+    const generations = data.generations.list;
     try testing.expectEqual(@as(usize, 3), generations.len);
     try testing.expectEqual(payload.GenerationSummary{ .number = 1, .current = false, .rooted = true, .kept = true }, generations[0]);
     try testing.expectEqual(payload.GenerationSummary{ .number = 2, .current = false, .rooted = false, .kept = false }, generations[1]);
@@ -2558,6 +2558,142 @@ test "generation list returns each generation's state as a payload and renders i
     try testing.expect(first.get("rooted").?.bool);
     try testing.expect(first.get("kept").?.bool);
     try testing.expect(listed[2].object.get("current").?.bool);
+}
+
+test "generation list -p lists a named profile's generations" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    try tmp.dir.createDirPath(io, "mere/store");
+
+    var args = types.ParsedArgs.init(testing.allocator);
+    defer args.deinit();
+    try args.flags.put("profile", .{ .string = "dev" });
+
+    // Not there yet.
+    {
+        const result = try generation_cmd.handleList(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(!result.success);
+        try testing.expect(result.payload == null);
+    }
+
+    const profile_dir = try std.fs.path.join(testing.allocator, &.{ ctx.root_path, "mere", "profiles", "dev" });
+    defer testing.allocator.free(profile_dir);
+    for ([_]u32{ 1, 2 }) |number| {
+        const gen_path = try std.fmt.allocPrint(testing.allocator, "{s}/gen-{d}", .{ profile_dir, number });
+        defer testing.allocator.free(gen_path);
+        try writeProfileManifest(&ctx, gen_path, number, &.{.{ .name = "zlib", .version = "1.3.1", .release = 1 }});
+    }
+    try tmp.dir.symLink(io, "gen-1", "mere/profiles/dev/" ++ mere.generation.CURRENT_SYMLINK, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "mere/profiles/dev/gen-1/" ++ mere.gcroots.KEEP_MARKER, .data = "" });
+
+    const result = try generation_cmd.handleList(&ctx, &args);
+    try testing.expect(result.message == null);
+    var data = result.payload.?;
+    defer data.deinit(testing.allocator);
+    try testing.expectEqualSlices(payload.GenerationSummary, &.{
+        .{ .number = 1, .current = true, .rooted = true, .kept = true },
+        .{ .number = 2, .current = false, .rooted = true, .kept = false },
+    }, data.generations.list);
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    payload.renderHuman(&ctx, .generation, &data);
+    try testing.expectEqualStrings("Generations for profile 'dev':", capture.lines.items[0]);
+    try testing.expectEqualStrings("  gen-1 [*RK]", capture.lines.items[1]);
+
+    var view = try viewOf(&data);
+    defer view.deinit();
+    try testing.expectEqualStrings("dev", view.value.object.get("profile").?.string);
+
+    // A name that would leave the profiles directory is refused.
+    try args.flags.put("profile", .{ .string = ".." });
+    const refused = try generation_cmd.handleList(&ctx, &args);
+    defer freeResult(refused);
+    try testing.expect(!refused.success);
+    try testing.expect(refused.payload == null);
+}
+
+test "generation keep, unkeep and delete -p act on the named profile's own directory" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    try tmp.dir.createDirPath(io, "mere/store");
+
+    for ([_][]const u8{ "dev", "system" }) |name| {
+        for ([_]u32{ 1, 2 }) |number| {
+            const gen_path = try std.fmt.allocPrint(testing.allocator, "{s}/mere/profiles/{s}/gen-{d}", .{ ctx.root_path, name, number });
+            defer testing.allocator.free(gen_path);
+            try writeProfileManifest(&ctx, gen_path, number, &.{.{ .name = "zlib", .version = "1.3.1", .release = 1 }});
+        }
+        const current = try std.fmt.allocPrint(testing.allocator, "mere/profiles/{s}/" ++ mere.generation.CURRENT_SYMLINK, .{name});
+        defer testing.allocator.free(current);
+        try tmp.dir.symLink(io, "gen-2", current, .{});
+    }
+
+    var args = try makeArgs(&.{"1"});
+    defer args.deinit();
+    try args.flags.put("profile", .{ .string = "dev" });
+
+    {
+        const result = try generation_cmd.handleKeep(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(result.success);
+        try tmp.dir.access(io, "mere/profiles/dev/gen-1/" ++ mere.gcroots.KEEP_MARKER, .{});
+    }
+    {
+        const result = try generation_cmd.handleUnkeep(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(result.success);
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, "mere/profiles/dev/gen-1/" ++ mere.gcroots.KEEP_MARKER, .{}));
+    }
+    {
+        args.positional[0] = "2";
+        const result = try generation_cmd.handleDelete(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(!result.success);
+        try tmp.dir.access(io, "mere/profiles/dev/gen-2", .{});
+    }
+    {
+        args.positional[0] = "1";
+        const result = try generation_cmd.handleDelete(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(result.success);
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, "mere/profiles/dev/gen-1", .{}));
+    }
+    // A named profile takes no GC roots.
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "mere/gc-roots", .{}));
+
+    // A missing profile is not found, and not created.
+    try args.flags.put("profile", .{ .string = "absent" });
+    {
+        const result = try generation_cmd.handleDelete(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(!result.success);
+        try testing.expectEqual(@as(u8, 6), result.exit_code);
+        try testing.expectError(error.FileNotFound, tmp.dir.access(io, "mere/profiles/absent", .{}));
+    }
+
+    // -p system is the system profile, whose kept generations are rooted.
+    try args.flags.put("profile", .{ .string = "system" });
+    const result = try generation_cmd.handleKeep(&ctx, &args);
+    defer freeResult(result);
+    try testing.expect(result.success);
+    try tmp.dir.access(io, "mere/profiles/system/gen-1/" ++ mere.gcroots.KEEP_MARKER, .{});
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    _ = try tmp.dir.readLink(io, "mere/gc-roots/profiles/system/kept/gen-1", &link_buf);
 }
 
 test "search returns matching packages as a payload and renders one line each" {

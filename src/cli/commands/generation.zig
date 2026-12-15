@@ -11,6 +11,7 @@ const path = mere.path;
 const activation = @import("mere").activation;
 const gcroots = @import("mere").gcroots;
 const generation_mod = @import("mere").generation;
+const profile_layout = @import("mere").profile_layout;
 
 fn emitGenerationActivationStatus(
     ctx: *mere.Context,
@@ -71,7 +72,124 @@ const list_meta = command.CommandMeta{
     .name = "list",
     .description = "List all generations",
     .result = .generations,
+    .flags = &[_]types.Flag{profileFlag("Profile whose generations to list (default: system)")},
 };
+
+fn profileFlag(comptime description: []const u8) types.Flag {
+    return .{ .name = "profile", .short = 'p', .description = description, .flag_type = .string };
+}
+
+const manage_profile_flag = profileFlag("Profile whose generations to manage (default: system)");
+
+/// The named profile `-p/--profile` selects, or null for the system
+/// profile.
+fn namedProfile(args: *const types.ParsedArgs) ?[]const u8 {
+    const name = args.getString("profile") orelse return null;
+    if (std.mem.eql(u8, name, "system")) return null;
+    return name;
+}
+
+/// The directory of the named profile `name`, or an invalid-input result
+/// when the name could leave the profiles directory. Caller frees.
+fn namedProfileDir(ctx: *mere.Context, name: []const u8) MereError!union(enum) { dir: []u8, refused: types.CommandResult } {
+    const bad = name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or
+        std.mem.findScalar(u8, name, '/') != null or std.mem.findScalar(u8, name, 0) != null;
+    if (bad) {
+        return .{ .refused = try command.errorResult(ctx, ctx.fail(error.InvalidInput, name, "not a profile name"), null) };
+    }
+    const dir = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "profiles", name }) catch return MereError.OutOfMemory;
+    return .{ .dir = dir };
+}
+
+fn storeRoot(ctx: *mere.Context) MereError![]u8 {
+    return std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store" }) catch MereError.OutOfMemory;
+}
+
+/// A named profile's generations, as `list -p` shows them.
+fn listNamed(ctx: *mere.Context, name: []const u8) MereError!types.CommandResult {
+    const profile_dir = switch (try namedProfileDir(ctx, name)) {
+        .dir => |dir| dir,
+        .refused => |result| return result,
+    };
+    defer ctx.allocator.free(profile_dir);
+    const store_root = try storeRoot(ctx);
+    defer ctx.allocator.free(store_root);
+
+    const states = readNamedStates(ctx, store_root, profile_dir) catch |err|
+        return try command.errorResult(ctx, err, null);
+    defer ctx.allocator.free(states);
+
+    const summaries = try ctx.allocator.alloc(payload.GenerationSummary, states.len);
+    errdefer ctx.allocator.free(summaries);
+    for (states, summaries) |state, *summary| summary.* = .{
+        .number = state.number,
+        .current = state.active,
+        .rooted = state.rooted,
+        .kept = state.kept,
+    };
+    const owned_name = try ctx.allocator.dupe(u8, name);
+    return .{ .success = true, .payload = .{ .generations = .{ .profile = owned_name, .list = summaries } } };
+}
+
+/// Read the generations of the named profile at `profile_dir`. A broken
+/// reading taken without the store lock may be a change seen midway, so it
+/// is read again under the lock when the lock can be taken (§15.3.1).
+fn readNamedStates(ctx: *mere.Context, store_root: []const u8, profile_dir: []const u8) ![]profile_layout.GenerationState {
+    const io = path.currentIo();
+    var dir = profile_layout.openProfile(profile_dir) catch |err| return switch (err) {
+        error.FileNotFound => ctx.fail(error.ProfileNotFound, profile_dir, null),
+        error.AccessDenied, error.PermissionDenied => ctx.fail(error.PermissionDenied, profile_dir, "failed to open profile directory"),
+        else => ctx.failFmt(error.FileSystem, profile_dir, "failed to open profile directory: {s}", .{@errorName(err)}),
+    };
+    defer dir.close(io);
+    const first = try readStatesIn(ctx, store_root, dir, profile_dir);
+    if (ctx.store_lock_depth > 0 or hasActive(first)) return first;
+    ctx.acquireStoreLock() catch return first;
+    defer ctx.releaseStoreLock();
+    ctx.allocator.free(first);
+    return readStatesIn(ctx, store_root, dir, profile_dir);
+}
+
+fn readStatesIn(ctx: *mere.Context, store_root: []const u8, dir: std.Io.Dir, profile_dir: []const u8) ![]profile_layout.GenerationState {
+    return profile_layout.generationStates(ctx.allocator, store_root, dir) catch |err|
+        ctx.fail(err, profile_dir, "failed to read the profile's generations");
+}
+
+/// Whether a listing has an active generation, or has none to have one.
+fn hasActive(states: []const profile_layout.GenerationState) bool {
+    if (states.len == 0) return true;
+    for (states) |state| if (state.active) return true;
+    return false;
+}
+
+const Action = enum { keep, unkeep, delete };
+
+/// Keep, unkeep or delete a generation of a named profile. Only the
+/// profile's owner may (§15.10); no GC root is involved, since a named
+/// profile's kept generations are read from its own directory.
+fn manageNamed(ctx: *mere.Context, name: []const u8, action: Action, gen_num: u32, note: ?[]const u8) MereError!?types.CommandResult {
+    const profile_dir = switch (try namedProfileDir(ctx, name)) {
+        .dir => |dir| dir,
+        .refused => |result| return result,
+    };
+    defer ctx.allocator.free(profile_dir);
+    const store_root = try storeRoot(ctx);
+    defer ctx.allocator.free(store_root);
+
+    if (try command.acquireStoreLockOrResult(ctx)) |result| return result;
+    defer ctx.releaseStoreLock();
+
+    var managed = profile_layout.openForManagement(ctx, store_root, profile_dir) catch |err|
+        return try command.errorResult(ctx, err, null);
+    defer managed.close();
+    const done = switch (action) {
+        .keep => profile_layout.keepGeneration(ctx, managed, profile_dir, gen_num, note),
+        .unkeep => profile_layout.unkeepGeneration(ctx, managed, profile_dir, gen_num),
+        .delete => profile_layout.deleteGeneration(ctx, managed, profile_dir, gen_num),
+    };
+    done catch |err| return try command.errorResult(ctx, err, null);
+    return null;
+}
 
 /// Recompute GC-root symlinks for `profile_dir` after a keep/unkeep change.
 /// `keepGeneration`/`unkeepGeneration` only touch the `.keep` marker file;
@@ -110,11 +228,11 @@ const keep_meta = command.CommandMeta{
             .required = true,
         },
     },
-    .flags = &[_]types.Flag{.{
+    .flags = &[_]types.Flag{ .{
         .name = "note",
         .description = "Human-readable note explaining why this generation is kept",
         .flag_type = .string,
-    }},
+    }, manage_profile_flag },
 };
 
 /// Unkeep subcommand metadata
@@ -128,6 +246,7 @@ const unkeep_meta = command.CommandMeta{
             .required = true,
         },
     },
+    .flags = &[_]types.Flag{manage_profile_flag},
 };
 
 /// Delete subcommand metadata
@@ -141,6 +260,7 @@ const delete_meta = command.CommandMeta{
             .required = true,
         },
     },
+    .flags = &[_]types.Flag{manage_profile_flag},
 };
 
 /// Activate subcommand metadata
@@ -172,7 +292,7 @@ fn handleGeneration(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
 
 /// List generations handler
 pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {
-    _ = args;
+    if (namedProfile(args)) |name| return listNamed(ctx, name);
 
     const profile_dir = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "profiles", "system" }) catch {
         return MereError.OutOfMemory;
@@ -206,7 +326,7 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     defer ctx.allocator.free(all_gens);
 
     if (all_gens.len == 0) {
-        return .{ .success = true, .payload = .{ .generations = &.{} } };
+        return systemGenerations(ctx, &.{});
     }
 
     // Get rooted generations from the profile-specific gc roots directory
@@ -236,7 +356,15 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
         };
     }
 
-    return .{ .success = true, .payload = .{ .generations = summaries } };
+    return systemGenerations(ctx, summaries);
+}
+
+/// The system profile's listing, taking `summaries`, which the result then
+/// owns.
+fn systemGenerations(ctx: *mere.Context, summaries: []payload.GenerationSummary) MereError!types.CommandResult {
+    errdefer ctx.allocator.free(summaries);
+    const name = try ctx.allocator.dupe(u8, "system");
+    return .{ .success = true, .payload = .{ .generations = .{ .profile = name, .list = summaries } } };
 }
 
 /// Keep generation handler
@@ -256,6 +384,11 @@ pub fn handleKeep(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
 
     const note = args.getString("note");
 
+    if (namedProfile(args)) |name| {
+        if (try manageNamed(ctx, name, .keep, gen_num, note)) |failure| return failure;
+        return doneResult(ctx, "marked as kept", gen_num);
+    }
+
     if (try command.acquireStoreLockOrResult(ctx)) |result| return result;
     defer ctx.releaseStoreLock();
 
@@ -274,12 +407,16 @@ pub fn handleKeep(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     };
 
     if (try syncGCRoots(ctx, profile_dir)) |result| return result;
+    return doneResult(ctx, "marked as kept", gen_num);
+}
 
+/// "generation <what>: <N>", as a successful result.
+fn doneResult(ctx: *mere.Context, what: []const u8, gen_num: u32) MereError!types.CommandResult {
     var gen_buf: [32]u8 = undefined;
     const gen_text = std.mem.print(&gen_buf, "{d}", .{gen_num}) catch return MereError.OutOfMemory;
     const segments = [_]mere.ui.Segment{
         .{ .text = "generation ", .kind = .normal },
-        .{ .text = "marked as kept", .kind = .success },
+        .{ .text = what, .kind = .success },
         .{ .text = ": ", .kind = .normal },
         .{ .text = gen_text, .kind = .detail },
     };
@@ -301,6 +438,11 @@ pub fn handleUnkeep(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
         };
     };
 
+    if (namedProfile(args)) |name| {
+        if (try manageNamed(ctx, name, .unkeep, gen_num, null)) |failure| return failure;
+        return doneResult(ctx, "keep marker removed", gen_num);
+    }
+
     if (try command.acquireStoreLockOrResult(ctx)) |result| return result;
     defer ctx.releaseStoreLock();
 
@@ -318,16 +460,7 @@ pub fn handleUnkeep(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
     };
 
     if (try syncGCRoots(ctx, profile_dir)) |result| return result;
-
-    var gen_buf: [32]u8 = undefined;
-    const gen_text = std.mem.print(&gen_buf, "{d}", .{gen_num}) catch return MereError.OutOfMemory;
-    const segments = [_]mere.ui.Segment{
-        .{ .text = "generation ", .kind = .normal },
-        .{ .text = "keep marker removed", .kind = .success },
-        .{ .text = ": ", .kind = .normal },
-        .{ .text = gen_text, .kind = .detail },
-    };
-    return types.CommandResult.createSuccessSegments(ctx.allocator, &segments);
+    return doneResult(ctx, "keep marker removed", gen_num);
 }
 
 /// Delete generation handler
@@ -344,6 +477,11 @@ pub fn handleDelete(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
             .message = try ctx.allocator.print("invalid generation number: {s}", .{gen_str}),
         };
     };
+
+    if (namedProfile(args)) |name| {
+        if (try manageNamed(ctx, name, .delete, gen_num, null)) |failure| return failure;
+        return doneResult(ctx, "deleted", gen_num);
+    }
 
     if (try command.acquireStoreLockOrResult(ctx)) |result| return result;
     defer ctx.releaseStoreLock();
@@ -367,16 +505,7 @@ pub fn handleDelete(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
         };
         return try command.errorResult(ctx, err, msg);
     };
-
-    var gen_buf: [32]u8 = undefined;
-    const gen_text = std.mem.print(&gen_buf, "{d}", .{gen_num}) catch return MereError.OutOfMemory;
-    const segments = [_]mere.ui.Segment{
-        .{ .text = "generation ", .kind = .normal },
-        .{ .text = "deleted", .kind = .success },
-        .{ .text = ": ", .kind = .normal },
-        .{ .text = gen_text, .kind = .detail },
-    };
-    return types.CommandResult.createSuccessSegments(ctx.allocator, &segments);
+    return doneResult(ctx, "deleted", gen_num);
 }
 
 /// Activate generation handler (rollback)
