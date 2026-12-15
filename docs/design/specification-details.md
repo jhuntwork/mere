@@ -135,17 +135,18 @@ Mere persists a number of formats, several of which are signed or content-addres
 | Manifest signature (§5) | `.mere/manifest.vN.sig` | manifest format; v4/v5 envelope magic/version/algorithm | domain-separated v2 envelope | legacy raw Ed25519, domain-separated v2 |
 | Key file | `*.pub`, `*.key` | `MEREKEY` magic, version and algorithm bytes | v1 / Ed25519 | v1 / Ed25519 |
 | Generation manifest (§6) | `<generation>/` | `schema_version` field | 2 | 2 only |
-| Realization manifest | named profile `root/` | `schema_version` field | 1 | 1 only |
+| Realization manifest | `<generation>/realization.v1` | `schema_version` field | 1 | 1 only |
 | Repository database (§9.4) | `repo.db` | `schema_version` table | 1 | 1 |
 | Projection index | `.mere/projection.v1` | filename | v1 | v1 |
 | GC roots layout (§12) | `/mere/gc-roots/` | **none** | current | current |
 | System layout (§22) | `/mere/` | **none** | current | current |
+| Named profile layout (§15.3.1) | `/mere/profiles/<name>/` | `current` (generational), a `root/` directory (single root), or a generation whose manifest lacks `generation` (interrupted conversion) | generational | generational, single root (read-only, until converted) |
 
 Requirements:
 
 - A persisted format SHOULD carry an explicit version discriminator. Directory layouts remain structural, while newly written manifest signatures carry an envelope discriminator. Legacy v1-v3 manifest signatures remain accepted as raw Ed25519 only because their manifest filename and schema freeze that historical verification contract.
 - A reader MUST reject a version it does not recognize rather than attempt to interpret it. Generation and realization manifests do this strictly, accepting only the current schema; a store object or package manifest is instead tried against each accepted variant.
-- A variant that is no longer written MUST be recorded here as read-only, together with what produced it. The store hash has two such variants: v1 predates metadata-aware identity, and the transitional variant exists only for packages built by the released but unversioned metadata-aware implementation.
+- A variant that is no longer written MUST be recorded here as read-only, together with what produced it. The store hash has two such variants: v1 predates metadata-aware identity, and the transitional variant exists only for packages built by the released but unversioned metadata-aware implementation. The single-root named profile layout is a third: releases before named profiles became generational wrote it, and §15.3.1 says how it is read and converted.
 - Accepting a variant is a standing cost. Every accepted store-hash variant is a fallback that each verification path must carry, and dropping one invalidates store objects on existing systems. Adding or removing acceptance is therefore a deliberate release decision, not an implementation detail.
 
 **Normative invariant**: A content-addressed or signed artifact MUST NOT change meaning under a fixed discriminator. Changing what a hash covers, or what a signature is computed over, requires a new variant rather than a redefinition of the existing one.
@@ -508,7 +509,7 @@ The manifest carries package identity and content identity. Its signature authen
 
 ### 6. Profile Manifest Schema
 
-`/mere/profiles/system/gen-<N>/profile.kdl` and `/mere/profiles/<name>/root/profile.kdl` share the same manifest schema.
+Every generation, `/mere/profiles/<profile>/gen-<N>/profile.kdl`, uses the same manifest schema, whichever profile it belongs to.
 
 The profile manifest uses KDL format, consistent with the recipe format used
 throughout Mere. It serves as both the **authoritative record** of a realized
@@ -606,6 +607,9 @@ for, and an update drops any dependency that no requested package needs.
 | ---------------- | ------- | --------------------------- |
 | `schema-version` | integer | Schema version, starts at 2 |
 | `created-at`     | u64     | Unix epoch seconds          |
+| `generation`     | integer | Generation number N within its profile |
+
+`generation` is written in every generation's manifest that Mere builds. A manifest from the single-root named profile layout never carries it, and that stays true after conversion or adoption, by a change or by `mere store clean`, renames a `root/` into a generation, so a profile can hold several such generations; readers MUST accept a generation whose manifest lacks it. Its absence is how such a manifest is recognized (§15.3.1).
 
 **Package node properties:**
 
@@ -640,7 +644,6 @@ refused (see the input resolution gradient above).
 
 | Property           | Type    | Description                              |
 | ------------------ | ------- | ---------------------------------------- |
-| `generation`       | integer | System generation number N               |
 | `parent-generation`| integer | Previous generation this was built from  |
 | `notes`            | string  | Human comment                            |
 | `profile-name`     | string  | Profile name (for multi-profile support) |
@@ -703,7 +706,7 @@ possible without adding a new file or concept.
 
 #### 6.1 Realization Validity
 
-A profile realization directory (`gen-N/` for system, `root/` for named profiles) is considered **valid** if and only if:
+A profile realization directory (a generation, `gen-N/`, or a named profile's single-root `root/`, §15.3.1) is considered **valid** if and only if:
 - `profile.kdl` exists
 - `profile.kdl` parses successfully
 - `schema-version` is supported
@@ -738,7 +741,7 @@ Profile manifests are **unsigned** in v1. The system assumes:
 For profile activation symlinks, the only allowed targets are **inside `/mere/store/`** (specifically: inside a store root like `/mere/store/<hash>-<name>-<version>/...`). Nothing in `/etc`, `/run`, `/tmp`, `/home`, etc. If it's not in the store, it's not a valid activation target.
 
 **b) Allowed symlink destinations**:
-Activation may create symlinks **only inside the profile realization directory being built**, e.g. `/mere/profiles/system/gen-<N>/...` or `/mere/profiles/<name>/.root-new-<nonce>/...`. Never write outside that tree during build. The only exception is the control pointer used to publish the finished realization (`/mere/profiles/system/current` for the system profile, or the final `root/` exchange for a named profile).
+Activation may create symlinks **only inside the profile realization directory being built**, `/mere/profiles/<profile>/gen-<N>.staging/...`. Never write outside that tree during build. The only exceptions are the control pointer used to publish the finished realization, the profile's `current`, and in a named profile the writes §15.3.1 specifies: the `root` compatibility link and the renames of conversion and adoption.
 
 **c) Relative symlinks inside packages**:
 Yes, relative symlinks in store payloads are allowed **if they resolve safely**. Absolute symlinks are allowed only if they resolve within the same store root (rare; usually reject them as escape hatches).
@@ -790,26 +793,28 @@ Allowed and expected. Treated as normal store payload. Requirement: when resolve
 /mere/profiles/system/current -> gen-<N>
 ```
 
-**Switching procedure**:
+Every profile switches the same way; the system profile is the one whose `current` the host's `/usr` reaches.
+
+**Switching procedure** (in `/mere/profiles/<profile>/`):
 1. Validate the target generation:
    - Generation directory exists
    - `profile.kdl` exists and parses (completion marker)
    - Schema version is sane
 2. Clean up any stale temp symlink (idempotent): `unlink(".current-new")` ignoring ENOENT
-3. Create temporary symlink: `/mere/profiles/system/.current-new -> gen-<N>`
-4. Atomic rename: `rename("/mere/profiles/system/.current-new", "/mere/profiles/system/current")`
+3. Create temporary symlink: `.current-new -> gen-<N>`
+4. Atomic rename: `rename(".current-new", "current")`
 
 **Validation philosophy**: The manifest serves as a **completion marker** - its presence and parseability indicates "this generation was assembled coherently." Activation performs **fast integrity checks** (store paths exist, are within `/mere/store`, and are root-owned/read-only for the system profile). For system profile activation, content hash verification is **mandatory for unhardened store objects** — the content hash is recomputed and compared against the manifest before hardening. Already-hardened objects (root-owned with immutable flags) skip verification since they were verified when first admitted. This ensures correctness without redundant work on subsequent installs. For named (non-system) profiles, full hash verification remains opt-in due to cost.
 
 **Idempotent cleanup**: If `.current-new` exists from a previously interrupted switch, it is deleted unconditionally before creating a new one. This makes switching idempotent and self-healing.
 
-**Concurrency**: No locking is required. The atomic rename is the TOCTOU prevention - the system is always in a valid state. Concurrent switches result in last-writer-wins, which is acceptable (though potentially confusing for users).
+**Concurrency**: The atomic rename keeps every reader's view valid: the system is always in a valid state. Switching any profile's `current` still takes the per-root store lock, like every mutation, so it cannot interleave with `mere store clean` deciding which generations to keep.
 
-**How many symlinks change**: Exactly **one** (`/mere/profiles/system/current`). The `/usr` subtree symlinks (`/usr/bin`, `/usr/lib`, etc.) never change after initial setup.
+**How many symlinks change**: Exactly **one** (the profile's `current`). The `/usr` subtree symlinks (`/usr/bin`, `/usr/lib`, etc.) never change after initial setup.
 
 **Running processes**: Not migrated. Old processes continue seeing old paths (via their already-opened file descriptors and cached paths). New processes see the new profile. Process restarts are policy/service-management concerns, not handled by the switch itself.
 
-**Rollback**: Same procedure in reverse - atomically update `/mere/profiles/system/current` to point back to `gen-<N>` (or any previous generation that still exists).
+**Rollback**: Same procedure in reverse - atomically update the profile's `current` to point back to `gen-<N>` (or any previous generation that still exists). This holds for every profile.
 
 ---
 
@@ -828,12 +833,13 @@ Mere uses a single system-wide root at `/mere/` (or `${root}/mere/` for alternat
 │       ├── manifest.v1     # Package manifest (excluded from content hash)
 │       ├── manifest.v1.sig # Manifest signature (excluded from content hash)
 │       └── ...             # Package payload
-├── profiles/               # System generations + named profile roots
+├── profiles/               # Generations of every profile
 │   ├── system/             # System profile (root-owned)
 │   │   ├── current -> gen-N
 │   │   └── gen-N/
-│   └── <user>/             # User profiles
-│       └── root/           # Live realized tree for the named profile
+│   └── <user>/             # User profiles, same layout
+│       ├── current -> gen-N
+│       └── gen-N/
 │           └── profile.kdl
 ├── dev/                    # Local development state (mode 1777 subdirs)
 │   ├── repo/
@@ -1251,7 +1257,7 @@ When dependency resolution fails, implementations MUST provide diagnostics that 
 
 GC roots are a combination of:
 - **Directory-namespaced symlinks under `/mere/gc-roots/`** for the system profile and explicit pins
-- **Direct named-profile manifests** under `/mere/profiles/<name>/root/profile.kdl`
+- **The kept generations of each named profile**, read directly from `/mere/profiles/<name>/`
 
 **Structure**:
 ```
@@ -1268,26 +1274,29 @@ GC roots are a combination of:
     └── ...
 ```
 
-Named profiles are **not** mirrored into `/mere/gc-roots/`. Their live realized trees are rooted directly by the existence of `/mere/profiles/<name>/root/profile.kdl`.
+Named profiles are **not** mirrored into `/mere/gc-roots/`, which only root may write, while a named profile belongs to the user who owns its directory. GC computes each named profile's kept set from its own directory instead, by the same retention policy as the system profile.
 
 **Pins**: Named symlinks under `gc-roots/pins/` pointing to store paths. Optionally accompanied by a `.note` file (plain text) explaining why the pin exists.
 
 **What creates/removes roots**:
 - **System generation switching**: Creates/maintains roots for active and kept system generations
-- **Named profile install/uninstall**: Replaces the live `root/` realization in-place
+- **Named profile switching**: Changes only the profile's `current`; its kept set follows from its directory
 - **Admin commands**: `mere store pin` / `mere store pin remove` create/remove explicit pins (requires root)
-- **GC**: Never mutates roots - only deletes store paths unreachable from any root
+- **Conversion and adoption** of named profiles (§15.3.1), whether by a change or by `mere store clean`: publish or switch the profile's `current`, so its kept set follows from the converted layout
+- **GC**: Never mutates roots in `/mere/gc-roots/`, and changes a named profile's roots only by the conversion and adoption above, which keep its active realization; otherwise only deletes store paths unreachable from any root
 
-**System generation retention policy**:
+**Generation retention policy** (the same for every profile, applied to each profile separately):
 
-A generation is "kept" (has a GC root) if:
-1. It is the **active system generation** (always rooted as `current`), OR
-2. It is among the **last K system generations** (default K=2, configurable), OR
-3. It has an **explicit keep marker** (`/mere/profiles/system/gen-N/.keep` exists)
+A generation is "kept" if:
+1. It is the profile's **active generation** (`current`), OR
+2. It is among the profile's **last K generations** (default K=2, configurable), OR
+3. It has an **explicit keep marker** (`/mere/profiles/<profile>/gen-N/.keep` exists)
+
+For the system profile, a kept generation has a root under `/mere/gc-roots/`. For a named profile, being kept is itself what roots it.
 
 **Keep marker files**:
-- `/mere/profiles/system/gen-N/.keep` - empty file or small text marking a system generation as explicitly kept
-- `/mere/profiles/system/gen-N/.keep.note` - optional human explanation (like pin notes)
+- `/mere/profiles/<profile>/gen-N/.keep` - empty file or small text marking a generation as explicitly kept
+- `/mere/profiles/<profile>/gen-N/.keep.note` - optional human explanation (like pin notes)
 
 **Root management during system activation**:
 1. Update `gc-roots/profiles/system/current` to point to the active generation
@@ -1295,22 +1304,22 @@ A generation is "kept" (has a GC root) if:
 3. For system generations not satisfying kept criteria: remove the root from `kept/`
 
 **Named profile liveness**:
-- A named profile is live if `/mere/profiles/<name>/root/profile.kdl` exists and parses
-- No additional GC-root symlink is created for named profiles
-- Deleting the profile directory removes that root
+- Each valid generation in a named profile's kept set is a root
+- No GC-root symlink is created for named profiles
+- Deleting the profile directory removes its roots
 
-**Generation deletion** (`mere store generation delete <N>`):
-- Removes the generation directory (`/mere/profiles/system/gen-N/`)
-- Removes the corresponding root if it exists
-- Fails if trying to delete the active generation
+**Generation deletion** (`mere store generation delete [-p <profile>] <N>`):
+- Removes the generation directory (`/mere/profiles/<profile>/gen-N/`)
+- Removes the corresponding root under `/mere/gc-roots/` if it exists
+- Fails if trying to delete the active generation, or a named profile's active realization however §15.3.1 found it
 
 **Explicit keep/unkeep commands**:
-- `mere store generation keep <N>` - creates `.keep` marker on a system generation
-- `mere store generation unkeep <N>` - removes `.keep` marker (the generation may still be rooted by the retention window)
+- `mere store generation keep [-p <profile>] <N>` - creates `.keep` marker on a generation
+- `mere store generation unkeep [-p <profile>] <N>` - removes `.keep` marker (the generation may still be kept by the retention window)
 
 **GC algorithm (MVP)**:
 
-GC is filesystem-driven and does not perform transitive dependency closure at GC time. A system generation or named profile realization is already the realized closure of what's needed. GC keeps exactly what those realized manifests and explicit pins reference.
+GC is filesystem-driven and does not perform transitive dependency closure at GC time. A generation is already the realized closure of what's needed. GC keeps exactly what kept generations and explicit pins reference.
 
 Algorithm:
 1. **Collect reachable set**:
@@ -1322,10 +1331,15 @@ Algorithm:
      - Add each to reachable set
    - For pin roots (under `pins/`):
      - Add store path to reachable set directly
-   - For each named profile under `/mere/profiles/`:
-     - If `root/profile.kdl` exists, read it
+   - For each named profile under `/mere/profiles/` (§15.3.1):
+     - A broken profile: every valid generation is a root
+     - A profile that cannot be read safely: reported, and contributes no roots
+     - Otherwise, determine its kept set by the retention policy
+     - For each valid generation in it, read the generation manifest
      - Derive store path from each package entry (content-hash + name + version)
      - Add each to reachable set
+     - A named profile not yet converted (§15.3.1) is rooted by its active realization, read from that realization's manifest, and by every other valid generation it holds, since step 4 converts it before applying retention
+     - A real `root/` directory beside `current`, awaiting adoption (§15.3.1), is also a root, read from its manifest, so step 3 keeps what step 4 adopts, and so is the generation an `.adopting` link names
 
 2. **Enumerate candidates**:
    - Scan `/mere/store/` directory
@@ -1340,17 +1354,20 @@ Algorithm:
      - Clear filesystem immutable flags (`FS_IMMUTABLE_FL`) recursively on all files and directories before deletion
      - Delete recursively
 
-4. **Prune unkept system generations**:
-   - Enumerate `gen-N/` directories under `/mere/profiles/system/`
-   - Determine the kept set using system retention policy (`current`, last K, `.keep`)
-   - Delete any system generation directory not in the kept set
+4. **Prune unkept generations**, for every profile, without following symbolic links inside named profile directories (§15.3.1):
+   - Convert single-root named profiles, and finish or perform adoption of a `root/` directory beside `current`, first (§15.3.1), so pruning sees their `current`
+   - Enumerate `gen-N/` directories under `/mere/profiles/<profile>/`
+   - Determine the kept set using the retention policy (`current`, last K, `.keep`), adding a named profile's active realization (§15.3.1) whatever rule found it
+   - Delete any generation directory not in the kept set
+   - Do not prune a broken profile, whose generations step 1 all rooted, so fixing its `current` loses nothing, nor a profile that cannot be read safely
+   - Remove leftovers of interrupted work: `gen-<N>.staging` directories and `.current-new` links in every profile, and in named profiles `.root-new-<nonce>/` directories; then create a missing `root` compatibility link (§15.3.1)
 
 5. **Reclaim abandoned store staging**:
    - Sweep `/mere/store/.incoming/` under the scratch ownership protocol (§4.3)
    - Live staging directories (owner lock held) are left untouched
    - Reclaimed directories are reported alongside deleted store paths
 
-System generation pruning is therefore decoupled from activation: switches update the keep-set, and `mere store clean` is the operation that reclaims unkept system generations on disk.
+Generation pruning is therefore decoupled from activation: switches change which generations are kept, and `mere store clean` is the operation that reclaims unkept generations on disk.
 
 **Safety measures**:
 - Refuse to run GC if `/mere/gc-roots/` has no roots
@@ -1359,7 +1376,7 @@ System generation pruning is therefore decoupled from activation: switches updat
 - Take exclusive lock (same as switching) to prevent races with installs/activation
 
 **CLI**:
-- `mere store clean` - run garbage collection (store objects + unkept system generations)
+- `mere store clean` - run garbage collection (store objects + unkept generations of every profile)
 - `mere store clean --dry-run` - show what would be deleted (paths + count) without deleting
 
 **Dry-run output**:
@@ -1710,16 +1727,18 @@ A **profile** is a named collection of realized package content presented as a `
 
 Profiles live under `/mere/profiles/<profile-name>/`. There are two kinds:
 
-1. **System profile** (`system`) - managed by `mere install` + activation
-2. **Named user profiles** (e.g., `dev`, `go`, `audio`) - explicitly created and managed
+1. **System profile** (`system`) - root-owned, the host's `/usr`
+2. **Named user profiles** (e.g., `dev`, `go`, `audio`) - owned by the user who created them, entered with `mere shell`
 
-#### 15.2 System Profile Generations
+Both kinds keep the same generational layout and history, and are changed, switched, rolled back and collected the same way. What sets the system profile apart is what it is wired to, not how it is stored (§15.3).
 
-The system profile uses the nested generational layout.
+#### 15.2 Profile Generations
+
+Every profile uses the nested generational layout.
 
 **On-disk structure**:
 ```
-/mere/profiles/system/
+/mere/profiles/<profile>/
 ├── current -> gen-42
 ├── gen-41/
 │   ├── bin/
@@ -1737,37 +1756,69 @@ The system profile uses the nested generational layout.
 **Rules**:
 - `current` is a symlink to the active generation
 - Generation directories are immutable once created
-- Generation numbering is system-only and starts at 1
-- Next generation = max existing `gen-N` + 1 (filesystem scan)
+- Generation numbering is per profile and starts at 1
+- Next generation = max existing `gen-N` + 1 (filesystem scan, §19)
+- A profile with no generations has nothing installed; a newly created empty profile has none. A named profile with generations but no `current` is read by the rules in §15.3.1
+- Every change to a profile builds a new generation and switches `current` to it (§15.11); there is no in-place update
 
-The `/usr` symlink points to `/mere/profiles/system/current`.
+#### 15.3 The System Profile
 
-#### 15.3 Named Profile Realized State
+The system profile differs from named profiles only in what it is wired to:
 
-Named profiles are **not generational**. Each named profile has at most one live realized tree.
+- The `/usr` symlinks point into `/mere/profiles/system/current` (§20).
+- Every store object a system generation references MUST be root-owned and hardened before the generation is built (§4.1).
+- Activating a system generation also applies host integration: `/etc` templates (§13), boot artifacts and service reconciliation. Activating a named profile's generation switches its `current` and nothing else.
+- Its kept generations are mirrored into `/mere/gc-roots/` (§12); a named profile's are read from its own directory.
+- Only root may change it.
 
-**On-disk structure**:
-```
-/mere/profiles/<name>/
-├── root/
-│   ├── profile.kdl
-│   ├── bin/
-│   ├── lib/
-│   ├── share/
-│   └── ...
-└── config.kdl        (optional, profile-local config)
-```
+A named profile is changed by the user who owns its directory, and that user's generations, keep markers and retention are authoritative only for that profile (§6.2).
 
-**Rules**:
-- `root/` is the live realized tree for that named profile
-- `root/` may be absent for a newly created empty profile
-- Named profiles do **not** have `current`, `gen-N`, retention windows, or rollback semantics
-- Updating a named profile replaces `root/` atomically as a unit
+#### 15.3.1 Single-Root Named Profiles
+
+Releases before named profiles became generational wrote a named profile as one live tree, `/mere/profiles/<name>/root/`, with no `current` and no history. Mere reads that layout and converts it; it never writes it.
+
+A manifest written for a generation always carries the `generation` property; the manifest of a `root/` never does, since the single-root publisher, `profile create --from` included, built every `root/` manifest without a generation number. That difference is what lets a converted `root/` be recognized after it is renamed.
+
+**Active realization**: Every command that reads a named profile, and GC, finds its active realization by the first rule that applies:
+1. `current` exists: the generation it names. Its target is read without following it and MUST be exactly `gen-<digits>`, a real directory in the same profile directory; any other target makes the profile broken, and it is reported rather than read. A `root` beside `current` is ignored by readers: either the compatibility link or a directory awaiting adoption (below).
+2. `root/` is a real directory, examined without following it: `root/`. The profile is in the single-root layout. A `root` that is a symbolic link is the compatibility link (below), never a realization, and does not select this rule.
+3. A generation whose manifest has no `generation` property exists: that generation, a `root/` renamed by an interrupted conversion. Adoption (below) can leave more than one such generation, but only beside `current`. Rule 3 applies only when that generation is the highest-numbered one, as a conversion leaves it: no generation is built in a profile until its conversion has published `current` (below), so a higher generation means `current` existed and was lost.
+4. The profile has exactly one generation: that generation. A first publish interrupted after renaming `gen-<N>.staging` into place and before publishing `current` (§15.11) leaves this, and the generation is complete, since a staging directory is renamed into place only once it is built and synced. A profile whose `current` was lost while naming its only generation reads the same way, correctly.
+5. A profile with no generations has nothing installed. A profile with generations that no rule above selects has lost its `current` and is broken.
+
+These rules are final only under the store lock, which GC and every change hold. A reader without the lock can observe a conversion or change midway, so before it reports a profile as broken, or fails because the realization it selected vanished or changed while it read it, it MUST read it again from rule 1 under the store lock. A reader opens the realization it selected and reads relative to that open directory.
+
+A realization found by rule 2 has no generation number, so there is nothing to roll back to until the profile is converted.
+
+**Conversion**: A profile found by rule 2, 3 or 4 is converted without rebuilding it:
+1. Rule 2: rename `root/` to `gen-<M>/`, where M is the next generation number (§19), with a rename that fails rather than replace an existing `gen-<M>`. The rename keeps the directory's owner, so the profile still belongs to its user.
+2. Publish `current` pointing at that generation, or at the one rule 3 or 4 found, as in §8.
+3. Create the compatibility link `root` (below).
+
+The old tree thus becomes an ordinary generation that later generations can be rolled back to. An interruption between steps 1 and 2 leaves a profile found by rule 3 or 4, which every reader still reads correctly and the next conversion completes. An interruption before step 3 leaves a converted profile without the link, which the next change or `mere store clean` creates.
+
+**Adoption**: A conversion never leaves a real `root/` directory beside `current`; only an older release changing a converted profile puts one there (below), and it holds that change. A change or `mere store clean` adopts it without rebuilding it:
+1. Record the intent: create the symbolic link `.adopting` whose target is `gen-<M>`, M being the next generation number, and make it durable.
+2. Rename `root/` to `gen-<M>/`, as in conversion step 1.
+3. Switch `current` to `gen-<M>` as in §8.
+4. Remove `.adopting`, then recreate the compatibility link.
+
+The user's change thus becomes the active generation, and the generation `current` named before stays as one to roll back to. A change or clean that finds `.adopting` finishes the adoption before anything else: its target is read without following it and MUST be exactly `gen-<digits>`; if that generation exists it resumes at step 3, else if `root/` is still a real directory it resumes at step 2, and otherwise it removes `.adopting`. A `root/` directory found beside `current` after that is adopted anew. GC roots the generation `.adopting` names, like the active realization, so no interruption loses the change. Until adoption the change does not take effect: readers use `current`, and `mere profile list` and `mere shell` warn that the profile holds a change from an older release awaiting adoption. GC roots the directory until it is adopted (§12).
+
+**Compatibility link**: Every named profile that has `current` also has `root`, a symbolic link whose target is exactly `current`. Conversion creates it, and so does the publication of a profile's first generation. Its only reader is an older release (below): Mere never reads through it, never selects it as a realization, and never follows it. Pointing at `current` rather than at a generation, it never needs updating when `current` moves. A change or `mere store clean` that finds it missing beside `current` creates it, as a new link renamed into place, after adopting any `root/` directory found there (below). A `root` that is a symbolic link with any other target is replaced the same way. The link is removed when the single-root layout stops being accepted.
+
+**When conversion happens**: The next change to a profile found by rule 2, 3 or 4, or holding a `root/` directory beside `current`, converts or adopts first, then makes the change as for any generational profile, so an interrupted change leaves at worst a converted profile whose active realization is unchanged. `mere store clean` converts and adopts in every such profile left, so a profile that is never changed does not stay in the old layout. Clean also creates the compatibility link where it is missing, and removes any `.root-new-<nonce>/` staging directory an interrupted publish by an older release left. `mere store clean --dry-run` reports the conversions it would make and makes none.
+
+**Acting in a user's directory**: A named profile directory can be written by its user, while Mere may act in it as root: `mere store clean` converts and prunes there (§12), and root may run any command with `--profile <name>`, including generation management (§15.10). Any operation that runs as a user other than the profile directory's owner MUST NOT follow symbolic links in the profile's own structure: the profile directory, `current`, `gen-N`, `root` whether directory or link, `.adopting`, staging entries, `profile.kdl`, `.keep` markers, and anything it creates, renames or deletes. A generation's projection is a tree of symlinks into the store by design; entering it is not covered, but deleting it removes those links without following them. The operation opens the profile directory and every directory it reads, renames or deletes within, level by level, without following links, refuses anything that is not a real directory or regular file where one is expected, and acts relative to those open directories, never by path. A command fails on such a profile. `mere store clean` reports it, converts and prunes nothing in it, and takes no roots from it, then goes on with the other profiles. Store objects only that profile referenced may then be collected. That harms only the profile's owner, who alone can make it unreadable, while letting it hold up collection would let any user stop GC for everyone. An entry under `/mere/profiles/` that is not a real directory is not a profile and is skipped with a warning. Anything created there, such as `current` or a new generation, is given the profile directory's owner.
+
+**Older releases**: A release from before this layout finds a named profile only through `root`, and follows it. Through the compatibility link it reads each profile's current generation, so its `mere store clean` keeps the store objects that generation references and its read-only commands work. This matters after the system is rolled back to a generation that carries an older `mere`, including by booting it, when no newer code runs. An older `mere store clean` takes no roots from a profile's other generations, so their store objects may be collected and rolling back to them may then fail; that loses history, never the installed packages. An older release's change to a converted profile swaps a new `root/` directory in place of the link. The older release then roots only that directory, so the generation `current` names is no longer protected from an older `mere store clean`, and rolling back to it may fail. The newer release adopts the directory as the profile's newest generation, so the change is kept. Changing a converted profile with an older release is therefore unsupported, though it loses no change.
+
+Accepting the single-root layout is a read-only format variant (§Format Versions and Compatibility). Dropping it is a release decision, taken once systems can be expected to have run `mere store clean` with a release that converts.
 
 #### 15.4 Bidirectional `profile.kdl`
 
 The `profile.kdl` format (spec #6) serves as both the **realized manifest** inside
-generation directories and named profile roots, and as the **declarative input**
+generation directories, and as the **declarative input**
 for building new profiles. There is no separate "requested set" or lockfile.
 
 **User's file** (input): Lives in a project directory or is passed to
@@ -1775,8 +1826,8 @@ for building new profiles. There is no separate "requested set" or lockfile.
 version pins, and, once locked, their resolved state. The system writes to the
 user's file only when asked to by `mere profile lock` (§15.13).
 
-**Generation's file** (output): Lives in the generation directory or named
-profile `root/`. Contains the full resolved state — versions, releases, content
+**Generation's file** (output): Lives in the generation directory. Contains
+the full resolved state — versions, releases, content
 hashes — and the intent it was resolved from (`requested`, `constraint`).
 Store paths are not stored; they are derived from content-hash + name +
 version per spec #1.
@@ -1837,11 +1888,11 @@ a declarative environment specification for `mere shell` (see §15.12).
 
 #### 15.5 Realized Manifests
 
-Every realized system generation directory and every named profile `root/` contains a `profile.kdl` using the same schema as spec #6. No separate "profile manifest" schema exists. Store paths are not stored in the manifest; they are derived from content-hash + name + version per spec #1.
+Every realized generation directory, of any profile, contains a `profile.kdl` using the same schema as spec #6. No separate "profile manifest" schema exists. Store paths are not stored in the manifest; they are derived from content-hash + name + version per spec #1.
 
 #### 15.6 GC Roots Layout
 
-GC roots are directory-namespaced to prevent collisions for system generations and pins. Named profiles are rooted directly by their live `root/` realization.
+GC roots are directory-namespaced to prevent collisions for system generations and pins. Named profiles are rooted directly by their kept generations, since `/mere/gc-roots/` is writable only by root.
 
 **Structure**:
 ```
@@ -1858,7 +1909,7 @@ GC roots are directory-namespaced to prevent collisions for system generations a
 ```
 
 **Direct named profile roots**:
-- `/mere/profiles/<name>/root/profile.kdl` is itself a live GC root
+- Each kept generation `/mere/profiles/<name>/gen-N/profile.kdl` is itself a live GC root
 - There is no `/mere/gc-roots/profiles/<name>/` subtree for named profiles
 
 **Root types**:
@@ -1867,39 +1918,40 @@ GC roots are directory-namespaced to prevent collisions for system generations a
 | ------------------------------------- | ------------------------------------------------- |
 | `gc-roots/profiles/system/current`    | Active system generation                          |
 | `gc-roots/profiles/system/kept/gen-N` | Retained system generations                       |
-| `/mere/profiles/<name>/root/profile.kdl` | Live named-profile realization (direct root) |
+| `/mere/profiles/<name>/gen-N/profile.kdl` | Kept named-profile generation (direct root) |
 | `gc-roots/pins/<pin-name>`            | Admin pins (store path references, requires root) |
 
-#### 15.7 System Retention Policy
+#### 15.7 Retention Policy
 
-Retention applies to the **system profile generation history**.
+Retention applies to the generation history of **every profile**, each profile separately.
 
 **Rules**:
 - Always keep `current`
-- Keep last **K** system generations (default K=2, configurable)
+- Keep the profile's last **K** generations (default K=2, configurable)
 - Keep any generation with a `.keep` marker file inside
 
 **Keep markers**:
 ```
-/mere/profiles/system/gen-N/.keep
-/mere/profiles/system/gen-N/.keep.note  (optional explanation)
+/mere/profiles/<profile>/gen-N/.keep
+/mere/profiles/<profile>/gen-N/.keep.note  (optional explanation)
 ```
 
 **GC behavior**:
 - Walks all roots under `/mere/gc-roots/`
-- Walks all named profile roots under `/mere/profiles/<name>/root/`
+- Walks the kept generations of every named profile under `/mere/profiles/<name>/`
 - Collects reachable store paths from manifests and pins
 - Deletes unreachable store paths
-- Prunes system generation directories not in the kept set (`current`, last K, `.keep`)
-- Never mutates roots
+- Converts single-root named profiles and adopts a `root/` directory beside `current` (§15.3.1), before pruning
+- Prunes generation directories of every profile not in its kept set (`current` or a named profile's active realization, last K, `.keep`); a broken profile is not pruned
+- Never mutates roots in `/mere/gc-roots/`; changes a named profile's `current` only by conversion and adoption
 
 #### 15.8 Profile Lifecycle Commands
 
-**`mere profile list`**: Lists all profiles. The system profile reports current generation state; named profiles report whether a live `root/` exists.
+**`mere profile list`**: Lists all profiles, each with its current generation, or none.
 
 **`mere profile create <name> [--from <base>]`**:
-- Without `--from`: Creates empty profile directory (no `root/`)
-- With `--from <base>`: Clones the base profile's active realized state into `<name>/root/`
+- Without `--from`: Creates empty profile directory (no generations, no `current`)
+- With `--from <base>`: Builds `<name>/gen-1/` from the base profile's active realization (§15.3.1) and switches `current` to it; the base's history is not copied
 - Errors: profile exists, base doesn't exist, base has no realized state, name is `system`
 
 **`mere profile delete <name>`**:
@@ -1908,28 +1960,20 @@ Retention applies to the **system profile generation history**.
 
 #### 15.9 `mere install` Integration
 
-**Default behavior** (`mere install <pkg...>`):
-- Targets system profile
-- Reads the current generation's `profile.kdl` to determine the existing package set
+**Behavior** (`mere install [--profile <name>] <pkg...>`):
+- Targets the system profile by default, `/mere/profiles/<name>/` with `--profile`
+- Reads the `profile.kdl` of the profile's active realization (its current generation, §15.3.1) to determine the existing package set
 - Adds the new package name(s) to the set (deduplicated by name)
-- Resolves the full set and realizes a new generation under `/mere/profiles/system/`
-- Updates `current` symlink
-- Updates `/mere/gc-roots/profiles/system/current`
-
-**Profile-targeted install** (`mere install --profile <name> <pkg...>`):
-- Targets `/mere/profiles/<name>/`
-- Reads the current `root/profile.kdl` to determine the existing package set
-- Adds the new package name(s) to the set (deduplicated by name)
-- Resolves the full set and atomically replaces `/mere/profiles/<name>/root/`
-- Does NOT affect system or host `/usr`
+- Resolves the full set and realizes a new generation under the profile's directory
+- Activates it (§15.11): switches `current`, and for the system profile applies host integration and updates `/mere/gc-roots/profiles/system/`
+- A named profile does NOT affect system or host `/usr`
 
 **Auto-create**: If target profile doesn't exist, auto-creates it (empty, like `mere profile create <name>`).
 
 **`mere uninstall` integration** (`mere uninstall [--profile <name>] <pkg...>`):
-- Reads the target profile's current `profile.kdl` and removes the named package(s)
-- For the system profile: creates and activates a new generation from the remaining set
-- For a named profile: atomically replaces `root/` with the remaining realized closure
-- If the package set becomes empty, realizes an empty system generation or an empty named `root/`
+- Reads the `profile.kdl` of the target profile's active realization (§15.3.1) and removes the named package(s)
+- Creates and activates a new generation from the remaining set
+- If the package set becomes empty, realizes an empty generation
 
 **`mere profile apply <file>`**:
 - Reads the supplied `profile.kdl` (minimal or full form)
@@ -1938,34 +1982,37 @@ Retention applies to the **system profile generation history**.
   name only → latest from repo
 - Resolves the full set through the resolver (hashed packages enter as hard
   constraints, unhashed packages resolve normally)
-- Builds a new generation (system) or replaces `root/` (named) whose requested
-  packages are exactly the file's: a requested package the file does not list
-  is removed
-- The resulting `profile.kdl` in the new generation/root is the fully resolved output
+- Builds and activates a new generation whose requested packages are exactly
+  the file's: a requested package the file does not list is removed
+- The resulting `profile.kdl` in the new generation is the fully resolved output
 - Targets system profile by default; use `--profile <name>` for named profiles
 
 #### 15.10 Generation Management Commands
 
-Generation commands apply to the **system profile only**.
+Generation commands apply to any profile: the system profile by default, a named profile with `-p/--profile <name>`. A named profile's generations are managed by the user who owns it.
 
-**`mere store generation list`**: Lists system generations. Shows number, timestamp, kept status, active status.
+**`mere store generation list`**: Lists the profile's generations. Shows number, timestamp, kept status, active status.
 
-**`mere store generation keep <N>`**: Creates `.keep` marker and GC root under `kept/`.
+**`mere store generation keep <N>`**: Creates `.keep` marker; for the system profile, also the GC root under `kept/`.
 
-**`mere store generation unkeep <N>`**: Removes `.keep` marker and GC root from `kept/`.
+**`mere store generation unkeep <N>`**: Removes `.keep` marker; for the system profile, also the GC root from `kept/` unless the retention window still keeps it.
 
-**`mere store generation delete <N>`**: Removes the system generation directory and GC root. Error if generation is `current`.
+**`mere store generation delete <N>`**: Removes the generation directory and, for the system profile, its GC root. Error if generation is the profile's active realization (`current`, or as §15.3.1 finds it).
+
+**`mere store generation activate <N>`**: Switches the profile's `current` to an existing generation (§8). For the system profile this is system activation, with host integration.
 
 #### 15.11 Atomic Publishing
 
-System activation uses atomic symlink replacement:
+Every profile publishes by atomic symlink replacement:
 
-1. Build new generation at `/mere/profiles/system/gen-<N+1>/`
-2. Create temp symlink: `/mere/profiles/system/.current-new -> gen-<N+1>`
+1. Build new generation at `/mere/profiles/<profile>/gen-<N+1>.staging/` and rename it to `gen-<N+1>/` once its `profile.kdl` is written
+2. Create temp symlink: `/mere/profiles/<profile>/.current-new -> gen-<N+1>`
 3. Atomic rename: `rename(".current-new", "current")`
-4. Update GC roots
+4. For the system profile, update GC roots; for a named profile without the `root` compatibility link, such as on its first generation, create it (§15.3.1)
 
-This switching step does not prune old generation directories. It only updates the active pointer and GC roots; generation pruning happens later during `mere store clean`.
+This switching step does not prune old generation directories. It only updates the active pointer and, for the system profile, GC roots; generation pruning happens later during `mere store clean`.
+
+A shell or build that enters a named profile resolves its `current` once, on entry, and uses that generation for the whole session, so switching the profile meanwhile does not change a running environment. Nothing protects that generation from pruning while the session runs: once it leaves the kept set, `mere store clean` may remove it, as it may remove the store objects only it references.
 
 The `/usr` symlink always points to `/mere/profiles/system/current` and never changes after bootstrap.
 
@@ -1984,11 +2031,12 @@ If none of these resolve, `mere shell` exits with an error.
 1. Read the file and parse package specifications
 2. Compute a BLAKE3 hash of the file content; the shell's profile is
    `/mere/profiles/shell-<hash-prefix>/`
-3. If every entry is locked and that profile has a realized `root/`, reuse it
+3. If every entry is locked and that profile has an active realization
+   (§15.3.1), reuse it
 4. Otherwise, resolve the file in reproduce mode (spec #6) under the usual
-   repository refresh policy. If the profile has no `root/`, or the
-   resolution selects different artifacts from the ones its `root/` holds,
-   realize the resolution as that profile's new `root/`
+   repository refresh policy. If the profile has no active realization, or
+   the resolution selects different artifacts from the ones it holds,
+   realize the resolution as that profile's new generation
 5. Enter the namespace with the resolved profile
 
 **Caching**: A shell's profile is named after the file's content, so editing
@@ -2055,15 +2103,7 @@ directory.
 A locked file is the project's lock and its specification at once, so an
 upgrade appears as a diff of that one file.
 
-**System activation / rollback** (`mere store generation activate <N>`): Same atomic procedure, different target. System activation also applies system-specific host integration such as `/etc` template processing.
-
-**Named profile publishing**:
-1. Build a staged realization directory at `/mere/profiles/<name>/.root-new-<nonce>/`
-2. Validate the staged `profile.kdl`
-3. Publish it atomically as `/mere/profiles/<name>/root/`
-4. Remove the previously live tree after the publish succeeds
-
-Named profiles do not retain historical realized trees and do not support rollback by generation number.
+**Activation / rollback** (`mere store generation activate [-p <profile>] <N>`): Same atomic procedure as publishing (§15.11), switching to an existing generation. System activation also applies system-specific host integration such as `/etc` template processing.
 
 ---
 
@@ -2271,7 +2311,7 @@ The byte layout is shared by manifest formats v1-v5; the filename and `schema_ve
 
 ### 18. Profile Build Algorithm
 
-A profile realization is a **symlink tree projection** of store contents. System generation directories and named profile `root/` directories contain symlinks into `/mere/store/`, not copied files.
+A profile realization is a **symlink tree projection** of store contents. Generation directories contain symlinks into `/mere/store/`, not copied files.
 
 **Structure** (note: content under `usr/` subtree, metadata outside):
 ```
@@ -2381,13 +2421,14 @@ Package-provided configuration MUST NOT be projected directly into the profile r
 
 ---
 
-### 19. System Generation Numbering
+### 19. Generation Numbering
 
-**Rule**: Next system generation number = 1 + max existing `gen-N` directory under `/mere/profiles/system/`.
+**Rule**: Next generation number = 1 + max existing `gen-N` directory under the profile's directory, `/mere/profiles/<profile>/`.
 
 **Algorithm**:
 ```
-scan /mere/profiles/system/ for directories matching "gen-<N>" pattern
+scan /mere/profiles/<profile>/ for directories named exactly "gen-<N>", N all digits
+(so "gen-<N>.staging" never counts)
 extract N from each match
 next_generation = max(all N values) + 1
 if no matches exist: next_generation = 1
@@ -2398,12 +2439,12 @@ if no matches exist: next_generation = 1
 - Survives manual deletion of generations
 - Deterministic and inspectable
 - Gaps in sequence are allowed (e.g., after GC deletes old generations)
-- Numbering exists only for the system profile
+- Each profile numbers its own generations
 
 **Edge cases**:
-- Empty system profile (no generations): first generation is `gen-1`
+- Empty profile (no generations): first generation is `gen-1`
 - Only non-matching directories: first generation is `gen-1`
-- Concurrent builds: use atomic directory creation with unique staging name, then rename
+- Building: realize into `gen-<N>.staging`, then rename it to `gen-<N>`. Builds of a profile serialize on the store lock, so a `gen-<N>.staging` found before a build was left by an interrupted one and is removed first
 
 ---
 
