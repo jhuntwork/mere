@@ -24,6 +24,7 @@ const manifest = @import("manifest.zig");
 const projection_index = @import("projection_index.zig");
 const path_safety = @import("path_safety.zig");
 const profile = @import("profile.zig");
+const profile_layout = @import("profile_layout.zig");
 const generation = @import("generation.zig");
 const change_plan = @import("plan.zig");
 const activation = @import("activation.zig");
@@ -1333,9 +1334,9 @@ fn loadCurrentManifest(ctx: *Context, profile_name: []const u8, profile_dir: []c
         const loaded_manifest = try generation.readManifest(ctx.allocator, store_root, gen_path);
         return @as(?generation.GenerationManifest, loaded_manifest);
     } else {
-        const root_path = profile.getRootPath(ctx.allocator, profile_dir) catch return generation.GenerationError.OutOfMemory;
-        defer ctx.allocator.free(root_path);
-        return generation.readManifest(ctx.allocator, store_root, root_path) catch |err| switch (err) {
+        const active_dir = (try profile_layout.activeDir(ctx, store_root, profile_dir)) orelse return null;
+        defer ctx.allocator.free(active_dir);
+        return generation.readManifest(ctx.allocator, store_root, active_dir) catch |err| switch (err) {
             generation.GenerationError.GenerationNotFound => null,
             else => err,
         };
@@ -1442,6 +1443,13 @@ fn preferredSelectionsFromManifest(
 }
 
 fn failCurrentStateRead(ctx: *Context, subject: []const u8, operation: []const u8, err: generation.GenerationError) anyerror {
+    // Keep a record that already explains the failure, such as a broken
+    // profile layout naming why it cannot be read.
+    if (ctx.diagnostic_context) |record| {
+        if (record.err) |bound| {
+            if (bound == err) return mapGenerationError(err);
+        }
+    }
     ctx.setDiagnosticContextFmt(subject, "{s}: {s}", .{ operation, @errorName(err) });
     return mapGenerationError(err);
 }
@@ -1454,16 +1462,9 @@ fn loadCurrentGenerationPreferences(ctx: *Context, profile_name: []const u8) !Pr
     defer ctx.allocator.free(store_root);
 
     if (!std.mem.eql(u8, profile_name, "system")) {
-        const root_path = profile.getRootPath(ctx.allocator, profile_dir) catch return error.OutOfMemory;
+        const root_path = (try profile_layout.activeDir(ctx, store_root, profile_dir)) orelse
+            return PreferredSelectionsState.initEmpty(ctx.allocator);
         defer ctx.allocator.free(root_path);
-
-        std.Io.Dir.accessAbsolute(path.currentIo(), root_path, .{}) catch |err| {
-            return switch (err) {
-                error.FileNotFound => PreferredSelectionsState.initEmpty(ctx.allocator),
-                error.AccessDenied => error.PermissionDenied,
-                else => error.FileSystem,
-            };
-        };
 
         var manifest_data = generation.readManifest(ctx.allocator, store_root, root_path) catch |err| {
             return failCurrentStateRead(ctx, root_path, "failed to read current profile manifest", err);

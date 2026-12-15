@@ -27,6 +27,7 @@ pub const plan = @import("plan.zig");
 pub const repocache = @import("repocache.zig");
 pub const repodb = @import("repodb.zig");
 pub const profile = @import("profile.zig");
+pub const profile_layout = @import("profile_layout.zig");
 pub const recipe = @import("recipe.zig");
 pub const release = @import("release.zig");
 pub const repository = @import("repository.zig");

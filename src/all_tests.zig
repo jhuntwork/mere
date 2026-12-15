@@ -44,6 +44,7 @@ test {
     _ = @import("plan.zig");
     _ = @import("projection_index.zig");
     _ = @import("profile.zig");
+    _ = @import("profile_layout.zig");
     _ = @import("publish.zig");
     _ = @import("recipe.zig");
     _ = @import("repodb.zig");

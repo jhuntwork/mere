@@ -14,6 +14,7 @@ const manifest = @import("manifest.zig");
 const path_mod = @import("path.zig");
 const path_safety = @import("path_safety.zig");
 const profile = @import("profile.zig");
+const profile_layout = @import("profile_layout.zig");
 const sign = @import("sign.zig");
 const store = @import("store.zig");
 const Context = @import("mere.zig").Context;
@@ -408,34 +409,40 @@ fn verifyProfiles(
                 try verifyProfileManifestPackages(ctx, result, store_root, entry.name, pentry.name, require_root_owned, full_hash, &gen_manifest);
             }
         } else {
-            const root_path = profile.getRootPath(ctx.allocator, profile_dir) catch {
-                return ctx.fail(VerifyError.OutOfMemory, profile_dir, "failed to build profile root path");
-            };
-            defer ctx.allocator.free(root_path);
-
-            std.Io.Dir.accessAbsolute(path_mod.currentIo(), root_path, .{}) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                error.AccessDenied => {
+            // A named profile is checked through its active realization
+            // (§15.3.1), in whichever layout it is.
+            const active = profile_layout.resolve(ctx, store_root, profile_dir) catch |err| switch (err) {
+                error.OutOfMemory => return ctx.fail(VerifyError.OutOfMemory, profile_dir, "failed to read profile layout"),
+                error.PermissionDenied, error.FileSystem => {
                     result.profile_issues += 1;
-                    try addIssue(ctx, result, .profile, root_path, "failed to access profile root");
-                    continue;
-                },
-                else => {
-                    result.profile_issues += 1;
-                    try addIssue(ctx, result, .profile, root_path, "failed to access profile root");
+                    try addIssue(ctx, result, .profile, profile_dir, "failed to read profile layout");
                     continue;
                 },
             };
+            const realization = switch (active) {
+                .none => continue,
+                .broken => |why| {
+                    result.profile_issues += 1;
+                    try addIssue(ctx, result, .profile, profile_dir, why.describe());
+                    continue;
+                },
+                .realization => |r| r,
+            };
+            const realization_path = realization.dirPath(ctx.allocator, profile_dir) catch {
+                return ctx.fail(VerifyError.OutOfMemory, profile_dir, "failed to build realization path");
+            };
+            defer ctx.allocator.free(realization_path);
+            const realization_name = std.fs.path.basename(realization_path);
 
             result.profile_realizations_checked += 1;
-            var root_manifest = generation.readManifest(ctx.allocator, store_root, root_path) catch {
+            var active_manifest = generation.readManifest(ctx.allocator, store_root, realization_path) catch {
                 result.profile_issues += 1;
-                try addProfileIssue(ctx, result, root_path, entry.name, "root", "profile manifest missing or invalid");
+                try addProfileIssue(ctx, result, realization_path, entry.name, realization_name, "profile manifest missing or invalid");
                 continue;
             };
-            defer root_manifest.deinit();
+            defer active_manifest.deinit();
 
-            try verifyProfileManifestPackages(ctx, result, store_root, entry.name, "root", require_root_owned, full_hash, &root_manifest);
+            try verifyProfileManifestPackages(ctx, result, store_root, entry.name, realization_name, require_root_owned, full_hash, &active_manifest);
         }
     }
 }
@@ -825,6 +832,81 @@ test "verify profiles accepts valid named profile root manifest" {
     try verifyProfiles(ctx, null, false, &result);
     try std.testing.expectEqual(@as(usize, 1), result.profile_realizations_checked);
     try std.testing.expectEqual(@as(usize, 0), result.profile_issues);
+}
+
+test "verify profiles checks a generational named profile through current" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+
+    const ctx = &test_env.ctx;
+    const store_root = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store" });
+    defer ctx.allocator.free(store_root);
+    try path_mod.ensureDirExists(store_root);
+
+    const content_hash = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const missing_store = try store.constructStorePath(ctx, content_hash, "demo", "1.0.0");
+    defer ctx.allocator.free(missing_store);
+
+    const profile_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "profiles", "user" });
+    defer ctx.allocator.free(profile_dir);
+    const gen_dir = try std.fs.path.join(ctx.allocator, &.{ profile_dir, "gen-2" });
+    defer ctx.allocator.free(gen_dir);
+    try path_mod.ensureDirExists(gen_dir);
+
+    var manifest_data = generation.GenerationManifest.initRoot(ctx.allocator);
+    defer manifest_data.deinit();
+    manifest_data.generation = 2;
+    try manifest_data.addPackage("demo", "1.0.0", 1, "x86_64", missing_store, content_hash);
+    try generation.writeManifest(ctx, gen_dir, &manifest_data);
+    {
+        const io = path_mod.currentIo();
+        var dir = try std.Io.Dir.openDirAbsolute(io, profile_dir, .{});
+        defer dir.close(io);
+        try dir.symLink(io, "gen-2", "current", .{});
+    }
+
+    var result = VerifyResult{};
+    defer result.deinit(ctx.allocator);
+
+    try verifyProfiles(ctx, null, false, &result);
+    try std.testing.expectEqual(@as(usize, 1), result.profile_realizations_checked);
+    try std.testing.expect(result.issues.items.len > 0);
+    try std.testing.expect(std.mem.containsAtLeast(u8, result.issues.items[0].message, 1, "profile user gen-2"));
+}
+
+test "verify profiles reports a broken named profile" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+
+    const ctx = &test_env.ctx;
+    const store_root = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store" });
+    defer ctx.allocator.free(store_root);
+    try path_mod.ensureDirExists(store_root);
+
+    const profile_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "profiles", "user" });
+    defer ctx.allocator.free(profile_dir);
+    try path_mod.ensureDirExists(profile_dir);
+    {
+        const io = path_mod.currentIo();
+        var dir = try std.Io.Dir.openDirAbsolute(io, profile_dir, .{});
+        defer dir.close(io);
+        try dir.symLink(io, "elsewhere", "current", .{});
+    }
+
+    var result = VerifyResult{};
+    defer result.deinit(ctx.allocator);
+
+    try verifyProfiles(ctx, null, false, &result);
+    try std.testing.expectEqual(@as(usize, 1), result.profile_issues);
+    try std.testing.expect(std.mem.containsAtLeast(u8, result.issues.items[0].message, 1, "not a link to a generation"));
 }
 
 test "verify profiles reports missing store path with profile context" {

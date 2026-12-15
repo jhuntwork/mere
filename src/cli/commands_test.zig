@@ -2630,7 +2630,7 @@ test "profile list frees the profiles it collected when a later one fails" {
     }
 
     // Break the profile the listing reaches last, so the others have been
-    // collected when it fails: its root becomes a symlink loop.
+    // collected when it fails: its `current` names no generation.
     var profiles_dir = try tmp.dir.openDir(io, "mere/profiles", .{ .iterate = true });
     defer profiles_dir.close(io);
     var last_buf: [64]u8 = undefined;
@@ -2642,8 +2642,7 @@ test "profile list frees the profiles it collected when a later one fails" {
     }
     var broken = try profiles_dir.openDir(io, last, .{});
     defer broken.close(io);
-    try broken.deleteDir(io, "root");
-    try broken.symLink(io, "root", "root", .{});
+    try broken.symLink(io, "elsewhere", "current", .{});
 
     const result = try profile_cmd.handleList(&ctx, &args);
     defer freeResult(result);
