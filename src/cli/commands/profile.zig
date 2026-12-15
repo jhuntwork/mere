@@ -474,13 +474,13 @@ pub fn handleCreate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
             };
         }
 
-        _ = profile_mod.publishProfileRoot(
+        _ = profile_mod.publishNamedGeneration(
             ctx,
             profile_path,
             store_root,
             packages.items,
         ) catch |err| {
-            return try command.errorResult(ctx, err, "failed to publish profile root");
+            return try command.errorResult(ctx, err, "failed to publish the profile's first generation");
         };
 
         return try profileCreationSegments(ctx, profile_name, base_name);

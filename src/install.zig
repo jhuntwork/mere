@@ -2347,7 +2347,8 @@ fn discardUnactivatedGeneration(ctx: *Context, profile_dir: []const u8, gen_num:
 }
 
 /// Apply installed packages to the requested profile target.
-/// System profiles create and activate generations; named profiles publish a single root.
+/// System profiles create and activate generations; named profiles publish one
+/// and make it current.
 fn applyProfileRealizationIfUnchanged(
     ctx: *Context,
     prof_name: []const u8,
@@ -2486,44 +2487,40 @@ fn applyProfileRealizationLocked(ctx: *Context, prof_name: []const u8, installed
         };
         emit.resultSegments(ctx, phase, &segments);
     } else {
-        const stats = profile.publishProfileRoot(
+        const gen_num = profile.publishNamedGeneration(
             ctx,
             profile_dir,
             store_root,
             installed_packages,
         ) catch |err| {
-            ctx.debug("failed to publish profile root: {}", .{err});
+            ctx.debug("failed to publish profile generation: {}", .{err});
             const diag = ctx.getDiagnosticContext();
             if (diag.details == null) {
-                ctx.setDiagnosticContextFmt(profile_dir, "failed to publish profile root: {s}", .{@errorName(err)});
+                ctx.setDiagnosticContextFmt(profile_dir, "failed to publish profile generation: {s}", .{@errorName(err)});
             }
             return switch (err) {
                 profile.ProfileError.PathConflict => error.ConflictingProvision,
                 profile.ProfileError.PermissionDenied => error.PermissionDenied,
                 profile.ProfileError.OutOfMemory => error.OutOfMemory,
-                profile.ProfileError.InvalidStoreLayout => error.InvalidInput,
+                profile.ProfileError.InvalidStoreLayout, profile.ProfileError.InvalidInput => error.InvalidInput,
                 else => error.FileSystem,
             };
         };
-        const details = ctx.allocator.print(
-            "{d} packages ({d} entries, {d} materialized, {d} reused, {d} ms)",
-            .{
-                installed_packages.len,
-                stats.total_entries,
-                stats.materialized_entries,
-                stats.reused_entries,
-                @divFloor(stats.duration_ns, std.time.ns_per_ms),
-            },
-        ) catch return error.OutOfMemory;
-        defer ctx.allocator.free(details);
+        var gen_buf: [32]u8 = undefined;
+        var count_buf: [32]u8 = undefined;
+        const gen_text = std.mem.print(&gen_buf, "{d}", .{gen_num}) catch return error.OutOfMemory;
+        const count_text = std.mem.print(&count_buf, "{d}", .{installed_packages.len}) catch return error.OutOfMemory;
 
         const segments = [_]mere.ui.Segment{
-            .{ .text = "profile root", .kind = .normal },
-            .{ .text = " published", .kind = .success },
+            .{ .text = "generation ", .kind = .normal },
+            .{ .text = "published", .kind = .success },
             .{ .text = " for '", .kind = .normal },
             .{ .text = prof_name, .kind = .detail },
             .{ .text = "': ", .kind = .normal },
-            .{ .text = details, .kind = .detail },
+            .{ .text = gen_text, .kind = .detail },
+            .{ .text = " (", .kind = .normal },
+            .{ .text = count_text, .kind = .detail },
+            .{ .text = " packages)", .kind = .normal },
         };
         emit.resultSegments(ctx, phase, &segments);
     }
@@ -3866,14 +3863,14 @@ fn expectProfileEntryAbsent(link_path: []const u8) !void {
     );
 }
 
-test "integration: full install pipeline publishes named profile root" {
+test "integration: full install pipeline publishes a named profile generation" {
     // This test verifies the complete install pipeline:
     // 1. Config loading (simulated)
     // 2. RepoCache sync
     // 3. Dependency resolution across repos
     // 4. Package download and extraction
     // 5. Store placement with content-addressed paths
-    // 6. Named-profile root publish with profile.kdl
+    // 6. Named-profile generation publish with profile.kdl
     // 7. Profile symlink tree building
     // 8. No generation activation state for named profiles
 
@@ -4127,7 +4124,7 @@ test "integration: full install pipeline publishes named profile root" {
     defer ctx.allocator.free(store_path_b);
     try std.Io.Dir.accessAbsolute(path.currentIo(), store_path_b, .{});
 
-    // 2. Verify named profile root exists
+    // 2. Verify the named profile's root link resolves
     const profile_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "profiles", profile_name });
     defer ctx.allocator.free(profile_dir);
     const root_dir = try profile.getRootPath(ctx.allocator, profile_dir);
@@ -4167,19 +4164,17 @@ test "integration: full install pipeline publishes named profile root" {
     defer ctx.allocator.free(profile_libhello);
     try expectProfileEntryBacked(ctx, profile_libhello);
 
-    // 7. Verify named profiles do not expose generation activation state
-    const current_link = try std.fs.path.join(ctx.allocator, &.{ profile_dir, "current" });
-    defer ctx.allocator.free(current_link);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(path.currentIo(), current_link, .{}));
-    try std.testing.expectEqual(@as(?u32, null), try generation.getCurrentGeneration(profile_dir));
+    // 7. The named profile's first generation is current; the paths above
+    // resolved through the root compatibility link to it.
+    try std.testing.expectEqual(@as(?u32, 1), try generation.getCurrentGeneration(profile_dir));
 }
 
-test "integration: named profile lifecycle replaces root atomically and additively" {
+test "integration: named profile lifecycle adds generations additively" {
     // This test verifies the named-profile lifecycle:
-    // 1. Install pkgA → publish root
-    // 2. Install pkgC → republish root with additive package set
-    // 3. Verify root contains both installations
-    // 4. Verify no generation activation state exists for the named profile
+    // 1. Install pkgA → publish generation 1
+    // 2. Install pkgC → publish generation 2 with the additive package set
+    // 3. Verify the current generation contains both installations
+    // 4. Verify generation 1 is kept to roll back to
 
     const th = @import("test_helpers.zig");
     var test_env = try th.createTestEnv();
@@ -4408,14 +4403,15 @@ test "integration: named profile lifecycle replaces root atomically and additive
     const root_dir = try profile.getRootPath(ctx.allocator, profile_dir);
     defer ctx.allocator.free(root_dir);
 
-    // Step 1: Install pkgA → publish root
+    // Step 1: Install pkgA → the first generation, current, and the root
+    // compatibility link through which the paths below resolve.
     const pkg_a_names = [_][]const u8{"pkgA"};
     try installPackagesToProfile(ctx, &repocaches, pkg_a_names[0..], client, false, false, false, profile_name, null);
 
     try std.Io.Dir.accessAbsolute(path.currentIo(), root_dir, .{});
-    try std.testing.expectEqual(@as(?u32, null), try generation.getCurrentGeneration(profile_dir));
+    try std.testing.expectEqual(@as(?u32, 1), try generation.getCurrentGeneration(profile_dir));
 
-    // Verify tool-a exists in the published root
+    // Verify tool-a exists in the published generation
     const root_tool_a = try std.fs.path.join(ctx.allocator, &.{ root_dir, "usr", "bin", "tool-a" });
     defer ctx.allocator.free(root_tool_a);
     try expectProfileEntryBacked(ctx, root_tool_a);
@@ -4425,11 +4421,11 @@ test "integration: named profile lifecycle replaces root atomically and additive
     defer ctx.allocator.free(root_tool_c);
     try expectProfileEntryAbsent(root_tool_c);
 
-    // Step 2: Install pkgC → republish root
+    // Step 2: Install pkgC → a second generation
     const pkg_c_names = [_][]const u8{"pkgC"};
     try installPackagesToProfile(ctx, &repocaches, pkg_c_names[0..], client, false, false, false, profile_name, null);
 
-    // Additive install: both tools are present in the replacement root
+    // Additive install: both tools are present in the new generation
     try expectProfileEntryBacked(ctx, root_tool_a);
     try expectProfileEntryBacked(ctx, root_tool_c);
 
@@ -4445,20 +4441,20 @@ test "integration: named profile lifecycle replaces root atomically and additive
         break :blk data[0..len];
     };
     defer ctx.allocator.free(root_manifest_data);
-    try std.testing.expect(std.mem.indexOf(u8, root_manifest_data, "\"generation\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, root_manifest_data, "pkgA") != null);
     try std.testing.expect(std.mem.indexOf(u8, root_manifest_data, "pkgC") != null);
 
-    // Named profiles do not expose activation symlinks or rollback helpers
-    const current_link = try std.fs.path.join(ctx.allocator, &.{ profile_dir, "current" });
-    defer ctx.allocator.free(current_link);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(path.currentIo(), current_link, .{}));
-    try std.testing.expectEqual(@as(?u32, null), try generation.getCurrentGeneration(profile_dir));
+    // Named profiles keep generations like the system profile: the first
+    // is still there to roll back to.
+    try std.testing.expectEqual(@as(?u32, 2), try generation.getCurrentGeneration(profile_dir));
     const test_store_root = try std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store" });
     defer ctx.allocator.free(test_store_root);
     const all_gens = try generation.listGenerations(ctx.allocator, test_store_root, profile_dir);
     defer ctx.allocator.free(all_gens);
-    try std.testing.expectEqual(@as(usize, 0), all_gens.len);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, all_gens);
+    const first_tool_c = try std.fs.path.join(ctx.allocator, &.{ profile_dir, "gen-1", "usr", "bin", "tool-c" });
+    defer ctx.allocator.free(first_tool_c);
+    try expectProfileEntryAbsent(first_tool_c);
 }
 
 test "integration: symlink tree conflict detection" {
@@ -6298,8 +6294,8 @@ test "uninstallPackagesFromConfig cascade handles multiple independently-require
             }
         }
     } else |_| {
-        // No profile root at all (everything removed) is also an acceptable
-        // outcome, depending on how publishProfileRoot handles an empty set.
+        // No manifest at all (everything removed) is also an acceptable
+        // outcome.
     }
 }
 
@@ -7224,7 +7220,7 @@ test "updating a lock drops dependencies no requested package needs" {
 }
 
 // Regression for #121: install --dry-run used to realize the profile anyway,
-// admitting packages and publishing the named-profile root.
+// admitting packages and publishing the named-profile generation.
 test "install dry-run into an empty named profile changes nothing and previews the real install" {
     const env = try DryRunTestEnv.init();
     defer env.deinit();

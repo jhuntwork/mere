@@ -1,7 +1,7 @@
 // Profile builder - creates symlink tree projections from packages
 //
 // This module implements profile realization, system generation construction,
-// and named-profile root publishing.
+// and named-profile generation publishing.
 // specs #15 and #19. A profile is a symlink tree projection of store contents.
 //
 // Key properties:
@@ -9,7 +9,8 @@
 // - Path conflicts are hard errors (no implicit resolution)
 // - All symlinks are validated for boundary compliance
 // - System profiles use nested layout: /mere/profiles/system/gen-N/
-// - Named profiles publish a single live root at /mere/profiles/<name>/root/
+// - Named profiles use the same layout: /mere/profiles/<name>/gen-N/ and
+//   current, with root -> current for older releases (§15.3.1)
 
 const std = @import("std");
 const repeat = @import("repeat.zig").repeat;
@@ -1080,156 +1081,78 @@ fn buildProfileManifest(
     return manifest;
 }
 
-/// Publish a named profile root under the process-wide store lock.
-pub fn publishProfileRoot(
+/// Publish a new generation of a named profile and make it current, under
+/// the process-wide store lock (§15.3.1, §15.11). The profile is first
+/// brought to the generational layout: an older release's change awaiting
+/// adoption is adopted, and a single-root profile is converted. When an
+/// adoption moved `current`, the packages the caller computed came from the
+/// state before it, so nothing is published and the caller is asked to
+/// retry. Returns the new generation's number.
+pub fn publishNamedGeneration(
     ctx: *Context,
     profile_dir: []const u8,
     store_root: []const u8,
     packages: []const generation.PackageEntry,
-) ProfileError!ProjectionStats {
+) ProfileError!u32 {
     ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
     defer ctx.releaseStoreLock();
-    return publishProfileRootLocked(ctx, profile_dir, store_root, packages);
+
+    if (isSystemProfile(profile_dir)) {
+        return ctx.fail(ProfileError.InvalidInput, profile_dir, "system profile is activated, not published");
+    }
+
+    const prepared = profile_layout.prepareForChange(ctx, store_root, profile_dir) catch |err| return switch (err) {
+        error.OutOfMemory => ProfileError.OutOfMemory,
+        error.PermissionDenied => ProfileError.PermissionDenied,
+        error.InvalidInput => ProfileError.InvalidInput,
+        error.FileSystem => ProfileError.FileSystem,
+    };
+    if (prepared.adopted) {
+        return ctx.fail(ProfileError.FileSystem, profile_dir, "adopted a change an older release made to this profile; retry the operation");
+    }
+
+    const gen_num = try createGenerationLocked(ctx, profile_dir, store_root, packages, prepared.current);
+
+    const io = path.currentIo();
+    var dir = std.Io.Dir.openDirAbsolute(io, profile_dir, .{ .follow_symlinks = false }) catch |err| {
+        discardGeneration(ctx, profile_dir, gen_num);
+        return ctx.fail(switch (err) {
+            error.AccessDenied, error.PermissionDenied => ProfileError.PermissionDenied,
+            else => ProfileError.FileSystem,
+        }, profile_dir, "failed to open profile directory");
+    };
+    defer dir.close(io);
+
+    profile_layout.publishCurrent(ctx, dir, profile_dir, gen_num) catch |err| {
+        // `current` may already name the generation, visible but not
+        // durable: then it is published and must stay.
+        if (!profile_layout.currentMayName(dir, gen_num)) discardGeneration(ctx, profile_dir, gen_num);
+        return switch (err) {
+            error.OutOfMemory => ProfileError.OutOfMemory,
+            error.PermissionDenied => ProfileError.PermissionDenied,
+            error.InvalidInput => ProfileError.InvalidInput,
+            error.FileSystem => ProfileError.FileSystem,
+        };
+    };
+    // A first generation gets the compatibility link here; a failure to
+    // make it leaves a published generation the next change links.
+    ctx.ignore(profile_layout.ensureCompatLink(ctx, dir, profile_dir), "creating the root compatibility link after publishing");
+    ctx.resetDiagnostics();
+    return gen_num;
 }
 
-fn publishProfileRootLocked(
-    ctx: *Context,
-    profile_dir: []const u8,
-    store_root: []const u8,
-    packages: []const generation.PackageEntry,
-) ProfileError!ProjectionStats {
-    if (isSystemProfile(profile_dir)) {
-        return ctx.fail(ProfileError.InvalidInput, profile_dir, "system profile uses generations");
-    }
-
-    // This publisher writes only the single-root layout. A profile already
-    // in the generational layout is read through `current`, so a root/
-    // published beside it would never be read: refuse to change it.
-    const active = profile_layout.resolveUnlocked(ctx.allocator, store_root, profile_dir) catch |err|
-        return ctx.fail(err, profile_dir, "failed to read profile layout");
-    switch (active) {
-        .none => {},
-        .realization => |r| if (r.rule != .single_root) {
-            return ctx.fail(ProfileError.InvalidInput, profile_dir, "profile uses the generational layout, which this release cannot change");
-        },
-        .broken => |why| return ctx.failFmt(ProfileError.InvalidInput, profile_dir, "profile is broken: {s}", .{why.describe()}),
-    }
-
-    const sorted_packages = try canonicalizePackages(ctx.allocator, packages);
-    defer ctx.allocator.free(sorted_packages);
-
-    var random_bytes: [6]u8 = undefined;
-    path.currentIo().random(&random_bytes);
-    const suffix = std.fmt.bytesToHex(random_bytes, .lower);
-    const stage_dir = ctx.allocator.print("{s}/.root-new-{s}", .{ profile_dir, suffix }) catch {
-        return ctx.fail(ProfileError.OutOfMemory, profile_dir, "failed to allocate staged root path");
+/// Remove a generation that was built but never made current. A failure is
+/// logged: the generation then sits above `current`, which still selects
+/// the active realization, or, on a first publish with no `current`, is the
+/// only generation and reads as active (§15.3.1 rule 4) although the
+/// command reported a failure.
+fn discardGeneration(ctx: *Context, profile_dir: []const u8, gen_num: u32) void {
+    const gen_path = generation.getGenerationPath(ctx.allocator, profile_dir, gen_num) catch |err| {
+        ctx.debug("kept unpublished generation {d}: {s}", .{ gen_num, @errorName(err) });
+        return;
     };
-    defer ctx.allocator.free(stage_dir);
-
-    path.ensureDirExists(stage_dir) catch |err| {
-        return ctx.fail(switch (err) {
-            error.AccessDenied => ProfileError.PermissionDenied,
-            else => ProfileError.FileSystem,
-        }, stage_dir, "failed to create staged profile root");
-    };
-    errdefer path.deleteTreeAbsolute(stage_dir) catch {};
-
-    const root_path = try getRootPath(ctx.allocator, profile_dir);
-    defer ctx.allocator.free(root_path);
-
-    var parent_state: ?ParentRealizationState = null;
-    defer if (parent_state) |*state| state.deinit();
-
-    const root_exists = blk: {
-        std.Io.Dir.accessAbsolute(path.currentIo(), root_path, .{}) catch |err| switch (err) {
-            error.FileNotFound => break :blk false,
-            else => return ctx.fail(switch (err) {
-                error.AccessDenied => ProfileError.PermissionDenied,
-                else => ProfileError.FileSystem,
-            }, root_path, "failed to access existing profile root"),
-        };
-        break :blk true;
-    };
-    if (root_exists) {
-        parent_state = try loadParentRealizationState(ctx.allocator, ctx, root_path);
-    }
-
-    const started_at = std.Io.Clock.Timestamp.now(path.currentIo(), .awake).raw.toNanoseconds();
-    var result = try planProfileRealization(
-        ctx.allocator,
-        ctx,
-        stage_dir,
-        store_root,
-        sorted_packages,
-        if (parent_state) |*state| state else null,
-    );
-    defer result.deinit();
-
-    if (result.conflicts.hasConflicts()) {
-        const details = result.conflicts.formatAllConflicts(ctx.allocator) catch
-            return ctx.fail(ProfileError.PathConflict, profile_dir, "path conflicts detected (details unavailable: out of memory)");
-        defer ctx.allocator.free(details);
-        return ctx.fail(ProfileError.PathConflict, profile_dir, details);
-    }
-
-    const apply_stats = try applyRealization(
-        ctx.allocator,
-        ctx,
-        stage_dir,
-        sorted_packages,
-        &result.realization,
-        if (parent_state) |*state| state else null,
-    );
-    result.stats.materialized_entries = apply_stats.materialized_entries;
-    result.stats.reused_entries = apply_stats.reused_entries;
-    result.stats.duration_ns = @intCast(std.Io.Clock.Timestamp.now(path.currentIo(), .awake).raw.toNanoseconds() - started_at);
-
-    try runGenerationRealizers(ctx, stage_dir, sorted_packages, .{});
-
-    var manifest = try buildProfileManifest(
-        ctx.allocator,
-        sorted_packages,
-        null,
-        null,
-        std.fs.path.basename(profile_dir),
-    );
-    defer manifest.deinit();
-
-    generation.writeRealization(ctx, stage_dir, &result.realization) catch |err| {
-        return ctx.fail(switch (err) {
-            generation.GenerationError.PermissionDenied => ProfileError.PermissionDenied,
-            generation.GenerationError.OutOfMemory => ProfileError.OutOfMemory,
-            generation.GenerationError.InvalidManifest => ProfileError.InvalidInput,
-            else => ProfileError.FileSystem,
-        }, stage_dir, "failed to write profile realization");
-    };
-
-    generation.writeManifest(ctx, stage_dir, &manifest) catch |err| {
-        return ctx.fail(switch (err) {
-            generation.GenerationError.PermissionDenied => ProfileError.PermissionDenied,
-            generation.GenerationError.OutOfMemory => ProfileError.OutOfMemory,
-            generation.GenerationError.InvalidManifest => ProfileError.InvalidInput,
-            else => ProfileError.FileSystem,
-        }, stage_dir, "failed to write profile manifest");
-    };
-
-    try syncStoreRoot(ctx, store_root);
-    const outcome = publish.publishDirectory(ctx.allocator, stage_dir, root_path, .{
-        .mode = if (root_exists) .exchange else .no_replace,
-    }) catch |err| {
-        return ctx.failFmt(mapPublicationError(err), root_path, "failed to publish profile root: {s}", .{@errorName(err)});
-    };
-    if (outcome == .exists) {
-        return ctx.fail(ProfileError.FileSystem, root_path, "profile root appeared during publication");
-    }
-    if (root_exists) {
-        // The exchanged old tree is no longer reachable from the profile.
-        path.deleteTreeAbsolute(stage_dir) catch |err| {
-            ctx.debug("failed to remove previous profile root after publish: {}", .{err});
-        };
-    }
-
-    return result.stats;
+    defer ctx.allocator.free(gen_path);
+    ctx.ignore(path.deleteTreeAbsolute(gen_path), "removing an unpublished generation");
 }
 
 /// Create a generation under the process-wide store lock.
@@ -1750,52 +1673,233 @@ test "profile directory publication failures preserve the visibility boundary" {
     try errors.expectExplained(&env.ctx, ProfileError.FileSystem, .{});
     var manifest = try generation.readManifest(allocator, store_root, gen_path);
     defer manifest.deinit();
-
-    // A profile in the single-root layout of its own: the one above has a
-    // generation, which this publisher refuses to change.
-    const root_profile_dir = try std.fs.path.join(allocator, &.{ env.path, "profiles", "dev-root" });
-    defer allocator.free(root_profile_dir);
-    try path.ensureDirExists(root_profile_dir);
-    const root_path = try getRootPath(allocator, root_profile_dir);
-    defer allocator.free(root_path);
-    faults.setForTest(.publish_directory_before_rename, .fail);
-    try std.testing.expectError(ProfileError.FileSystem, publishProfileRoot(&env.ctx, root_profile_dir, store_root, &.{}));
-    try errors.expectExplained(&env.ctx, ProfileError.FileSystem, .{});
-    try std.testing.expect(!path.fileExists(root_path));
-    _ = try publishProfileRoot(&env.ctx, root_profile_dir, store_root, &.{});
-    faults.setForTest(.publish_directory_after_rename, .fail);
-    try std.testing.expectError(ProfileError.FileSystem, publishProfileRoot(&env.ctx, root_profile_dir, store_root, &.{}));
-    try errors.expectExplained(&env.ctx, ProfileError.FileSystem, .{});
-    var root_manifest = try generation.readManifest(allocator, store_root, root_path);
-    defer root_manifest.deinit();
 }
 
-test "publishProfileRoot refuses a profile in the generational layout" {
-    const th = @import("test_helpers.zig");
-    var test_env = try th.createTestEnv();
-    defer {
-        test_env.cleanup();
-        std.testing.allocator.destroy(test_env);
+const NamedFixture = struct {
+    env: *@import("test_helpers.zig").TestEnv,
+    store_root: []u8,
+    profile_dir: []u8,
+    dir: std.Io.Dir,
+    link_buf: [std.fs.max_path_bytes]u8 = undefined,
+
+    fn init() !NamedFixture {
+        const th = @import("test_helpers.zig");
+        const env = try th.createTestEnv();
+        errdefer {
+            env.cleanup();
+            std.testing.allocator.destroy(env);
+        }
+        const a = env.ctx.allocator;
+        const store_root = try std.fs.path.join(a, &.{ env.path, "mere", "store" });
+        errdefer a.free(store_root);
+        try path.ensureDirExists(store_root);
+        const profile_dir = try std.fs.path.join(a, &.{ env.path, "mere", "profiles", "dev" });
+        errdefer a.free(profile_dir);
+        try path.ensureDirExists(profile_dir);
+        const dir = try std.Io.Dir.openDirAbsolute(path.currentIo(), profile_dir, .{});
+        return .{ .env = env, .store_root = store_root, .profile_dir = profile_dir, .dir = dir };
     }
-    const allocator = test_env.ctx.allocator;
-    const store_root = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store" });
-    defer allocator.free(store_root);
-    try path.ensureDirExists(store_root);
-    const profile_dir = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "profiles", "dev" });
-    defer allocator.free(profile_dir);
-    try path.ensureDirExists(profile_dir);
 
-    _ = try createGeneration(&test_env.ctx, profile_dir, store_root, &.{}, null);
-    const io = path.currentIo();
-    var dir = try std.Io.Dir.openDirAbsolute(io, profile_dir, .{});
-    defer dir.close(io);
-    try dir.symLink(io, "gen-1", "current", .{});
+    fn deinit(self: *NamedFixture) void {
+        const a = self.env.ctx.allocator;
+        self.dir.close(path.currentIo());
+        a.free(self.store_root);
+        a.free(self.profile_dir);
+        self.env.cleanup();
+        std.testing.allocator.destroy(self.env);
+    }
 
-    try std.testing.expectError(ProfileError.InvalidInput, publishProfileRoot(&test_env.ctx, profile_dir, store_root, &.{}));
-    try std.testing.expectEqualStrings("profile uses the generational layout, which this release cannot change", test_env.ctx.getDiagnosticContext().details.?);
-    const root_path = try getRootPath(allocator, profile_dir);
-    defer allocator.free(root_path);
-    try std.testing.expect(!path.fileExists(root_path));
+    /// A single-root realization as an older release wrote it: a manifest
+    /// without a generation number.
+    fn singleRoot(self: *NamedFixture, marker: []const u8) !void {
+        const a = self.env.ctx.allocator;
+        const root_path = try std.fs.path.join(a, &.{ self.profile_dir, "root" });
+        defer a.free(root_path);
+        // Build a complete realization, then make it a root: rename it and
+        // replace its manifest with one that has no generation number.
+        const built = try createGeneration(&self.env.ctx, self.profile_dir, self.store_root, &.{}, null);
+        const built_name = try a.print("gen-{d}", .{built});
+        defer a.free(built_name);
+        try self.dir.rename(built_name, self.dir, "root", path.currentIo());
+        var manifest = generation.GenerationManifest.initRoot(a);
+        defer manifest.deinit();
+        manifest.notes = marker;
+        try generation.writeManifest(&self.env.ctx, root_path, &manifest);
+        manifest.notes = null;
+    }
+
+    fn publish(self: *NamedFixture) ProfileError!u32 {
+        return publishNamedGeneration(&self.env.ctx, self.profile_dir, self.store_root, &.{});
+    }
+
+    fn link(self: *NamedFixture, name: []const u8) ![]const u8 {
+        const len = try self.dir.readLink(path.currentIo(), name, &self.link_buf);
+        return self.link_buf[0..len];
+    }
+
+    fn notes(self: *NamedFixture, number: u32) !?[]const u8 {
+        const a = self.env.ctx.allocator;
+        const gen_path = try generation.getGenerationPath(a, self.profile_dir, number);
+        defer a.free(gen_path);
+        var manifest = try generation.readManifest(a, self.store_root, gen_path);
+        defer manifest.deinit();
+        if (manifest.notes) |n| {
+            const len = @min(n.len, self.link_buf.len);
+            @memcpy(self.link_buf[0..len], n[0..len]);
+            return self.link_buf[0..len];
+        }
+        return null;
+    }
+};
+
+test "publishNamedGeneration publishes a first generation with current and the root link" {
+    var f = try NamedFixture.init();
+    defer f.deinit();
+    try std.testing.expectEqual(@as(u32, 1), try f.publish());
+    try std.testing.expectEqualStrings("gen-1", try f.link("current"));
+    try std.testing.expectEqualStrings("current", try f.link("root"));
+    try std.testing.expectEqual(@as(u32, 2), try f.publish());
+    try std.testing.expectEqualStrings("gen-2", try f.link("current"));
+}
+
+test "publishNamedGeneration converts a single-root profile first, keeping its tree as a generation" {
+    var f = try NamedFixture.init();
+    defer f.deinit();
+    try f.singleRoot("old tree");
+    try std.testing.expectEqual(@as(u32, 2), try f.publish());
+    try std.testing.expectEqualStrings("gen-2", try f.link("current"));
+    try std.testing.expectEqualStrings("current", try f.link("root"));
+    try std.testing.expectEqualStrings("old tree", (try f.notes(1)).?);
+}
+
+test "publishNamedGeneration completes an interrupted conversion" {
+    var f = try NamedFixture.init();
+    defer f.deinit();
+    try f.singleRoot("old tree");
+    try f.dir.rename("root", f.dir, "gen-1", path.currentIo());
+    try std.testing.expectEqual(@as(u32, 2), try f.publish());
+    try std.testing.expectEqualStrings("gen-2", try f.link("current"));
+    try std.testing.expectEqualStrings("old tree", (try f.notes(1)).?);
+}
+
+test "publishNamedGeneration adopts an older release's root beside current, then asks to retry" {
+    var f = try NamedFixture.init();
+    defer f.deinit();
+    _ = try f.publish();
+    // An older release swapped a new root/ in place of the link.
+    try f.dir.deleteFile(path.currentIo(), "root");
+    try f.singleRoot("older release change");
+
+    try std.testing.expectError(ProfileError.FileSystem, f.publish());
+    try std.testing.expectEqualStrings("gen-2", try f.link("current"));
+    try std.testing.expectEqualStrings("older release change", (try f.notes(2)).?);
+    try std.testing.expectEqualStrings("current", try f.link("root"));
+    try std.testing.expectError(error.FileNotFound, f.link(".adopting"));
+
+    f.env.ctx.resetDiagnostics();
+    try std.testing.expectEqual(@as(u32, 3), try f.publish());
+    try std.testing.expectEqualStrings("gen-3", try f.link("current"));
+}
+
+test "publishNamedGeneration finishes an adoption interrupted after the rename" {
+    var f = try NamedFixture.init();
+    defer f.deinit();
+    _ = try f.publish();
+    try f.dir.deleteFile(path.currentIo(), "root");
+    try f.singleRoot("older release change");
+    try f.dir.symLink(path.currentIo(), "gen-2", ".adopting", .{});
+    try f.dir.rename("root", f.dir, "gen-2", path.currentIo());
+
+    try std.testing.expectError(ProfileError.FileSystem, f.publish());
+    try std.testing.expectEqualStrings("gen-2", try f.link("current"));
+    try std.testing.expectError(error.FileNotFound, f.link(".adopting"));
+    try std.testing.expectEqualStrings("current", try f.link("root"));
+}
+
+test "publishNamedGeneration keeps a generation current already names when the switch is not durable" {
+    const faults = @import("fault_injection.zig");
+    defer faults.clearForTest();
+    var f = try NamedFixture.init();
+    defer f.deinit();
+    _ = try f.publish();
+
+    // Fails before the rename: the new generation is removed.
+    faults.setForTest(.publish_symlink_before_rename, .fail);
+    try std.testing.expectError(ProfileError.FileSystem, f.publish());
+    try std.testing.expectEqualStrings("gen-1", try f.link("current"));
+    try std.testing.expectError(error.FileNotFound, f.dir.statFile(path.currentIo(), "gen-2", .{}));
+
+    // Fails after it: current names the new generation, which stays.
+    f.env.ctx.resetDiagnostics();
+    faults.setForTest(.publish_symlink_after_rename, .fail);
+    try std.testing.expectError(ProfileError.FileSystem, f.publish());
+    try std.testing.expectEqualStrings("gen-2", try f.link("current"));
+    _ = try f.dir.statFile(path.currentIo(), "gen-2/profile.kdl", .{});
+}
+
+test "publishNamedGeneration finishes an adoption interrupted before the rename" {
+    var f = try NamedFixture.init();
+    defer f.deinit();
+    _ = try f.publish();
+    try f.dir.deleteFile(path.currentIo(), "root");
+    try f.singleRoot("older release change");
+    try f.dir.symLink(path.currentIo(), "gen-3", ".adopting", .{});
+
+    try std.testing.expectError(ProfileError.FileSystem, f.publish());
+    try std.testing.expectEqualStrings("gen-3", try f.link("current"));
+    try std.testing.expectEqualStrings("older release change", (try f.notes(3)).?);
+    try std.testing.expectError(error.FileNotFound, f.link(".adopting"));
+    try std.testing.expectEqualStrings("current", try f.link("root"));
+}
+
+test "publishNamedGeneration completes a first publish interrupted before current" {
+    var f = try NamedFixture.init();
+    defer f.deinit();
+    _ = try createGeneration(&f.env.ctx, f.profile_dir, f.store_root, &.{}, null);
+    try std.testing.expectEqual(@as(u32, 2), try f.publish());
+    try std.testing.expectEqualStrings("gen-2", try f.link("current"));
+    try std.testing.expectEqualStrings("current", try f.link("root"));
+}
+
+test "publishNamedGeneration replaces a root that is neither the link nor a directory" {
+    var f = try NamedFixture.init();
+    defer f.deinit();
+    _ = try f.publish();
+    try f.dir.deleteFile(path.currentIo(), "root");
+    try f.dir.writeFile(path.currentIo(), .{ .sub_path = "root", .data = "stray" });
+    _ = try f.publish();
+    try std.testing.expectEqualStrings("current", try f.link("root"));
+
+    try f.dir.deleteFile(path.currentIo(), "root");
+    try f.dir.symLink(path.currentIo(), "gen-1", "root", .{});
+    _ = try f.publish();
+    try std.testing.expectEqualStrings("current", try f.link("root"));
+}
+
+test "publishNamedGeneration refuses a profile whose adoption record is not a link to a generation" {
+    var f = try NamedFixture.init();
+    defer f.deinit();
+    _ = try f.publish();
+    try f.dir.writeFile(path.currentIo(), .{ .sub_path = ".adopting", .data = "" });
+    try std.testing.expectError(ProfileError.InvalidInput, f.publish());
+    try std.testing.expectEqualStrings("gen-1", try f.link("current"));
+}
+
+test "publishNamedGeneration finishes an adoption whose current was already switched" {
+    var f = try NamedFixture.init();
+    defer f.deinit();
+    _ = try f.publish();
+    try f.dir.symLink(path.currentIo(), "gen-1", ".adopting", .{});
+    // Nothing moved, so no retry is asked for.
+    try std.testing.expectEqual(@as(u32, 2), try f.publish());
+    try std.testing.expectError(error.FileNotFound, f.link(".adopting"));
+}
+
+test "publishNamedGeneration refuses a broken profile" {
+    var f = try NamedFixture.init();
+    defer f.deinit();
+    try f.dir.symLink(path.currentIo(), "elsewhere", "current", .{});
+    try std.testing.expectError(ProfileError.InvalidInput, f.publish());
 }
 
 test "createGeneration creates full generation" {
