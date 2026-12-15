@@ -28,6 +28,7 @@ const repo_history = @import("repo_history.zig");
 const store = @import("store.zig");
 const activation_lock = @import("activation_lock.zig");
 const fault_injection = @import("fault_injection.zig");
+const ui = mere.ui;
 
 /// GC error set
 const Std = errors.StandardErrors;
@@ -57,6 +58,9 @@ pub const GCResult = struct {
     /// Abandoned store staging directories reclaimed under spec §4.3. Counted
     /// rather than listed: their names are random and mean nothing to a reader.
     reclaimed_staging: usize = 0,
+    /// Named profiles converted to generations, or adopting an older
+    /// release's change (§15.3.1); under dry_run, those that would be.
+    converted_profiles: std.ArrayList([]const u8) = .empty,
 
     allocator: std.mem.Allocator,
 
@@ -72,6 +76,16 @@ pub const GCResult = struct {
             self.allocator.free(path);
         }
         self.deleted_paths.deinit(self.allocator);
+        for (self.converted_profiles.items) |path| self.allocator.free(path);
+        self.converted_profiles.deinit(self.allocator);
+    }
+
+    fn addConverted(self: *GCResult, path: []const u8) GCError!void {
+        const owned = self.allocator.dupe(u8, path) catch return GCError.OutOfMemory;
+        self.converted_profiles.append(self.allocator, owned) catch {
+            self.allocator.free(owned);
+            return GCError.OutOfMemory;
+        };
     }
 
     /// Add a path to the deleted list
@@ -204,7 +218,15 @@ fn collectGarbageAtPathsWithPackagePool(
         reachable.deinit();
     }
 
-    try collectNamedProfileReachable(ctx, profiles_dir, &reachable);
+    // Named profiles that cannot be read safely: they contribute no roots
+    // and are neither converted nor pruned (§15.3.1).
+    var skipped_profiles = std.StringHashMap(void).init(allocator);
+    defer {
+        var iter = skipped_profiles.keyIterator();
+        while (iter.next()) |key| allocator.free(key.*);
+        skipped_profiles.deinit();
+    }
+    try collectNamedProfileReachable(ctx, profiles_dir, &reachable, &skipped_profiles);
 
     // Safety check: refuse to run if no roots exist
     if (reachable.count() == 0) {
@@ -297,6 +319,7 @@ fn collectGarbageAtPathsWithPackagePool(
 
     // Step 5: Prune unkept generations
     try pruneGenerations(ctx, profiles_dir, gcroots.DEFAULT_RETENTION_COUNT, options, &result);
+    try maintainNamedProfiles(ctx, profiles_dir, gcroots.DEFAULT_RETENTION_COUNT, options, &skipped_profiles, &result);
 
     return result;
 }
@@ -567,6 +590,7 @@ fn collectNamedProfileReachable(
     ctx: *mere.Context,
     profiles_dir: []const u8,
     reachable: *std.StringHashMap(void),
+    skipped: *std.StringHashMap(void),
 ) GCError!void {
     const allocator = ctx.allocator;
     const io = path_mod.currentIo();
@@ -587,52 +611,288 @@ fn collectNamedProfileReachable(
         if (entry == null) break;
         const e = entry.?;
 
-        if (e.kind != .directory) continue;
         if (std.mem.eql(u8, e.name, "system")) continue;
+        if (e.kind != .directory) {
+            ui.emit.logFmtSeverity(ctx, .gc, .warn, "'{s}' in {s} is not a directory, so it is not a profile; skipped", .{ e.name, profiles_dir });
+            continue;
+        }
 
         const profile_dir = std.fs.path.join(allocator, &.{ profiles_dir, e.name }) catch {
             return ctx.fail(GCError.OutOfMemory, profiles_dir, "out of memory building profile path");
         };
         defer allocator.free(profile_dir);
 
-        try collectNamedProfileRealizations(ctx, profile_dir, reachable);
+        if (try collectNamedProfileRoots(ctx, profile_dir, reachable) != .rooted) {
+            const name = allocator.dupe(u8, e.name) catch return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory recording a skipped profile");
+            skipped.put(name, {}) catch {
+                allocator.free(name);
+                return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory recording a skipped profile");
+            };
+        }
     }
 }
 
-/// Root every realization a named profile holds: a single-root `root/`
-/// directory and every `gen-N` directory (§15.3.1). Named profile
-/// generations are not pruned, so each one kept on disk must keep its
-/// store objects. Symlinks among the profile's own entries are not
-/// followed: `root` may be the compatibility link to `current`, and a
-/// link where a realization is expected is never trusted.
-fn collectNamedProfileRealizations(
+/// Report a named profile that cannot be read safely, which GC then leaves
+/// alone and takes no roots from (§15.3.1). Letting it fail collection
+/// would let any user stop GC for everyone.
+fn warnSkippedProfile(ctx: *mere.Context, profile_dir: []const u8, why: []const u8) void {
+    ui.emit.logFmtSeverity(ctx, .gc, .warn, "profile {s} cannot be read safely ({s}): it is not converted or pruned, and the store objects only it uses may be removed", .{ profile_dir, why });
+}
+
+/// Report a named profile that clean could read for roots but not then
+/// convert or prune; its store objects were kept.
+fn warnUnmaintainedProfile(ctx: *mere.Context, profile_dir: []const u8, why: []const u8) void {
+    ui.emit.logFmtSeverity(ctx, .gc, .warn, "profile {s} cannot be read safely ({s}), so it is not converted or pruned", .{ profile_dir, why });
+}
+
+const NamedRoots = enum {
+    /// Its roots were added, and it may be converted and pruned.
+    rooted,
+    /// Every valid generation was added as a root, but a manifest could
+    /// not be parsed: the profile is left as it is.
+    held,
+    /// It cannot be read safely: nothing was added, and it is left as it is.
+    skipped,
+};
+
+/// Add a named profile's roots (§12): its kept set when it is converted,
+/// otherwise every generation and a real `root/` directory, read relative
+/// to the profile directory without following links.
+fn collectNamedProfileRoots(
     ctx: *mere.Context,
     profile_dir: []const u8,
     reachable: *std.StringHashMap(void),
+) GCError!NamedRoots {
+    const allocator = ctx.allocator;
+    const io = path_mod.currentIo();
+    // Only what the profile's owner controls skips it. An I/O or resource
+    // error fails the run as before, rather than letting store objects the
+    // profile still uses be collected.
+    var dir = profile_layout.openProfile(profile_dir) catch |err| switch (err) {
+        error.FileNotFound => return .rooted,
+        error.NotDir, error.SymLinkLoop => {
+            warnSkippedProfile(ctx, profile_dir, "it is a link");
+            return .skipped;
+        },
+        // Root is refused there only by something the user put in place,
+        // such as a FUSE mount on the profile directory.
+        error.AccessDenied, error.PermissionDenied => {
+            if (std.os.linux.geteuid() != 0) return ctx.fail(GCError.PermissionDenied, profile_dir, "permission denied opening profile directory");
+            warnSkippedProfile(ctx, profile_dir, "permission denied opening it");
+            return .skipped;
+        },
+        else => return ctx.fail(mapGcFsError(err), profile_dir, "failed to open profile directory"),
+    };
+    defer dir.close(io);
+    // Root is refused inside another user's profile only by what that user
+    // controls, such as a FUSE mount there, so that skips the profile too.
+    const owner = profile_layout.foreignOwner(dir) catch |err| return ctx.fail(err, profile_dir, "failed to read the profile directory's owner");
+    const user_controlled = owner != null;
+
+    const store_root = std.fs.path.join(allocator, &.{ ctx.root_path, "mere", "store" }) catch {
+        return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory building store root path");
+    };
+    defer allocator.free(store_root);
+
+    var kept = profile_layout.retention(allocator, store_root, dir, gcroots.DEFAULT_RETENTION_COUNT) catch |err| {
+        if (err == error.PermissionDenied and user_controlled) {
+            warnSkippedProfile(ctx, profile_dir, "permission denied inside it");
+            return .skipped;
+        }
+        return ctx.fail(err, profile_dir, "failed to read profile");
+    };
+    defer kept.deinit(allocator);
+
+    var found: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (found.items) |store_path| allocator.free(store_path);
+        found.deinit(allocator);
+    }
+    var outcome: NamedRoots = .rooted;
+    for (kept.rooted) |number| {
+        if (try addManifestRoots(ctx, store_root, dir, profile_dir, number, user_controlled, &found, &outcome) == .skipped) return .skipped;
+    }
+    // A manifest that could not be parsed holds the profile unpruned, so
+    // every other generation is a root too.
+    if (outcome == .held and kept.prunable) {
+        for (kept.all) |number| {
+            if (kept.keeps(number)) continue;
+            if (try addManifestRoots(ctx, store_root, dir, profile_dir, number, user_controlled, &found, &outcome) == .skipped) return .skipped;
+        }
+    }
+    if (kept.root_dir) {
+        if (try addManifestRoots(ctx, store_root, dir, profile_dir, null, user_controlled, &found, &outcome) == .skipped) return .skipped;
+    }
+    for (found.items) |store_path| try addReachable(ctx, reachable, store_path);
+    return outcome;
+}
+
+/// Add the store paths `gen-<number>`'s manifest names to `found`, or a
+/// real `root/`'s when number is null. A manifest that cannot be parsed is
+/// reported and sets `outcome` to held; an unsafe one returns skipped.
+fn addManifestRoots(
+    ctx: *mere.Context,
+    store_root: []const u8,
+    dir: std.Io.Dir,
+    profile_dir: []const u8,
+    number: ?u32,
+    user_controlled: bool,
+    found: *std.ArrayList([]const u8),
+    outcome: *NamedRoots,
+) GCError!NamedRoots {
+    const allocator = ctx.allocator;
+    const read = if (number) |n|
+        profile_layout.readGenerationManifest(allocator, store_root, dir, n)
+    else
+        profile_layout.readRootManifest(allocator, store_root, dir);
+    var manifest = read catch |err| switch (err) {
+        error.GenerationNotFound => return outcome.*,
+        error.InvalidManifest, error.ParseError, error.InvalidInput => {
+            const what = "the store objects only it uses may be removed; the profile is not pruned";
+            if (number) |n| {
+                ui.emit.logFmtSeverity(ctx, .gc, .warn, "profile {s}: the manifest of " ++ generation.GENERATION_PREFIX ++ "{d} cannot be read ({s}), so " ++ what, .{ profile_dir, n, @errorName(err) });
+            } else {
+                ui.emit.logFmtSeverity(ctx, .gc, .warn, "profile {s}: the manifest of root cannot be read ({s}), so " ++ what, .{ profile_dir, @errorName(err) });
+            }
+            outcome.* = .held;
+            return outcome.*;
+        },
+        error.UnsafeManifest => {
+            warnSkippedProfile(ctx, profile_dir, "a manifest is a link, not a regular file, oversized, or changed while read");
+            return .skipped;
+        },
+        error.PermissionDenied => {
+            if (user_controlled) {
+                warnSkippedProfile(ctx, profile_dir, "permission denied inside it");
+                return .skipped;
+            }
+            return ctx.fail(GCError.PermissionDenied, profile_dir, "permission denied reading a generation manifest");
+        },
+        error.OutOfMemory => return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory reading a generation manifest"),
+        else => return ctx.fail(GCError.FileSystem, profile_dir, "failed to read a generation manifest"),
+    };
+    defer manifest.deinit();
+    for (manifest.packages.items) |pkg| {
+        const owned = allocator.dupe(u8, pkg.store_path) catch return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory recording a store path");
+        found.append(allocator, owned) catch {
+            allocator.free(owned);
+            return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory recording a store path");
+        };
+    }
+    return outcome.*;
+}
+
+/// Convert, adopt and prune every named profile not skipped (§12 step 4,
+/// §15.3.1), relative to each profile directory and following no link, so
+/// it is safe as root in a directory a user can write. A profile that is
+/// broken or cannot be converted is reported and left as it is.
+fn maintainNamedProfiles(
+    ctx: *mere.Context,
+    profiles_dir: []const u8,
+    retention_count: u32,
+    options: GCOptions,
+    skipped: *const std.StringHashMap(void),
+    result: *GCResult,
 ) GCError!void {
     const allocator = ctx.allocator;
     const io = path_mod.currentIo();
-    var dir = std.Io.Dir.openDirAbsolute(io, profile_dir, .{ .iterate = true, .follow_symlinks = false }) catch |err| return switch (err) {
+    var profiles_handle = std.Io.Dir.openDirAbsolute(io, profiles_dir, .{ .iterate = true }) catch |err| return switch (err) {
         error.FileNotFound => {},
-        error.AccessDenied => ctx.fail(GCError.PermissionDenied, profile_dir, "permission denied opening profile directory"),
-        else => ctx.fail(GCError.FileSystem, profile_dir, "failed to open profile directory"),
+        error.AccessDenied => ctx.fail(GCError.PermissionDenied, profiles_dir, "permission denied opening profiles directory"),
+        else => ctx.fail(GCError.FileSystem, profiles_dir, "failed to open profiles directory"),
+    };
+    defer profiles_handle.close(io);
+
+    var iter = profiles_handle.iterate();
+    while (iter.next(io) catch |err| {
+        return ctx.fail(mapGcFsError(err), profiles_dir, "failed to iterate profiles directory");
+    }) |entry| {
+        if (entry.kind != .directory) continue;
+        if (std.mem.eql(u8, entry.name, "system")) continue;
+        if (skipped.contains(entry.name)) continue;
+        const profile_dir = std.fs.path.join(allocator, &.{ profiles_dir, entry.name }) catch {
+            return ctx.fail(GCError.OutOfMemory, profiles_dir, "out of memory building profile path");
+        };
+        defer allocator.free(profile_dir);
+        try maintainNamedProfile(ctx, profile_dir, retention_count, options, result);
+    }
+}
+
+fn maintainNamedProfile(
+    ctx: *mere.Context,
+    profile_dir: []const u8,
+    retention_count: u32,
+    options: GCOptions,
+    result: *GCResult,
+) GCError!void {
+    const allocator = ctx.allocator;
+    const io = path_mod.currentIo();
+    var dir = profile_layout.openProfile(profile_dir) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return warnUnmaintainedProfile(ctx, profile_dir, @errorName(err)),
     };
     defer dir.close(io);
 
-    var iter = dir.iterate();
-    while (true) {
-        const entry = iter.next(io) catch |err| {
-            return ctx.fail(mapGcFsError(err), profile_dir, "failed to iterate profile directory");
-        } orelse break;
-        if (entry.kind != .directory) continue;
-        const is_root = std.mem.eql(u8, entry.name, profile_layout.ROOT_NAME);
-        if (!is_root and profile_layout.parseGenerationName(entry.name) == null) continue;
+    const store_root = std.fs.path.join(allocator, &.{ ctx.root_path, "mere", "store" }) catch {
+        return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory building store root path");
+    };
+    defer allocator.free(store_root);
 
-        const realization_dir = std.fs.path.join(allocator, &.{ profile_dir, entry.name }) catch {
-            return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory building realization path");
+    {
+        var before = profile_layout.retention(allocator, store_root, dir, retention_count) catch |err| switch (err) {
+            error.OutOfMemory => return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory reading profile"),
+            else => return warnUnmaintainedProfile(ctx, profile_dir, @errorName(err)),
         };
-        defer allocator.free(realization_dir);
-        try collectFromRoot(ctx, realization_dir, reachable);
+        defer before.deinit(allocator);
+        if (before.broken) |why| {
+            ui.emit.logFmtSeverity(ctx, .gc, .warn, "profile {s} is broken ({s}), so it is not pruned", .{ profile_dir, why.describe() });
+            return;
+        }
+        if (before.needs_conversion and options.dry_run) {
+            try result.addConverted(profile_dir);
+            // What a conversion would leave cannot be pruned until it is made.
+            return;
+        }
+        if (!options.dry_run and (before.needs_conversion or before.needs_link)) {
+            _ = profile_layout.prepareIn(ctx, store_root, dir, profile_dir) catch |err| switch (err) {
+                error.OutOfMemory => return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory converting profile"),
+                else => {
+                    ui.emit.logFmtSeverity(ctx, .gc, .warn, "cannot convert profile {s} ({s}), so it is not pruned", .{ profile_dir, @errorName(err) });
+                    ctx.resetDiagnostics();
+                    return;
+                },
+            };
+            if (before.needs_conversion) try result.addConverted(profile_dir);
+        }
+    }
+
+    var kept = profile_layout.retention(allocator, store_root, dir, retention_count) catch |err| switch (err) {
+        error.OutOfMemory => return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory reading profile"),
+        else => return warnUnmaintainedProfile(ctx, profile_dir, @errorName(err)),
+    };
+    defer kept.deinit(allocator);
+    if (kept.prunable) {
+        for (kept.all) |number| {
+            if (kept.keeps(number)) continue;
+            const gen_path = generation.getGenerationPath(allocator, profile_dir, number) catch {
+                return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory building generation path");
+            };
+            defer allocator.free(gen_path);
+            if (!options.dry_run) {
+                profile_layout.removeGeneration(dir, number) catch |err| {
+                    ui.emit.logFmtSeverity(ctx, .gc, .warn, "cannot remove {s} ({s})", .{ gen_path, @errorName(err) });
+                    continue;
+                };
+            }
+            try result.addDeleted(gen_path);
+        }
+    }
+    if (!options.dry_run) {
+        const removed = profile_layout.removeLeftovers(allocator, dir) catch |err| {
+            ui.emit.logFmtSeverity(ctx, .gc, .warn, "cannot remove what interrupted work left in profile {s} ({s})", .{ profile_dir, @errorName(err) });
+            return;
+        };
+        if (removed > 0) ctx.debug("removed {d} leftover entr{s} from {s}", .{ removed, if (removed == 1) @as([]const u8, "y") else "ies", profile_dir });
     }
 }
 
@@ -809,6 +1069,7 @@ fn collectFromRoot(
                 error.ProfilesNotFound,
                 error.NoCurrentGeneration,
                 error.NoPreviousGeneration,
+                error.UnsafeManifest,
                 => ctx.fail(GCError.FileSystem, root_target, "failed to read generation manifest"),
             };
         };
@@ -1236,6 +1497,268 @@ test "collectGarbage keeps every generation of a generational named profile" {
 
     try std.testing.expectEqual(@as(usize, 1), gc_result.deleted_paths.items.len);
     try std.testing.expect(std.mem.endsWith(u8, gc_result.deleted_paths.items[0], "-old-0.1"));
+}
+
+/// A store and named profiles for the tests of how clean treats them.
+const NamedGcFixture = struct {
+    env: *@import("test_helpers.zig").TestEnv,
+    gc_roots_dir: []u8,
+    store_dir: []u8,
+    profiles_dir: []u8,
+
+    const io_fn = path_mod.currentIo;
+
+    fn init() !NamedGcFixture {
+        const th = @import("test_helpers.zig");
+        const env = try th.createTestEnv();
+        const a = env.ctx.allocator;
+        const gc_roots_dir = try std.fs.path.join(a, &.{ env.path, "mere", "gc-roots" });
+        const store_dir = try std.fs.path.join(a, &.{ env.path, "mere", "store" });
+        const profiles_dir = try std.fs.path.join(a, &.{ env.path, "mere", "profiles" });
+        try path_mod.ensureDirExists(gc_roots_dir);
+        try path_mod.ensureDirExists(store_dir);
+        try path_mod.ensureDirExists(profiles_dir);
+        return .{ .env = env, .gc_roots_dir = gc_roots_dir, .store_dir = store_dir, .profiles_dir = profiles_dir };
+    }
+
+    fn deinit(self: *NamedGcFixture) void {
+        const a = self.env.ctx.allocator;
+        a.free(self.gc_roots_dir);
+        a.free(self.store_dir);
+        a.free(self.profiles_dir);
+        self.env.cleanup();
+        std.testing.allocator.destroy(self.env);
+    }
+
+    /// The store object named `name`, created. Caller frees.
+    fn object(self: *NamedGcFixture, name: []const u8) ![]u8 {
+        const a = self.env.ctx.allocator;
+        var hash: [64]u8 = undefined;
+        @memset(&hash, '0');
+        @memcpy(hash[0..@min(name.len, 8)], name[0..@min(name.len, 8)]);
+        for (hash[0..@min(name.len, 8)]) |*c| {
+            if (!std.ascii.isHex(c.*)) c.* = 'a';
+        }
+        const store_path = try a.print("{s}/{s}-{s}-1.0", .{ self.store_dir, hash, name });
+        try path_mod.ensureDirExists(store_path);
+        return store_path;
+    }
+
+    /// Write a realization of profile `profile` named `entry` holding the
+    /// object `pkg`; generation null writes the single-root form.
+    fn realization(self: *NamedGcFixture, profile_name: []const u8, entry: []const u8, number: ?u32, pkg: []const u8) !void {
+        const a = self.env.ctx.allocator;
+        const store_path = try self.object(pkg);
+        defer a.free(store_path);
+        const dir = try std.fs.path.join(a, &.{ self.profiles_dir, profile_name, entry });
+        defer a.free(dir);
+        try path_mod.ensureDirExists(dir);
+        var manifest = if (number) |n| generation.GenerationManifest.init(a, n) else generation.GenerationManifest.initRoot(a);
+        defer manifest.deinit();
+        const base = std.fs.path.basename(store_path);
+        try manifest.addPackage(pkg, "1.0", 1, "x86_64", store_path, base[0..64]);
+        try generation.writeManifest(&self.env.ctx, dir, &manifest);
+    }
+
+    fn profile(self: *NamedGcFixture, name: []const u8) !std.Io.Dir {
+        const a = self.env.ctx.allocator;
+        const dir = try std.fs.path.join(a, &.{ self.profiles_dir, name });
+        defer a.free(dir);
+        try path_mod.ensureDirExists(dir);
+        return std.Io.Dir.openDirAbsolute(io_fn(), dir, .{});
+    }
+
+    fn run(self: *NamedGcFixture, dry_run: bool) !GCResult {
+        return collectGarbageAtPaths(&self.env.ctx, self.gc_roots_dir, self.store_dir, self.profiles_dir, .{ .dry_run = dry_run });
+    }
+
+    fn exists(self: *NamedGcFixture, sub: []const u8) bool {
+        const a = self.env.ctx.allocator;
+        const full = std.fs.path.join(a, &.{ self.profiles_dir, sub }) catch return false;
+        defer a.free(full);
+        _ = std.Io.Dir.cwd().statFile(io_fn(), full, .{ .follow_symlinks = false }) catch return false;
+        return true;
+    }
+};
+
+fn deletedEndsWith(result: GCResult, suffix: []const u8) bool {
+    for (result.deleted_paths.items) |p| {
+        if (std.mem.endsWith(u8, p, suffix)) return true;
+    }
+    return false;
+}
+
+test "collectGarbage prunes a named profile's generations outside its kept set" {
+    var f = try NamedGcFixture.init();
+    defer f.deinit();
+    const io = path_mod.currentIo();
+    try f.realization("dev", "gen-1", 1, "one");
+    try f.realization("dev", "gen-2", 2, "two");
+    try f.realization("dev", "gen-3", 3, "three");
+    try f.realization("dev", "gen-4", 4, "four");
+    var dir = try f.profile("dev");
+    defer dir.close(io);
+    try dir.symLink(io, "gen-3", "current", .{});
+    try dir.symLink(io, "current", "root", .{});
+    try dir.writeFile(io, .{ .sub_path = "gen-1/.keep", .data = "" });
+    // Leftovers of interrupted work.
+    try dir.createDirPath(io, "gen-5.staging");
+    try dir.createDirPath(io, ".root-new-0123");
+    try dir.symLink(io, "gen-4", ".current.mere-tmp-0011223344556677", .{});
+
+    var result = try f.run(false);
+    defer result.deinit();
+
+    // Kept: gen-3 (current), gen-3 and gen-4 (the last two), gen-1 (.keep).
+    try std.testing.expect(deletedEndsWith(result, "/dev/gen-2"));
+    try std.testing.expect(deletedEndsWith(result, "-two-1.0"));
+    try std.testing.expect(!deletedEndsWith(result, "-one-1.0"));
+    try std.testing.expect(!deletedEndsWith(result, "-three-1.0"));
+    try std.testing.expect(!deletedEndsWith(result, "-four-1.0"));
+    try std.testing.expect(!f.exists("dev/gen-2"));
+    try std.testing.expect(f.exists("dev/gen-1"));
+    try std.testing.expect(f.exists("dev/gen-4"));
+    try std.testing.expect(!f.exists("dev/gen-5.staging"));
+    try std.testing.expect(!f.exists("dev/.root-new-0123"));
+    try std.testing.expect(!f.exists("dev/.current.mere-tmp-0011223344556677"));
+    try std.testing.expectEqual(@as(usize, 0), result.converted_profiles.items.len);
+}
+
+test "collectGarbage converts a single-root named profile, and only reports it under dry run" {
+    var f = try NamedGcFixture.init();
+    defer f.deinit();
+    const io = path_mod.currentIo();
+    try f.realization("dev", "root", null, "tool");
+    var dir = try f.profile("dev");
+    defer dir.close(io);
+
+    {
+        var result = try f.run(true);
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), result.converted_profiles.items.len);
+        try std.testing.expect(std.mem.endsWith(u8, result.converted_profiles.items[0], "/dev"));
+        try std.testing.expect(!deletedEndsWith(result, "-tool-1.0"));
+        try std.testing.expect(!f.exists("dev/current"));
+    }
+
+    var result = try f.run(false);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.converted_profiles.items.len);
+    try std.testing.expect(!deletedEndsWith(result, "-tool-1.0"));
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("gen-1", buf[0..try dir.readLink(io, "current", &buf)]);
+    try std.testing.expectEqualStrings("current", buf[0..try dir.readLink(io, "root", &buf)]);
+
+    // Converted, it needs nothing more.
+    var again = try f.run(false);
+    defer again.deinit();
+    try std.testing.expectEqual(@as(usize, 0), again.converted_profiles.items.len);
+}
+
+test "collectGarbage skips a named profile it cannot read safely and goes on" {
+    var f = try NamedGcFixture.init();
+    defer f.deinit();
+    const io = path_mod.currentIo();
+    try f.realization("good", "gen-1", 1, "good");
+    var good = try f.profile("good");
+    defer good.close(io);
+    try good.symLink(io, "gen-1", "current", .{});
+
+    // A manifest that is a link to one elsewhere is not followed.
+    try f.realization("elsewhere", "gen-1", 1, "linked");
+    try f.realization("bad", "gen-1", 1, "bad");
+    try f.realization("bad", "gen-2", 2, "bad2");
+    try f.realization("bad", "gen-3", 3, "bad3");
+    var bad = try f.profile("bad");
+    defer bad.close(io);
+    try bad.deleteFile(io, "gen-3/profile.kdl");
+    const linked = try std.fs.path.join(f.env.ctx.allocator, &.{ f.profiles_dir, "elsewhere", "gen-1", "profile.kdl" });
+    defer f.env.ctx.allocator.free(linked);
+    try bad.symLink(io, linked, "gen-3/profile.kdl", .{});
+    try bad.symLink(io, "gen-3", "current", .{});
+    // Not a directory, so not a profile.
+    var profiles = try std.Io.Dir.openDirAbsolute(io, f.profiles_dir, .{});
+    defer profiles.close(io);
+    try profiles.writeFile(io, .{ .sub_path = "stray", .data = "" });
+
+    var result = try f.run(false);
+    defer result.deinit();
+    try std.testing.expect(!deletedEndsWith(result, "-good-1.0"));
+    // The skipped profile roots nothing and is left as it is.
+    try std.testing.expect(deletedEndsWith(result, "-bad-1.0"));
+    try std.testing.expect(f.exists("bad/gen-1"));
+    try std.testing.expect(f.exists("bad/gen-3/profile.kdl"));
+    try std.testing.expect(!f.exists("bad/root"));
+}
+
+test "collectGarbage adopts an older release's root beside current and creates a missing link" {
+    var f = try NamedGcFixture.init();
+    defer f.deinit();
+    const io = path_mod.currentIo();
+    try f.realization("dev", "gen-1", 1, "one");
+    try f.realization("dev", "root", null, "older");
+    try f.realization("plain", "gen-1", 1, "plain");
+    var dir = try f.profile("dev");
+    defer dir.close(io);
+    try dir.symLink(io, "gen-1", "current", .{});
+    var plain = try f.profile("plain");
+    defer plain.close(io);
+    try plain.symLink(io, "gen-1", "current", .{});
+
+    var result = try f.run(false);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), result.converted_profiles.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, result.converted_profiles.items[0], "/dev"));
+    try std.testing.expect(!deletedEndsWith(result, "-older-1.0"));
+    try std.testing.expect(!deletedEndsWith(result, "-one-1.0"));
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("gen-2", buf[0..try dir.readLink(io, "current", &buf)]);
+    try std.testing.expectEqualStrings("current", buf[0..try dir.readLink(io, "root", &buf)]);
+    try std.testing.expect(!f.exists("dev/.adopting"));
+    // A converted profile only lacking its link gets it, and is not
+    // reported as converted.
+    try std.testing.expectEqualStrings("current", buf[0..try plain.readLink(io, "root", &buf)]);
+}
+
+test "collectGarbage holds a named profile with an unparsable kept manifest unpruned" {
+    var f = try NamedGcFixture.init();
+    defer f.deinit();
+    const io = path_mod.currentIo();
+    try f.realization("dev", "gen-1", 1, "one");
+    try f.realization("dev", "gen-2", 2, "two");
+    try f.realization("dev", "gen-3", 3, "three");
+    var dir = try f.profile("dev");
+    defer dir.close(io);
+    try dir.symLink(io, "gen-3", "current", .{});
+    try dir.symLink(io, "current", "root", .{});
+    try dir.writeFile(io, .{ .sub_path = "gen-3/profile.kdl", .data = "not a manifest {" });
+
+    var result = try f.run(false);
+    defer result.deinit();
+    // gen-1 is outside the kept set but stays, and so do its objects.
+    try std.testing.expect(f.exists("dev/gen-1"));
+    try std.testing.expect(!deletedEndsWith(result, "-one-1.0"));
+    try std.testing.expect(!deletedEndsWith(result, "-two-1.0"));
+    // What only the unreadable manifest named is not protected.
+    try std.testing.expect(deletedEndsWith(result, "-three-1.0"));
+}
+
+test "collectGarbage leaves a broken named profile unpruned and keeps what it uses" {
+    var f = try NamedGcFixture.init();
+    defer f.deinit();
+    const io = path_mod.currentIo();
+    try f.realization("dev", "gen-1", 1, "one");
+    try f.realization("dev", "gen-2", 2, "two");
+    try f.realization("dev", "gen-3", 3, "three");
+    var dir = try f.profile("dev");
+    defer dir.close(io);
+    try dir.symLink(io, "elsewhere", "current", .{});
+
+    var result = try f.run(false);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 0), result.deleted_paths.items.len);
+    try std.testing.expect(f.exists("dev/gen-1"));
+    try std.testing.expectEqual(@as(usize, 0), result.converted_profiles.items.len);
 }
 
 // Spec #12: GC deletes unreachable store paths

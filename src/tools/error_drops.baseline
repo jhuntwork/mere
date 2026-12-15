@@ -39,7 +39,7 @@
 11 performance_baseline.zig
 3 pin.zig
 2 profile.zig
-8 publish.zig
+7 publish.zig
 5 release.zig
 13 repo_history.zig
 1 repo_snapshot.zig
