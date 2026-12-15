@@ -10,14 +10,25 @@
 // The profile's own entries (`current`, `root`, `gen-N`) are examined
 // without following symbolic links: a profile directory can be written by
 // its user, and a link where a directory is expected is never trusted.
+//
+// Before a change, `prepareForChange` brings a profile to the generational
+// layout: it finishes or performs adoption, converts, publishes `current`
+// and creates the compatibility link, so the change then only adds a
+// generation and moves `current`.
 
 const std = @import("std");
 const generation = @import("generation.zig");
 const path = @import("path.zig");
+const publish = @import("publish.zig");
 const Context = @import("mere.zig").Context;
 const errors = @import("errors.zig");
 
 pub const ROOT_NAME = "root";
+/// Records an adoption in progress: a link to the generation a `root/`
+/// directory beside `current` is being renamed to (§15.3.1).
+pub const ADOPTING_NAME = ".adopting";
+/// The compatibility link's target: `root -> current`.
+const COMPAT_TARGET = generation.CURRENT_SYMLINK;
 
 const Std = errors.StandardErrors;
 pub const Error = Std.OutOfMemory || Std.FileSystem || Std.PermissionDenied;
@@ -185,6 +196,197 @@ pub fn resolveUnlocked(allocator: std.mem.Allocator, store_root: []const u8, pro
 
     // Rule 5: generations that no rule selects.
     return .{ .broken = .lost_current };
+}
+
+pub const Prepared = struct {
+    /// The generation `current` names afterwards; null when nothing is
+    /// installed.
+    current: ?u32,
+    /// Whether an older release's change was adopted, so the active
+    /// realization is not the one the caller read before preparing.
+    adopted: bool,
+};
+
+pub const PrepareError = Error || error{InvalidInput};
+
+/// Bring a named profile to the generational layout before a change
+/// (§15.3.1). In order: finish an interrupted adoption; adopt a `root/`
+/// directory found beside `current`; convert a profile found by rule 2, 3
+/// or 4, renaming `root/` to the next generation and publishing `current`;
+/// and create the compatibility link `root -> current`. Each step is
+/// durable before the next, so an interruption leaves a state the rules
+/// read correctly and the next preparation completes. A broken profile is
+/// refused. The caller holds the store lock.
+pub fn prepareForChange(ctx: *Context, store_root: []const u8, profile_dir: []const u8) PrepareError!Prepared {
+    const io = path.currentIo();
+    var dir = std.Io.Dir.openDirAbsolute(io, profile_dir, .{ .follow_symlinks = false }) catch |err| return switch (err) {
+        error.FileNotFound => .{ .current = null, .adopted = false },
+        else => ctx.fail(mapFsError(err), profile_dir, "failed to open profile directory"),
+    };
+    defer dir.close(io);
+
+    const adopted = try finishAdoption(ctx, dir, profile_dir);
+
+    const active = resolveUnlocked(ctx.allocator, store_root, profile_dir) catch |err|
+        return ctx.fail(err, profile_dir, "failed to read profile layout");
+    const current: u32 = switch (active) {
+        .none => return .{ .current = null, .adopted = adopted },
+        .broken => |why| return ctx.failFmt(error.InvalidInput, profile_dir, "profile is broken: {s}", .{why.describe()}),
+        .realization => |r| switch (r.rule) {
+            .current => r.generation.?,
+            .single_root => try renameRootToNextGeneration(ctx, profile_dir),
+            .interrupted_conversion, .only_generation => r.generation.?,
+        },
+    };
+    if (active.realization.rule != .current) try publishCurrent(ctx, dir, profile_dir, current);
+
+    if (try entryKind(dir, ROOT_NAME) == .directory) {
+        // Only an older release changing a converted profile leaves a
+        // real root/ beside `current`: adopt it as the newest generation.
+        return .{ .current = try adopt(ctx, dir, profile_dir), .adopted = true };
+    }
+    try ensureCompatLink(ctx, dir, profile_dir);
+    return .{ .current = current, .adopted = adopted };
+}
+
+/// Point `current` at `gen-<number>`, durably.
+pub fn publishCurrent(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8, number: u32) PrepareError!void {
+    const name = ctx.allocator.print(generation.GENERATION_PREFIX ++ "{d}", .{number}) catch return error.OutOfMemory;
+    defer ctx.allocator.free(name);
+    publish.replaceSymlink(dir, name, generation.CURRENT_SYMLINK, .{}) catch |err| {
+        if (err == error.PublishedNotDurable) {
+            return ctx.failFmt(error.FileSystem, profile_dir, "current points at {s}, but the change could not be made durable; rerun to make it so", .{name});
+        }
+        return ctx.failFmt(mapPublishError(err), profile_dir, "failed to point current at {s}: {s}", .{ name, @errorName(err) });
+    };
+}
+
+/// Whether `current` names `gen-<number>`, as far as can be read.
+fn currentNames(dir: std.Io.Dir, number: u32) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = dir.readLink(path.currentIo(), generation.CURRENT_SYMLINK, &buf) catch return false;
+    return parseGenerationName(buf[0..len]) == number;
+}
+
+/// Whether `current` may name `gen-<number>`: true when it does, and when
+/// it cannot be read, so a caller deciding whether a generation was
+/// published never removes one that is.
+pub fn currentMayName(dir: std.Io.Dir, number: u32) bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = dir.readLink(path.currentIo(), generation.CURRENT_SYMLINK, &buf) catch |err| return err != error.FileNotFound;
+    return parseGenerationName(buf[0..len]) == number;
+}
+
+/// Create `root -> current` unless it is already there. A real `root/`
+/// directory is left for adoption; any other entry named `root` is
+/// replaced.
+pub fn ensureCompatLink(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) PrepareError!void {
+    const io = path.currentIo();
+    if (try entryKind(dir, ROOT_NAME)) |kind| switch (kind) {
+        .directory => return,
+        .sym_link => {
+            var buf: [std.fs.max_path_bytes]u8 = undefined;
+            const len = dir.readLink(io, ROOT_NAME, &buf) catch |err|
+                return ctx.fail(mapFsError(err), profile_dir, "failed to read the root compatibility link");
+            if (std.mem.eql(u8, buf[0..len], COMPAT_TARGET)) return;
+        },
+        else => {},
+    };
+    publish.replaceSymlink(dir, COMPAT_TARGET, ROOT_NAME, .{}) catch |err|
+        return ctx.failFmt(mapPublishError(err), profile_dir, "failed to create the root compatibility link: {s}", .{@errorName(err)});
+}
+
+/// Rename `root/` to the next generation, refusing to replace one, and
+/// return its number. The rename keeps the directory's owner.
+fn renameRootToNextGeneration(ctx: *Context, profile_dir: []const u8) PrepareError!u32 {
+    const number = generation.getNextGenerationNumber(profile_dir) catch |err|
+        return ctx.fail(mapGenerationError(err), profile_dir, "failed to scan profile directory for generations");
+    try renameRootTo(ctx, profile_dir, number);
+    return number;
+}
+
+fn renameRootTo(ctx: *Context, profile_dir: []const u8, number: u32) PrepareError!void {
+    const a = ctx.allocator;
+    const root_path = std.fs.path.join(a, &.{ profile_dir, ROOT_NAME }) catch return error.OutOfMemory;
+    defer a.free(root_path);
+    const gen_path = a.print("{s}/" ++ generation.GENERATION_PREFIX ++ "{d}", .{ profile_dir, number }) catch return error.OutOfMemory;
+    defer a.free(gen_path);
+    const outcome = publish.publishDirectory(a, root_path, gen_path, .{ .mode = .no_replace }) catch |err|
+        return ctx.failFmt(mapPublishError(err), root_path, "failed to rename the profile root to a generation: {s}", .{@errorName(err)});
+    if (outcome == .exists) return ctx.fail(error.FileSystem, gen_path, "a generation of that number already exists");
+}
+
+/// Adopt a real `root/` directory beside `current`, recording the intent
+/// first so an interruption is finished by finishAdoption. Returns the
+/// adopted generation, now current.
+fn adopt(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) PrepareError!u32 {
+    const number = generation.getNextGenerationNumber(profile_dir) catch |err|
+        return ctx.fail(mapGenerationError(err), profile_dir, "failed to scan profile directory for generations");
+    const name = ctx.allocator.print(generation.GENERATION_PREFIX ++ "{d}", .{number}) catch return error.OutOfMemory;
+    defer ctx.allocator.free(name);
+    // A stale record would already have been finished or removed.
+    publish.replaceSymlink(dir, name, ADOPTING_NAME, .{}) catch |err|
+        return ctx.failFmt(mapPublishError(err), profile_dir, "failed to record the adoption: {s}", .{@errorName(err)});
+    try renameRootTo(ctx, profile_dir, number);
+    try publishCurrent(ctx, dir, profile_dir, number);
+    try removeAdoptionRecord(ctx, dir, profile_dir);
+    try ensureCompatLink(ctx, dir, profile_dir);
+    return number;
+}
+
+/// Finish an adoption an interruption left recorded in `.adopting`.
+/// Returns whether `current` was moved.
+fn finishAdoption(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) PrepareError!bool {
+    const io = path.currentIo();
+    const kind = try entryKind(dir, ADOPTING_NAME) orelse return false;
+    if (kind != .sym_link) return ctx.fail(error.InvalidInput, profile_dir, "profile is broken: its '.adopting' is not a link to a generation");
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = dir.readLink(io, ADOPTING_NAME, &buf) catch |err|
+        return ctx.fail(mapFsError(err), profile_dir, "failed to read the adoption record");
+    const number = parseGenerationName(buf[0..len]) orelse
+        return ctx.fail(error.InvalidInput, profile_dir, "profile is broken: its '.adopting' is not a link to a generation");
+
+    var moved = false;
+    if (try entryKind(dir, buf[0..len]) == .directory) {
+        // An earlier attempt may have switched `current` already and only
+        // failed to remove the record.
+        if (!currentNames(dir, number)) {
+            try publishCurrent(ctx, dir, profile_dir, number);
+            moved = true;
+        }
+    } else if (try entryKind(dir, ROOT_NAME) == .directory) {
+        try renameRootTo(ctx, profile_dir, number);
+        try publishCurrent(ctx, dir, profile_dir, number);
+        moved = true;
+    }
+    try removeAdoptionRecord(ctx, dir, profile_dir);
+    return moved;
+}
+
+fn removeAdoptionRecord(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) PrepareError!void {
+    dir.deleteFile(path.currentIo(), ADOPTING_NAME) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return ctx.fail(mapFsError(err), profile_dir, "failed to remove the adoption record"),
+    };
+    // A record that reappeared after power loss would move `current` back.
+    publish.syncDir(dir) catch |err|
+        return ctx.failFmt(mapPublishError(err), profile_dir, "failed to persist the end of an adoption: {s}", .{@errorName(err)});
+}
+
+fn mapPublishError(err: publish.Error) Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.AccessDenied => error.PermissionDenied,
+        else => error.FileSystem,
+    };
+}
+
+fn mapGenerationError(err: generation.GenerationError) Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.PermissionDenied => error.PermissionDenied,
+        else => error.FileSystem,
+    };
 }
 
 /// The kind of the entry `name` in `dir`, not following a symlink, or null
