@@ -265,9 +265,18 @@ pub fn copyFile(source_path: []const u8, dir: std.Io.Dir, name: []const u8, opti
 // Symlinks and pointers
 // ---------------------------------------------------------------------------
 
+/// An owner to give a created entry, for an entry created in a directory
+/// that belongs to another user.
+pub const Owner = struct {
+    uid: linux.uid_t,
+    gid: linux.gid_t,
+};
+
 pub const SymlinkOptions = struct {
     guarantee: Guarantee = .durable,
     checkpoints: Checkpoints = .symlink,
+    /// Give the link this owner before it becomes visible.
+    owner: ?Owner = null,
 };
 
 /// Point `dir/name` at `target`, replacing any existing entry of that name
@@ -279,16 +288,18 @@ pub fn replaceSymlink(dir: std.Io.Dir, target: []const u8, name: []const u8, opt
     const temp = formatTempName(&temp_buf, name);
 
     dir.symLink(io, target, temp, .{}) catch |err| return mapError(err);
-
-    fault_injection.hit(options.checkpoints.before) catch {
-        dir.deleteFile(io, temp) catch {};
-        return error.InjectedFailure;
-    };
-    renameEntry(dir, temp, name, .{}) catch |err| {
+    moveTempLink(dir, temp, name, options) catch |err| {
         dir.deleteFile(io, temp) catch {};
         return err;
     };
     _ = try finishPublication(dir, .published, options.checkpoints, options.guarantee);
+}
+
+/// Give the temporary link its owner and rename it into place.
+fn moveTempLink(dir: std.Io.Dir, temp: []const u8, name: []const u8, options: SymlinkOptions) Error!void {
+    if (options.owner) |owner| try chownEntry(dir, temp, owner);
+    try fault_injection.hit(options.checkpoints.before);
+    try renameEntry(dir, temp, name, .{});
 }
 
 /// Create `dir/name` -> `target` unless `name` already exists. symlink(2)
@@ -375,6 +386,29 @@ pub fn publishDirectory(
         syncDir(source_dir) catch return error.PublishedNotDurable;
     }
     return outcome;
+}
+
+pub const RenameOptions = struct {
+    guarantee: Guarantee = .durable,
+    checkpoints: Checkpoints = .directory,
+};
+
+/// Rename `old_name` to `new_name` within `dir` unless `new_name` exists,
+/// acting only on the open directory and never following a link. For an
+/// entry that is already durable under its old name: its contents are not
+/// synced again. The rename keeps the entry's owner.
+pub fn renameWithin(dir: std.Io.Dir, old_name: []const u8, new_name: []const u8, options: RenameOptions) Error!Outcome {
+    try validateName(old_name);
+    try validateName(new_name);
+    try fault_injection.hit(options.checkpoints.before);
+    const outcome: Outcome = if (try renameDirNoReplace(dir, old_name, dir, new_name)) .published else .exists;
+    return finishPublication(dir, outcome, options.checkpoints, options.guarantee);
+}
+
+/// Whether `name` is a temporary name this module creates, which only an
+/// interrupted publication leaves behind.
+pub fn isTempName(name: []const u8) bool {
+    return name.len > 1 and name[0] == '.' and std.mem.indexOf(u8, name, temp_marker) != null;
 }
 
 // ---------------------------------------------------------------------------
@@ -659,6 +693,35 @@ fn formatTempName(buf: *[name_max]u8, name: []const u8) []const u8 {
     const hex = std.fmt.bytesToHex(random_bytes, .lower);
     const prefix = name[0..@min(name.len, temp_prefix_max)];
     return std.mem.print(buf, ".{s}" ++ temp_marker ++ "{s}", .{ prefix, hex }) catch unreachable;
+}
+
+/// Give the link this process just created as `name` its owner. The
+/// directory may be writable by another user, who could put something else
+/// under the name meanwhile, so the entry is opened without following it
+/// and changed through that descriptor only if it is still a link owned by
+/// this process: never another inode reached by name.
+fn chownEntry(dir: std.Io.Dir, name: []const u8, owner: Owner) Error!void {
+    const z = NameZ.init(name);
+    const rc = linux.openat(dir.handle, z.ptr(), .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        else => |e| return errnoError(e),
+    }
+    const fd: linux.fd_t = @intCast(rc);
+    defer _ = linux.close(fd);
+
+    var stx: linux.Statx = undefined;
+    const flags: u32 = linux.AT.EMPTY_PATH | linux.AT.SYMLINK_NOFOLLOW;
+    switch (linux.errno(linux.statx(fd, "", @bitCast(flags), .{ .TYPE = true, .UID = true }, &stx))) {
+        .SUCCESS => {},
+        else => |e| return errnoError(e),
+    }
+    if (!stx.mask.TYPE or !stx.mask.UID) return error.InvalidInput;
+    if (stx.mode & linux.S.IFMT != linux.S.IFLNK or stx.uid != linux.geteuid()) return error.InvalidInput;
+    switch (linux.errno(linux.fchownat(fd, "", owner.uid, owner.gid, linux.AT.EMPTY_PATH))) {
+        .SUCCESS => {},
+        else => |e| return errnoError(e),
+    }
 }
 
 fn renameEntry(dir: std.Io.Dir, old_name: []const u8, new_name: []const u8, flags: linux.RENAME) Error!void {
@@ -1127,6 +1190,16 @@ test "publishDirectory exchange swaps the staged and live trees" {
     try testing.expectEqual(Outcome.published, try publishDirectory(testing.allocator, staged, live, .{ .mode = .exchange }));
     try expectTreeMarker(live, "new");
     try expectTreeMarker(staged, "old");
+}
+
+test "symlink publication gives the link an owner through its own descriptor" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Only root can give a link away; any process can name itself.
+    const owner: Owner = .{ .uid = linux.geteuid(), .gid = linux.getegid() };
+    try replaceSymlink(tmp.dir, "gen-1", "current", .{ .owner = owner });
+    try expectLinkTarget(tmp.dir, "current", "gen-1");
+    try expectNoTempEntries(tmp.dir);
 }
 
 test "directory publication: fault before rename publishes nothing" {

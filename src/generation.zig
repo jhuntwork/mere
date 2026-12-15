@@ -15,6 +15,9 @@ pub const GenerationError = Std.OutOfMemory || Std.FileSystem || Std.PermissionD
     ProfilesNotFound,
     NoCurrentGeneration,
     NoPreviousGeneration,
+    /// The manifest entry is a link, not a regular file, oversized, or
+    /// changed while it was read: refused before or instead of parsing.
+    UnsafeManifest,
 };
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 2;
@@ -1161,13 +1164,83 @@ pub fn readManifest(allocator: std.mem.Allocator, store_root: []const u8, genera
         };
     };
     defer file.close(io);
+    return readManifestFile(allocator, store_root, file);
+}
 
+/// Read the manifest of the generation open as `generation_dir`, relative to
+/// it: a link named `profile.kdl` is not followed, and anything but a
+/// regular file of at most 16 MiB is refused as UnsafeManifest before it is
+/// opened for reading, so nothing can block or have side effects. For a directory that another user may write (§15.3.1).
+pub fn readManifestAt(allocator: std.mem.Allocator, store_root: []const u8, generation_dir: std.Io.Dir) GenerationError!GenerationManifest {
+    const linux = std.os.linux;
+    // An O_PATH open has no effect on what it opens, whatever its type: a
+    // FIFO, socket or device is refused by type before it is opened for
+    // reading.
+    const path_rc = linux.openat(generation_dir.handle, MANIFEST_FILENAME, .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    switch (linux.errno(path_rc)) {
+        .SUCCESS => {},
+        .NOENT => return GenerationError.GenerationNotFound,
+        .ACCES, .PERM => return GenerationError.PermissionDenied,
+        .NOMEM => return GenerationError.OutOfMemory,
+        else => return GenerationError.FileSystem,
+    }
+    const path_fd: linux.fd_t = @intCast(path_rc);
+    defer _ = linux.close(path_fd);
+    const expected = try statFd(path_fd);
+    if (expected.mode & linux.S.IFMT != linux.S.IFREG) return GenerationError.UnsafeManifest;
+
+    const rc = linux.openat(generation_dir.handle, MANIFEST_FILENAME, .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+        .CLOEXEC = true,
+        .NOCTTY = true,
+    }, 0);
+    switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        // Replaced since the first open.
+        .NOENT, .LOOP, .NXIO => return GenerationError.UnsafeManifest,
+        .ACCES, .PERM => return GenerationError.PermissionDenied,
+        .NOMEM => return GenerationError.OutOfMemory,
+        else => return GenerationError.FileSystem,
+    }
+    const io = path_mod.currentIo();
+    var file: std.Io.File = .{ .handle = @intCast(rc), .flags = .{ .nonblocking = true } };
+    defer file.close(io);
+    const opened = try statFd(file.handle);
+    if (opened.dev_major != expected.dev_major or opened.dev_minor != expected.dev_minor or opened.ino != expected.ino) {
+        return GenerationError.UnsafeManifest;
+    }
+    return readManifestFile(allocator, store_root, file);
+}
+
+fn statFd(fd: std.os.linux.fd_t) GenerationError!std.os.linux.Statx {
+    const linux = std.os.linux;
+    var stx: linux.Statx = undefined;
+    const flags: u32 = linux.AT.EMPTY_PATH | linux.AT.SYMLINK_NOFOLLOW;
+    switch (linux.errno(linux.statx(fd, "", @bitCast(flags), .{ .TYPE = true, .INO = true }, &stx))) {
+        .SUCCESS => {},
+        .NOMEM => return GenerationError.OutOfMemory,
+        else => return GenerationError.FileSystem,
+    }
+    if (!stx.mask.TYPE or !stx.mask.INO) return GenerationError.FileSystem;
+    return stx;
+}
+
+const max_manifest_bytes = 16 * 1024 * 1024;
+
+fn readManifestFile(allocator: std.mem.Allocator, store_root: []const u8, file: std.Io.File) GenerationError!GenerationManifest {
+    const io = path_mod.currentIo();
     const stat = file.stat(io) catch |err| {
         return switch (err) {
             error.AccessDenied => GenerationError.PermissionDenied,
             else => GenerationError.FileSystem,
         };
     };
+    if (stat.kind != .file) return GenerationError.UnsafeManifest;
+    // A manifest lists packages; anything this large is not one, and
+    // reading it whole would let whoever wrote it exhaust memory.
+    if (stat.size > max_manifest_bytes) return GenerationError.UnsafeManifest;
 
     if (stat.size == 0) {
         return GenerationError.InvalidManifest;
@@ -1185,8 +1258,9 @@ pub fn readManifest(allocator: std.mem.Allocator, store_root: []const u8, genera
         };
     };
 
+    // The file changed size while it was read.
     if (bytes_read != stat.size) {
-        return GenerationError.FileSystem;
+        return GenerationError.UnsafeManifest;
     }
 
     return GenerationManifest.parse(allocator, store_root, buffer);
@@ -1204,6 +1278,41 @@ fn writeMetadataFileAtomically(destination: []const u8, content: []const u8) Gen
     var parent = publish.openParent(destination) catch |err| return mapPublicationError(err);
     defer parent.close();
     _ = publish.replaceFile(parent.dir, parent.name, content, .{ .guarantee = .durable }) catch |err| return mapPublicationError(err);
+}
+
+test "readManifestAt refuses a link, FIFO, socket or oversized file without following or blocking" {
+    const linux = std.os.linux;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = path_mod.currentIo();
+    try tmp.dir.createDirPath(io, "link");
+    try tmp.dir.createDirPath(io, "fifo");
+    try tmp.dir.writeFile(io, .{ .sub_path = "real.kdl", .data = "profile {}" });
+    try tmp.dir.symLink(io, "../real.kdl", "link/" ++ MANIFEST_FILENAME, .{});
+    var fifo_dir = try tmp.dir.openDir(io, "fifo", .{});
+    defer fifo_dir.close(io);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(fifo_dir.handle, MANIFEST_FILENAME, linux.S.IFIFO | 0o600, 0)));
+    var link_dir = try tmp.dir.openDir(io, "link", .{});
+    defer link_dir.close(io);
+
+    try std.testing.expectError(GenerationError.UnsafeManifest, readManifestAt(std.testing.allocator, "/mere/store", link_dir));
+    try std.testing.expectError(GenerationError.UnsafeManifest, readManifestAt(std.testing.allocator, "/mere/store", fifo_dir));
+
+    // A socket fails an O_RDONLY open with ENXIO; it is refused by type.
+    try tmp.dir.createDirPath(io, "socket");
+    var socket_dir = try tmp.dir.openDir(io, "socket", .{});
+    defer socket_dir.close(io);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(socket_dir.handle, MANIFEST_FILENAME, linux.S.IFSOCK | 0o600, 0)));
+    try std.testing.expectError(GenerationError.UnsafeManifest, readManifestAt(std.testing.allocator, "/mere/store", socket_dir));
+
+    // An oversized regular file is refused before anything is allocated.
+    try tmp.dir.createDirPath(io, "big");
+    var big_dir = try tmp.dir.openDir(io, "big", .{});
+    defer big_dir.close(io);
+    var big = try big_dir.createFile(io, MANIFEST_FILENAME, .{});
+    defer big.close(io);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.ftruncate(big.handle, max_manifest_bytes + 1)));
+    try std.testing.expectError(GenerationError.UnsafeManifest, readManifestAt(std.testing.allocator, "/mere/store", big_dir));
 }
 
 test "generation metadata publication failures preserve visibility and map sync errors" {

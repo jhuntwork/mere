@@ -599,6 +599,7 @@ fn loadValidatedTargetManifest(
             generation.GenerationError.GenerationNotFound,
             generation.GenerationError.InvalidManifest,
             generation.GenerationError.ParseError,
+            generation.GenerationError.UnsafeManifest,
             => "profile.kdl missing or invalid",
             generation.GenerationError.NoCurrentGeneration,
             generation.GenerationError.NoPreviousGeneration,

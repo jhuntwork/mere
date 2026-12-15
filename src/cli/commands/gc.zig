@@ -82,6 +82,11 @@ pub fn handleGC(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
         emit.resultLine(ctx, .gc, text);
     }
 
+    if (result.converted_profiles.items.len > 0) {
+        emit.resultLine(ctx, .gc, if (dry_run) "would convert to generations:" else "converted to generations:");
+        for (result.converted_profiles.items) |path| emitGCPathLine(ctx, path);
+    }
+
     if (result.deleted_paths.items.len == 0) {
         if (dry_run) {
             emit.resultLine(ctx, .gc, "nothing to delete.");
