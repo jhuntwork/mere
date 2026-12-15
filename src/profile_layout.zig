@@ -231,15 +231,37 @@ pub const PrepareError = Error || error{InvalidInput};
 /// and create the compatibility link `root -> current`. Each step is
 /// durable before the next, so an interruption leaves a state the rules
 /// read correctly and the next preparation completes. A broken profile is
-/// refused. The caller holds the store lock.
+/// refused, and so is one whose directory another user owns: a change
+/// builds its generation by path, so it runs only as the directory's owner
+/// (§15.3.1). A missing profile directory is created first, so the change
+/// never builds in one another user made in the meantime. The caller holds
+/// the store lock.
 pub fn prepareForChange(ctx: *Context, store_root: []const u8, profile_dir: []const u8) PrepareError!Prepared {
+    return prepareForChangeAs(ctx, store_root, profile_dir, std.os.linux.geteuid());
+}
+
+/// prepareForChange for a change made as `euid`.
+fn prepareForChangeAs(ctx: *Context, store_root: []const u8, profile_dir: []const u8, euid: std.os.linux.uid_t) PrepareError!Prepared {
     const io = path.currentIo();
-    var dir = openProfile(profile_dir) catch |err| return switch (err) {
-        error.FileNotFound => .{ .current = null, .adopted = false },
-        else => ctx.fail(mapFsError(err), profile_dir, "failed to open profile directory"),
-    };
+    path.ensureDirExists(profile_dir) catch |err|
+        return ctx.fail(mapFsError(err), profile_dir, "failed to create profile directory");
+    var dir = openProfile(profile_dir) catch |err|
+        return ctx.fail(mapFsError(err), profile_dir, "failed to open profile directory");
     defer dir.close(io);
+    const owner = ownerOf(dir) catch |err|
+        return ctx.fail(err, profile_dir, "failed to read the profile directory's owner");
+    try requireOwner(ctx, profile_dir, owner.uid, euid);
     return prepareIn(ctx, store_root, dir, profile_dir);
+}
+
+/// Refuse a change to a profile whose directory `owner_uid` owns, made
+/// as `euid`, unless they are the same user (§15.3.1).
+fn requireOwner(ctx: *Context, profile_dir: []const u8, owner_uid: std.os.linux.uid_t, euid: std.os.linux.uid_t) PrepareError!void {
+    if (owner_uid == euid) return;
+    return ctx.failWith(error.PermissionDenied, .{
+        .subject = profile_dir,
+        .hint = "run the command as the user who owns the profile directory",
+    }, "the profile directory belongs to uid {d}; only its owner may change the profile", .{owner_uid});
 }
 
 /// prepareForChange for the profile open as `dir`, as openProfile opens it;
@@ -328,8 +350,15 @@ fn linkOptions(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) PrepareE
 /// belongs to another user. Only root can give an entry away; another
 /// user able to write the directory creates entries as before.
 pub fn foreignOwner(dir: std.Io.Dir) Error!?publish.Owner {
+    if (std.os.linux.geteuid() != 0) return null;
+    const owner = try ownerOf(dir);
+    if (owner.uid == 0) return null;
+    return owner;
+}
+
+/// The user and group that own `dir`.
+fn ownerOf(dir: std.Io.Dir) Error!publish.Owner {
     const linux = std.os.linux;
-    if (linux.geteuid() != 0) return null;
     var stx: linux.Statx = undefined;
     const rc = linux.statx(dir.handle, "", @bitCast(@as(u32, linux.AT.EMPTY_PATH)), .{ .UID = true, .GID = true }, &stx);
     switch (linux.errno(rc)) {
@@ -339,7 +368,6 @@ pub fn foreignOwner(dir: std.Io.Dir) Error!?publish.Owner {
         else => return error.FileSystem,
     }
     if (!stx.mask.UID or !stx.mask.GID) return error.FileSystem;
-    if (stx.uid == 0) return null;
     return .{ .uid = stx.uid, .gid = stx.gid };
 }
 
@@ -854,6 +882,98 @@ test "activeRealization fails on a broken profile with a record naming why" {
     const record = ctx.getDiagnosticContext();
     try testing.expectEqualStrings(f.profile_dir, record.subject.?);
     try testing.expectEqualStrings("profile is broken: it has generations but no 'current'", record.details.?);
+}
+
+test "a change is refused unless its user owns the profile directory" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    const a = ctx.allocator;
+    const io = path.currentIo();
+    // A single-root profile, which a change would first convert.
+    try f.realization("root", null);
+    var dir = try openProfile(f.profile_dir);
+    defer dir.close(io);
+    const owner = (try ownerOf(dir)).uid;
+    // Root is refused a user's profile like anyone else.
+    const other: std.os.linux.uid_t = if (owner == 0) 1000 else 0;
+
+    try testing.expectError(error.PermissionDenied, prepareForChangeAs(ctx, f.store_root, f.profile_dir, other));
+    const record = ctx.getDiagnosticContext();
+    try testing.expectEqualStrings(f.profile_dir, record.subject.?);
+    const details = try a.print("the profile directory belongs to uid {d}; only its owner may change the profile", .{owner});
+    defer a.free(details);
+    try testing.expectEqualStrings(details, record.details.?);
+    try testing.expectEqualStrings("run the command as the user who owns the profile directory", record.hint.?);
+
+    // Nothing was converted: root/ is still the only entry.
+    var it = dir.iterate();
+    const only = (try it.next(io)).?;
+    try testing.expectEqualStrings(ROOT_NAME, only.name);
+    try testing.expectEqual(@as(?std.Io.Dir.Entry, null), try it.next(io));
+
+    // Its owner converts it.
+    const prepared = try prepareForChangeAs(ctx, f.store_root, f.profile_dir, owner);
+    try testing.expectEqual(@as(?u32, 1), prepared.current);
+}
+
+test "prepareForChange creates a missing profile directory as its owner" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    const a = ctx.allocator;
+    const fresh = try std.fs.path.join(a, &.{ f.env.path, "mere", "profiles", "fresh" });
+    defer a.free(fresh);
+
+    const prepared = try prepareForChange(ctx, f.store_root, fresh);
+    try testing.expectEqual(@as(?u32, null), prepared.current);
+    try testing.expect(!prepared.adopted);
+
+    const io = path.currentIo();
+    var dir = try openProfile(fresh);
+    defer dir.close(io);
+    try testing.expectEqual(std.os.linux.geteuid(), (try ownerOf(dir)).uid);
+}
+
+test "prepareForChange checks the owner of a profile directory it had to create" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    const a = ctx.allocator;
+    const io = path.currentIo();
+    const fresh = try std.fs.path.join(a, &.{ f.env.path, "mere", "profiles", "fresh" });
+    defer a.free(fresh);
+    // As if another user made the directory first: whoever creates it,
+    // the change goes on only as its owner.
+    const euid = std.os.linux.geteuid();
+    const other: std.os.linux.uid_t = if (euid == 0) 1000 else 0;
+
+    try testing.expectError(error.PermissionDenied, prepareForChangeAs(ctx, f.store_root, fresh, other));
+    var dir = try openProfile(fresh);
+    defer dir.close(io);
+    var it = dir.iterate();
+    try testing.expectEqual(@as(?std.Io.Dir.Entry, null), try it.next(io));
+}
+
+test "prepareForChange refuses a profile directory that is a link" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    const a = ctx.allocator;
+    const io = path.currentIo();
+    var profiles = try std.Io.Dir.openDirAbsolute(io, std.fs.path.dirname(f.profile_dir).?, .{});
+    defer profiles.close(io);
+    try profiles.symLink(io, "dev", "elsewhere", .{});
+    const linked = try std.fs.path.join(a, &.{ f.env.path, "mere", "profiles", "elsewhere" });
+    defer a.free(linked);
+
+    try testing.expectError(error.FileSystem, prepareForChange(ctx, f.store_root, linked));
+    try testing.expectEqualStrings("failed to open profile directory", ctx.getDiagnosticContext().details.?);
+    // Nothing was made in the directory the link names.
+    var target = try openProfile(f.profile_dir);
+    defer target.close(io);
+    var it = target.iterate();
+    try testing.expectEqual(@as(?std.Io.Dir.Entry, null), try it.next(io));
 }
 
 test "rule 5: generations no rule selects are broken" {
