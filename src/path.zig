@@ -259,6 +259,15 @@ pub fn getDefaultMereConfigDirectory(ctx: *const mere.Context) ![]const u8 {
     return std.fs.path.join(ctx.allocator, &.{ home_dir, ".config", "mere" });
 }
 
+/// `~/.cache/mere`: per-user caches, such as repository metadata refreshed
+/// by a user who does not own the root's shared cache.
+pub fn getDefaultMereCacheDirectory(ctx: *const mere.Context) ![]const u8 {
+    const home_dir = try getHomeDirectory(ctx);
+    defer ctx.allocator.free(home_dir);
+
+    return std.fs.path.join(ctx.allocator, &.{ home_dir, ".cache", "mere" });
+}
+
 pub fn getDefaultMereKeysDirectory(ctx: *const mere.Context) ![]const u8 {
     const home_dir = try getHomeDirectory(ctx);
     defer ctx.allocator.free(home_dir);
