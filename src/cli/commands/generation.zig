@@ -91,7 +91,7 @@ fn namedProfile(args: *const types.ParsedArgs) ?[]const u8 {
 
 /// The directory of the named profile `name`, or an invalid-input result
 /// when the name could leave the profiles directory. Caller frees.
-fn namedProfileDir(ctx: *mere.Context, name: []const u8) MereError!union(enum) { dir: []u8, refused: types.CommandResult } {
+pub fn namedProfileDir(ctx: *mere.Context, name: []const u8) MereError!union(enum) { dir: []u8, refused: types.CommandResult } {
     const bad = name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or
         std.mem.findScalar(u8, name, '/') != null or std.mem.findScalar(u8, name, 0) != null;
     if (bad) {

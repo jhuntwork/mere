@@ -17,6 +17,7 @@ const key_cmd = @import("commands/key.zig");
 const service_cmd = @import("commands/service.zig");
 const why_cmd = @import("commands/why.zig");
 const info_cmd = @import("commands/info.zig");
+const history_cmd = @import("commands/history.zig");
 const verify_cmd = @import("commands/verify.zig");
 const search_cmd = @import("commands/search.zig");
 const payload = @import("payload.zig");
@@ -2735,6 +2736,349 @@ test "generation list -p lists a named profile's generations" {
     defer freeResult(refused);
     try testing.expect(!refused.success);
     try testing.expect(refused.payload == null);
+}
+
+const HistoryPackage = struct { name: []const u8, version: []const u8, release: u32, hash: u8 = 'a' };
+
+/// A generation whose manifest records when it was made and its parent.
+fn writeHistoryGeneration(ctx: *mere.Context, profile_dir: []const u8, number: u32, created_at: u64, parent: ?u32, packages: []const HistoryPackage) !void {
+    const gen_path = try std.fmt.allocPrint(ctx.allocator, "{s}/gen-{d}", .{ profile_dir, number });
+    defer ctx.allocator.free(gen_path);
+    var gen_dir = try mere.path.makePathAndOpenDir(gen_path);
+    gen_dir.close(mere.path.currentIo());
+
+    var manifest = mere.generation.GenerationManifest.init(ctx.allocator, number);
+    defer manifest.deinit();
+    manifest.created_at = created_at;
+    manifest.parent_generation = parent;
+    for (packages) |pkg| {
+        var hash_buf: [64]u8 = undefined;
+        @memset(&hash_buf, pkg.hash);
+        const hash: []const u8 = &hash_buf;
+        const store_path = try ctx.allocator.print("/mere/store/{s}-{s}-{s}", .{ hash, pkg.name, pkg.version });
+        defer ctx.allocator.free(store_path);
+        try manifest.addPackage(pkg.name, pkg.version, pkg.release, "x86_64", store_path, hash);
+    }
+    try mere.generation.writeManifest(ctx, gen_path, &manifest);
+}
+
+test "history shows each generation's date and changes against the one it was made from" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..root_len];
+    var ctx = mere.Context.init(testing.allocator, root);
+    defer ctx.deinit();
+    try tmp.dir.createDirPath(io, "mere/store");
+
+    var args = types.ParsedArgs.init(testing.allocator);
+    defer args.deinit();
+
+    // No system profile yet: an empty history, not a failure.
+    {
+        var result = try history_cmd.handleHistory(&ctx, &args);
+        defer result.payload.?.deinit(testing.allocator);
+        try testing.expect(result.success);
+        try testing.expectEqual(@as(usize, 0), result.payload.?.history.entries.len);
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        payload.renderHuman(&ctx, .generation, &result.payload.?);
+        try testing.expectEqualStrings("Profile 'system' has no generations", capture.lines.items[0]);
+    }
+
+    // gen-2 was made from gen-1; then gen-1 was activated again and gen-3
+    // made from it. gen-4's manifest cannot be parsed.
+    const profile_dir = try std.fs.path.join(testing.allocator, &.{ root, "mere", "profiles", "system" });
+    defer testing.allocator.free(profile_dir);
+    try writeHistoryGeneration(&ctx, profile_dir, 1, 1700000000, null, &.{
+        .{ .name = "zlib", .version = "1.3.1", .release = 1 },
+        .{ .name = "busybox", .version = "1.36", .release = 1 },
+    });
+    try writeHistoryGeneration(&ctx, profile_dir, 2, 1700003600, 1, &.{
+        .{ .name = "zlib", .version = "1.3.1", .release = 2 },
+        .{ .name = "busybox", .version = "1.36", .release = 1 },
+        .{ .name = "jq", .version = "1.7", .release = 1 },
+    });
+    try writeHistoryGeneration(&ctx, profile_dir, 3, 1700090000, 1, &.{
+        .{ .name = "zlib", .version = "1.3.1", .release = 1, .hash = 'b' },
+    });
+    try tmp.dir.createDirPath(io, "mere/profiles/system/gen-4");
+    try tmp.dir.writeFile(io, .{ .sub_path = "mere/profiles/system/gen-4/" ++ mere.generation.MANIFEST_FILENAME, .data = "not a manifest {" });
+    try tmp.dir.symLink(io, "gen-3", "mere/profiles/system/" ++ mere.generation.CURRENT_SYMLINK, .{});
+
+    const result = try history_cmd.handleHistory(&ctx, &args);
+    try testing.expect(result.success);
+    var data = result.payload.?;
+    defer data.deinit(testing.allocator);
+    const entries = data.history.entries;
+    try testing.expectEqual(@as(usize, 4), entries.len);
+    try testing.expectEqual(@as(?u32, null), entries[0].base);
+    try testing.expectEqual(@as(?usize, 2), entries[0].packages);
+    try testing.expectEqual(@as(?u32, 1), entries[1].base);
+    try testing.expectEqual(@as(usize, 2), entries[1].changes.len);
+    try testing.expectEqual(@as(?u32, 1), entries[2].base);
+    try testing.expect(entries[2].current);
+    try testing.expect(!entries[1].current);
+    try testing.expectEqual(@as(?u64, null), entries[3].created_at);
+    try testing.expect(entries[3].problem != null);
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    payload.renderHuman(&ctx, .generation, &data);
+    const expected = [_][]const u8{
+        "History of profile 'system':",
+        "  gen-1  2023-11-14 22:13 UTC  2 packages",
+        "  gen-2  2023-11-14 23:13 UTC  +jq 1.7-1, ~zlib 1.3.1-1 -> 1.3.1-2",
+        "  gen-3 (current)  2023-11-15 23:13 UTC  -busybox 1.36-1, ~zlib 1.3.1-1 (rebuilt) (from gen-1)",
+        "  gen-4  its manifest is not valid",
+    };
+    try testing.expectEqual(expected.len, capture.result_lines);
+    for (expected, capture.lines.items[0..expected.len]) |want, got| try testing.expectEqualStrings(want, got);
+
+    // The same through the CLI with --json.
+    var run = try runJsonAt(root, &.{ "mere", "--json", "history" }, history_cmd.meta, history_cmd.handleHistory);
+    defer run.deinit();
+    try testing.expectEqual(@as(u8, 0), run.exit);
+    try testing.expectEqual(@as(usize, 0), run.result_lines);
+    const view = run.get("result").object;
+    try testing.expectEqualStrings("system", view.get("profile").?.string);
+    try testing.expect(!view.get("single_root").?.bool);
+    try testing.expect(view.get("problem").? == .null);
+    const listed = view.get("entries").?.array.items;
+    try testing.expectEqual(@as(usize, 4), listed.len);
+    const third = listed[2].object;
+    try testing.expectEqual(@as(i64, 3), third.get("number").?.integer);
+    try testing.expect(third.get("current").?.bool);
+    try testing.expectEqual(@as(i64, 1700090000), third.get("created_at").?.integer);
+    try testing.expectEqual(@as(i64, 1), third.get("base").?.integer);
+    const removed = third.get("changes").?.array.items[0].object;
+    try testing.expectEqualStrings("busybox", removed.get("package").?.string);
+    try testing.expectEqualStrings("removed", removed.get("kind").?.string);
+    try testing.expectEqualStrings("1.36", removed.get("from").?.object.get("version").?.string);
+    try testing.expect(removed.get("to").? == .null);
+    try testing.expect(listed[0].object.get("base").? == .null);
+    try testing.expect(listed[3].object.get("created_at").? == .null);
+    try testing.expectEqualStrings("its manifest is not valid", listed[3].object.get("problem").?.string);
+}
+
+test "history names six changes, counts the rest and names a base other than the generation before" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/test");
+    defer ctx.deinit();
+
+    const history = try mere.history.History.create(testing.allocator);
+    var data: payload.Payload = .{ .history = history };
+    defer data.deinit(testing.allocator);
+    const a = history.arena.allocator();
+    history.profile = "dev";
+    const changes = try a.alloc(mere.history.Change, 7);
+    for (changes, 0..) |*change, i| change.* = .{
+        .package = try std.fmt.allocPrint(a, "p{d}", .{i}),
+        .kind = .added,
+        .from = null,
+        .to = .{ .version = "1", .release = 1 },
+    };
+    // gen-3 cannot be read, so gen-4 is compared with gen-2.
+    history.entries = try a.dupe(mere.history.Entry, &.{
+        .{ .number = 2, .current = false, .created_at = 1700000000, .packages = 0, .base = null, .changes = &.{}, .problem = null },
+        .{ .number = 3, .current = false, .created_at = null, .packages = null, .base = null, .changes = &.{}, .problem = "its manifest is not valid" },
+        .{ .number = 4, .current = true, .created_at = 1700000000, .packages = 7, .base = 2, .changes = changes, .problem = null },
+        // A damaged manifest's time past what a date can show.
+        .{ .number = 5, .current = false, .created_at = 99999999999999, .packages = 7, .base = 4, .changes = &.{}, .problem = null },
+        .{ .number = 6, .current = false, .created_at = 253402300799, .packages = 7, .base = 5, .changes = &.{}, .problem = null },
+    });
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    payload.renderHuman(&ctx, .generation, &data);
+    const expected = [_][]const u8{
+        "History of profile 'dev':",
+        "  gen-2  2023-11-14 22:13 UTC  0 packages",
+        "  gen-3  its manifest is not valid",
+        "  gen-4 (current)  2023-11-14 22:13 UTC  +p0 1-1, +p1 1-1, +p2 1-1, +p3 1-1, +p4 1-1, +p5 1-1, and 1 more (from gen-2)",
+        "  gen-5  99999999999999 seconds after 1970  no package changes",
+        "  gen-6  9999-12-31 23:59 UTC  no package changes",
+    };
+    try testing.expectEqual(expected.len, capture.result_lines);
+    for (expected, capture.lines.items[0..expected.len]) |want, got| try testing.expectEqualStrings(want, got);
+
+    // A broken profile whose generations are gone still says why.
+    capture.clear();
+    history.entries = &.{};
+    history.problem = "it has generations but no 'current'";
+    payload.renderHuman(&ctx, .generation, &data);
+    try testing.expectEqual(@as(usize, 2), capture.result_lines);
+    try testing.expectEqualStrings("Profile 'dev' has no generations", capture.lines.items[0]);
+    try testing.expectEqualStrings("  no generation is active: it has generations but no 'current'", capture.lines.items[1]);
+}
+
+test "history marks a system generation current only when 'current' names it" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    try tmp.dir.createDirPath(io, "mere/store");
+    var args = types.ParsedArgs.init(testing.allocator);
+    defer args.deinit();
+
+    // A first publish stopped before `current`: a named profile would
+    // read gen-1 as active (rule 4); the system profile has none active.
+    const profile_dir = try std.fs.path.join(testing.allocator, &.{ ctx.root_path, "mere", "profiles", "system" });
+    defer testing.allocator.free(profile_dir);
+    try writeHistoryGeneration(&ctx, profile_dir, 1, 1700000000, null, &.{});
+    var result = try history_cmd.handleHistory(&ctx, &args);
+    defer result.payload.?.deinit(testing.allocator);
+    const history = result.payload.?.history;
+    try testing.expectEqual(@as(usize, 1), history.entries.len);
+    try testing.expect(!history.entries[0].current);
+    try testing.expect(history.problem == null);
+
+    // A `current` that names no generation: none active, and why. gen-2
+    // has lost its manifest: it is listed with the reason, not left out,
+    // and gen-3, made from it, is compared with gen-1 instead.
+    try tmp.dir.symLink(io, "nowhere", "mere/profiles/system/" ++ mere.generation.CURRENT_SYMLINK, .{});
+    try tmp.dir.createDirPath(io, "mere/profiles/system/gen-2");
+    try writeHistoryGeneration(&ctx, profile_dir, 3, 1700003600, 2, &.{});
+    var broken = try history_cmd.handleHistory(&ctx, &args);
+    defer broken.payload.?.deinit(testing.allocator);
+    const read = broken.payload.?.history;
+    try testing.expectEqualStrings("its 'current' is not a link to a generation directory", read.problem.?);
+    try testing.expectEqual(@as(usize, 3), read.entries.len);
+    for (read.entries) |entry| try testing.expect(!entry.current);
+    try testing.expectEqual(@as(u32, 2), read.entries[1].number);
+    try testing.expectEqualStrings("it has no manifest", read.entries[1].problem.?);
+    try testing.expectEqual(@as(?u32, 1), read.entries[2].base);
+}
+
+test "history lists an unreadable highest manifest with its reason when there is no current" {
+    const testing = std.testing;
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    try tmp.dir.createDirPath(io, "mere/store");
+    var args = types.ParsedArgs.init(testing.allocator);
+    defer args.deinit();
+    try args.flags.put("profile", .{ .string = "dev" });
+
+    const profile_dir = try std.fs.path.join(testing.allocator, &.{ ctx.root_path, "mere", "profiles", "dev" });
+    defer testing.allocator.free(profile_dir);
+    try writeHistoryGeneration(&ctx, profile_dir, 1, 1700000000, null, &.{});
+    try writeHistoryGeneration(&ctx, profile_dir, 2, 1700003600, 1, &.{});
+    var manifest = try tmp.dir.openFile(io, "mere/profiles/dev/gen-2/" ++ mere.generation.MANIFEST_FILENAME, .{});
+    defer manifest.close(io);
+    try manifest.setPermissions(io, .fromMode(0o000));
+
+    var result = try history_cmd.handleHistory(&ctx, &args);
+    defer result.payload.?.deinit(testing.allocator);
+    const history = result.payload.?.history;
+    try testing.expectEqual(@as(usize, 2), history.entries.len);
+    try testing.expect(history.entries[0].problem == null);
+    try testing.expectEqualStrings("its manifest could not be read: permission denied", history.entries[1].problem.?);
+    // Read as the rules read it: two generations and no `current` is broken.
+    try testing.expectEqualStrings("it has generations but no 'current'", history.problem.?);
+}
+
+test "history -p reads a named profile, in either layout" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    try tmp.dir.createDirPath(io, "mere/store");
+
+    var args = types.ParsedArgs.init(testing.allocator);
+    defer args.deinit();
+    try args.flags.put("profile", .{ .string = "dev" });
+
+    // Not there: a failure, unlike the system profile.
+    {
+        const result = try history_cmd.handleHistory(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(!result.success);
+        try testing.expect(result.payload == null);
+        try testing.expectEqual(mere.errors.Code.profile_not_found, result.failure.?.code);
+    }
+
+    // The single-root layout has no history yet.
+    const profile_dir = try std.fs.path.join(testing.allocator, &.{ ctx.root_path, "mere", "profiles", "dev" });
+    defer testing.allocator.free(profile_dir);
+    const root_dir = try std.fs.path.join(testing.allocator, &.{ profile_dir, "root" });
+    defer testing.allocator.free(root_dir);
+    try writeProfileManifest(&ctx, root_dir, null, &.{.{ .name = "zlib", .version = "1.3.1", .release = 1 }});
+    {
+        var result = try history_cmd.handleHistory(&ctx, &args);
+        defer result.payload.?.deinit(testing.allocator);
+        try testing.expect(result.payload.?.history.single_root);
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        payload.renderHuman(&ctx, .generation, &result.payload.?);
+        try testing.expectEqualStrings("Profile 'dev' has no history yet: it is in the single-root layout, and its next change starts one", capture.lines.items[0]);
+    }
+
+    // A generation left beside the real root/: root/ is still what is
+    // active, so the generation is listed as not active, and why.
+    try writeHistoryGeneration(&ctx, profile_dir, 1, 1700000000, null, &.{.{ .name = "zlib", .version = "1.3.1", .release = 1 }});
+    {
+        var result = try history_cmd.handleHistory(&ctx, &args);
+        defer result.payload.?.deinit(testing.allocator);
+        const history = result.payload.?.history;
+        try testing.expect(history.single_root);
+        try testing.expectEqual(@as(usize, 1), history.entries.len);
+        try testing.expect(!history.entries[0].current);
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        payload.renderHuman(&ctx, .generation, &result.payload.?);
+        try testing.expectEqualStrings("History of profile 'dev':", capture.lines.items[0]);
+        try testing.expectEqualStrings("  no generation is active: the profile is in the single-root layout, and its next change converts it", capture.lines.items[1]);
+    }
+
+    // Generational, with `current` lost: listed, none active, and why.
+    try tmp.dir.deleteTree(io, "mere/profiles/dev/root");
+    try writeHistoryGeneration(&ctx, profile_dir, 2, 1700003600, 1, &.{});
+    {
+        var result = try history_cmd.handleHistory(&ctx, &args);
+        defer result.payload.?.deinit(testing.allocator);
+        const history = result.payload.?.history;
+        try testing.expectEqualStrings("dev", history.profile);
+        try testing.expect(history.problem != null);
+        try testing.expectEqual(@as(usize, 2), history.entries.len);
+        for (history.entries) |entry| try testing.expect(!entry.current);
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        payload.renderHuman(&ctx, .generation, &result.payload.?);
+        try testing.expectEqualStrings("History of profile 'dev':", capture.lines.items[0]);
+        try testing.expectEqualStrings("  no generation is active: it has generations but no 'current'", capture.lines.items[1]);
+        try testing.expectEqualStrings("  gen-2  2023-11-14 23:13 UTC  -zlib 1.3.1-1", capture.lines.items[3]);
+    }
+
+    // A name that would leave the profiles directory is refused.
+    try args.flags.put("profile", .{ .string = ".." });
+    const refused = try history_cmd.handleHistory(&ctx, &args);
+    defer freeResult(refused);
+    try testing.expect(!refused.success);
+    try testing.expect(refused.payload == null);
+    try testing.expectEqual(mere.errors.Code.invalid_input, refused.failure.?.code);
 }
 
 test "generation keep, unkeep and delete -p act on the named profile's own directory" {

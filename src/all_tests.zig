@@ -17,6 +17,7 @@ test {
     _ = @import("dinit.zig");
     _ = @import("dependents.zig");
     _ = @import("package_info.zig");
+    _ = @import("history.zig");
     _ = @import("dev_cleanup.zig");
     _ = @import("elf.zig");
     _ = @import("errors.zig");

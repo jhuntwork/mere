@@ -495,6 +495,16 @@ test "describe names every result's fields and every error code's class" {
     try testing.expectEqualStrings("string", need.get("kind").?.string);
     const installed = info.get("installed").?.object.get("nullable").?.object.get("object").?.object;
     try testing.expectEqualStrings("integer", installed.get("size").?.object.get("nullable").?.string);
+    // history: entries whose changes name a kind and nullable versions.
+    const entry = results.get("history").?.object.get("object").?.object
+        .get("entries").?.object.get("array").?.object.get("object").?.object;
+    try testing.expectEqualStrings("integer", entry.get("created_at").?.object.get("nullable").?.string);
+    const change = entry.get("changes").?.object.get("array").?.object.get("object").?.object;
+    const kinds = change.get("kind").?.object.get("enum").?.array;
+    try testing.expectEqual(@as(usize, 4), kinds.items.len);
+    try testing.expectEqualStrings("rebuilt", kinds.items[3].string);
+    const from = change.get("from").?.object.get("nullable").?.object.get("object").?.object;
+    try testing.expectEqualStrings("integer", from.get("release").?.string);
     // service_status: detail is a nullable nested object.
     const service = results.get("service_status").?.object.get("object").?.object
         .get("services").?.object.get("array").?.object.get("object").?.object;

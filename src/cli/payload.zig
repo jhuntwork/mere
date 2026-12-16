@@ -217,6 +217,8 @@ pub const Payload = union(enum) {
     why: *Why,
     /// `mere info`.
     info: *mere.package_info.Info,
+    /// `mere history`.
+    history: *mere.history.History,
     /// `mere install`, `upgrade`, `uninstall` and `profile apply`.
     change: *Change,
     /// `mere describe`: the description of the command surface, which the
@@ -268,6 +270,7 @@ pub const Payload = union(enum) {
             },
             .why => |why| why.destroy(allocator),
             .info => |info| info.destroy(allocator),
+            .history => |history| history.destroy(allocator),
             .change => |change| Change.destroy(change, allocator),
             .surface => {},
         }
@@ -306,6 +309,7 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
         },
         .why => |why| renderWhy(ctx, phase, why),
         .info => |info| renderInfo(ctx, phase, info),
+        .history => |history| renderHistory(ctx, phase, history),
         .change => |change| renderChange(ctx, phase, change),
         .surface => unreachable,
     }
@@ -345,6 +349,7 @@ pub fn View(comptime tag: Tag) type {
         .service_status => ServicesView,
         .why => WhyView,
         .info => InfoView,
+        .history => HistoryView,
         .change => ChangeView,
         .surface => void,
     };
@@ -398,6 +403,19 @@ pub const GenerationsView = struct {
     profile: []const u8,
     /// Oldest first; empty when the profile has none.
     generations: []const GenerationSummary,
+};
+
+pub const HistoryView = struct {
+    profile: []const u8,
+    /// The profile is still in the single-root layout, so it has no
+    /// generations until its next change.
+    single_root: bool,
+    /// Why no generation is active, for a broken profile; null otherwise.
+    problem: ?[]const u8,
+    /// Oldest first.
+    entries: []const Entry,
+
+    pub const Entry = mere.history.Entry;
 };
 
 pub const VerificationView = struct {
@@ -758,6 +776,12 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
             }} }),
         },
         .info => |info| try writeInfo(jw, info),
+        .history => |history| try jw.write(HistoryView{
+            .profile = history.profile,
+            .single_root = history.single_root,
+            .problem = history.problem,
+            .entries = history.entries,
+        }),
         .why => |why| try jw.write(WhyView{
             .profile = why.profile,
             .package = why.package,
@@ -847,6 +871,92 @@ fn renderGenerations(ctx: *mere.Context, phase: ?ui.Phase, generations: *const G
         }
     }
     emit.resultLine(ctx, phase, "Legend: * = current, R = rooted (GC protected), K = explicitly kept");
+}
+
+/// How many changes a history line names before it counts the rest.
+const history_changes_shown = 6;
+
+fn renderHistory(ctx: *mere.Context, phase: ?ui.Phase, history: *const mere.history.History) void {
+    if (history.entries.len == 0 and history.single_root) {
+        emit.resultFmt(ctx, phase, "Profile '{s}' has no history yet: it is in the single-root layout, and its next change starts one", .{history.profile});
+        return;
+    }
+    if (history.entries.len == 0) {
+        emit.resultFmt(ctx, phase, "Profile '{s}' has no generations", .{history.profile});
+    } else {
+        emit.resultFmt(ctx, phase, "History of profile '{s}':", .{history.profile});
+    }
+    if (history.problem) |problem| emit.resultFmt(ctx, phase, "  no generation is active: {s}", .{problem});
+    if (history.single_root) emit.resultLine(ctx, phase, "  no generation is active: the profile is in the single-root layout, and its next change converts it");
+    var line: std.Io.Writer.Allocating = .init(ctx.allocator);
+    defer line.deinit();
+    var previous: ?u32 = null;
+    for (history.entries) |entry| {
+        line.clearRetainingCapacity();
+        writeHistoryEntry(&line.writer, entry, previous) catch {
+            emit.logFmtSeverity(ctx, phase, .warn, "cannot format a result line (OutOfMemory)", .{});
+            return;
+        };
+        emit.resultLine(ctx, phase, line.written());
+        previous = entry.number;
+    }
+}
+
+/// One generation: `gen-N (current)  2026-12-16 13:04 UTC  +jq 1.7-1, ...`.
+fn writeHistoryEntry(w: *std.Io.Writer, entry: mere.history.Entry, previous: ?u32) std.Io.Writer.Error!void {
+    try w.print("  gen-{d}", .{entry.number});
+    if (entry.current) try w.writeAll(" (current)");
+    if (entry.problem) |problem| return w.print("  {s}", .{problem});
+    if (entry.created_at) |seconds| {
+        try w.writeAll("  ");
+        try writeUtc(w, seconds);
+    }
+    try w.writeAll("  ");
+    const base = entry.base orelse {
+        const count = entry.packages orelse 0;
+        return w.print("{d} package{s}", .{ count, if (count == 1) "" else "s" });
+    };
+    if (entry.changes.len == 0) {
+        try w.writeAll("no package changes");
+    } else for (entry.changes[0..@min(entry.changes.len, history_changes_shown)], 0..) |change, i| {
+        if (i > 0) try w.writeAll(", ");
+        try writeHistoryChange(w, change);
+    }
+    if (entry.changes.len > history_changes_shown) try w.print(", and {d} more", .{entry.changes.len - history_changes_shown});
+    // Compared with a generation other than the one listed before it: the
+    // one it was made from after a rollback, or an older one when the
+    // generation before it cannot be read.
+    if (previous != base) try w.print(" (from gen-{d})", .{base});
+}
+
+fn writeHistoryChange(w: *std.Io.Writer, change: mere.history.Change) std.Io.Writer.Error!void {
+    switch (change.kind) {
+        .added => try w.print("+{s} {s}-{d}", .{ change.package, change.to.?.version, change.to.?.release }),
+        .removed => try w.print("-{s} {s}-{d}", .{ change.package, change.from.?.version, change.from.?.release }),
+        .changed => try w.print("~{s} {s}-{d} -> {s}-{d}", .{ change.package, change.from.?.version, change.from.?.release, change.to.?.version, change.to.?.release }),
+        .rebuilt => try w.print("~{s} {s}-{d} (rebuilt)", .{ change.package, change.to.?.version, change.to.?.release }),
+    }
+}
+
+/// The last second of 9999, the last a four-digit year can show.
+const latest_utc_seconds: u64 = 253402300799;
+
+/// `YYYY-MM-DD HH:MM UTC`, or the raw seconds for a time past year 9999,
+/// which only a damaged manifest records.
+fn writeUtc(w: *std.Io.Writer, seconds: u64) std.Io.Writer.Error!void {
+    if (seconds > latest_utc_seconds) return w.print("{d} seconds after 1970", .{seconds});
+    const epoch = std.time.epoch;
+    const at: epoch.EpochSeconds = .{ .secs = seconds };
+    const year_day = at.getEpochDay().calculateYearDay();
+    const month_day = year_day.calculateMonthDay();
+    const day_seconds = at.getDaySeconds();
+    try w.print("{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2} UTC", .{
+        year_day.year,
+        month_day.month.numeric(),
+        month_day.day_index + 1,
+        day_seconds.getHoursIntoDay(),
+        day_seconds.getMinutesIntoHour(),
+    });
 }
 
 fn renderVerification(ctx: *mere.Context, phase: ?ui.Phase, verification: *const Verification) void {

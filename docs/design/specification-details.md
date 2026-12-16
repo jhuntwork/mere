@@ -1883,6 +1883,23 @@ package must be offered or installed, or the command fails with
 `package_not_found`, whose message says when some repositories could not be
 read rather than claim that none offers the package.
 
+**A profile's history**: `mere history [-p <profile>]` lists the profile's
+generations, oldest first, with the active one marked (for the system profile
+the one `current` names, for a named profile the one §15.3.1 selects): when
+each was made and
+how its packages differ from its base, as packages added, removed, changed to
+another version or release, or rebuilt with the same version and different
+content. The base is the generation it was made from, as its manifest records
+it, so a change made after a rollback is compared with the generation rolled
+back to; when that generation has been deleted or cannot be read, the base is
+the nearest older one that can. The oldest generation shown has no base and is
+summarized by its package count. A generation whose manifest cannot be read is
+listed with the reason, and a broken profile (§15.3.1) is listed with none
+active and why. A named profile still in the single-root layout has no history
+until its next change converts it. As with `mere info`, a default `system`
+profile that does not exist has an empty history, and a profile named with
+`-p` that does not exist is an error.
+
 **Project-local discovery**: A `profile.kdl` placed in any directory serves as
 a declarative environment specification for `mere shell` (see §15.12).
 
