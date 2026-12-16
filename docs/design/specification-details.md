@@ -1904,6 +1904,21 @@ until its next change converts it. As with `mere info`, a default `system`
 profile that does not exist has an empty history, and a profile named with
 `-p` that does not exist is an error.
 
+**Rolling back**: `mere rollback [-p <profile>] [<N>]` activates generation
+`N` of the profile, by the activation procedure (§15.11) of
+`mere store generation activate`, including the system profile's host
+integration. Without `N` it activates the active generation's base, as
+`mere history` shows it, so it undoes the change that made the active
+generation; a second rollback continues to that generation's base rather
+than returning to the generation just left. When the active generation's
+own manifest cannot be read, it has no base, and the nearest older
+readable generation is used. It reports how the target's
+packages differ from those of the generation it replaces; `--dry-run`
+reports the same and changes nothing. A profile with no active generation, an
+active generation with no base, and a generation that does not exist or
+whose manifest cannot be read are refused, and naming the active generation
+changes nothing.
+
 **Project-local discovery**: A `profile.kdl` placed in any directory serves as
 a declarative environment specification for `mere shell` (see §15.12).
 

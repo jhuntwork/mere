@@ -122,6 +122,10 @@ mere info curl
 # see each generation of a profile and what it changed
 mere history -p test
 
+# undo the last change to a profile, or return to a given generation
+mere rollback -p test --dry-run
+mere rollback -p test 3
+
 # inspect the store
 ls /mere/store/
 
