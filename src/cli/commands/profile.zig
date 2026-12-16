@@ -172,14 +172,16 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     };
     defer dir.close(path.currentIo());
 
-    // A plain defer, not errdefer: a failure below returns an error result,
-    // not a Zig error. toOwnedSlice empties the list, so a success frees
-    // nothing here.
-    var profiles: std.ArrayList(payload.ProfileSummary) = .empty;
+    // Plain defers, not errdefer: a failure below returns an error result,
+    // not a Zig error. The names are owned here until the payload takes
+    // them at the end.
+    var names: std.ArrayList([]const u8) = .empty;
     defer {
-        for (profiles.items) |profile| ctx.allocator.free(profile.name);
-        profiles.deinit(ctx.allocator);
+        for (names.items) |name| ctx.allocator.free(name);
+        names.deinit(ctx.allocator);
     }
+    var profiles: std.ArrayList(payload.ProfileSummary) = .empty;
+    defer profiles.deinit(ctx.allocator);
 
     var iter = dir.iterate();
     while (iter.next(path.currentIo()) catch |err| {
@@ -187,8 +189,14 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
         return try command.errorResult(ctx, err, "failed to enumerate profiles");
     }) |entry| {
         if (entry.kind != .directory) continue;
+        try names.ensureUnusedCapacity(ctx.allocator, 1);
+        names.appendAssumeCapacity(try ctx.allocator.dupe(u8, entry.name));
+    }
+    // Read the profiles in the order they are listed, so the warnings
+    // printed along the way come in that order too.
+    std.mem.sort([]const u8, names.items, {}, nameLessThan);
 
-        const profile_name = entry.name;
+    for (names.items) |profile_name| {
         const profile_path = std.fs.path.join(ctx.allocator, &.{ profiles_dir, profile_name }) catch {
             return MereError.OutOfMemory;
         };
@@ -209,28 +217,59 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
             };
             defer ctx.allocator.free(generations);
             break :blk .{ .system = .{ .current = current_gen, .generations = generations.len } };
-        } else blk: {
-            const store_root = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store" }) catch {
-                return MereError.OutOfMemory;
-            };
-            defer ctx.allocator.free(store_root);
-            const active = mere.profile_layout.activeRealization(ctx, store_root, profile_path) catch |err| {
-                return try command.errorResult(ctx, err, "failed to inspect profile");
-            };
-            break :blk if (active == null) .empty else .published;
-        };
+        } else try namedProfileState(ctx, profile_name, profile_path);
 
-        const name = try ctx.allocator.dupe(u8, profile_name);
-        errdefer ctx.allocator.free(name);
-        try profiles.append(ctx.allocator, .{ .name = name, .state = state });
+        try profiles.append(ctx.allocator, .{ .name = profile_name, .state = state });
     }
 
-    std.mem.sort(payload.ProfileSummary, profiles.items, {}, profileNameLessThan);
-    return .{ .payload = .{ .profiles = try profiles.toOwnedSlice(ctx.allocator) } };
+    const listed = try profiles.toOwnedSlice(ctx.allocator);
+    // The payload owns the names now.
+    names.clearRetainingCapacity();
+    return .{ .payload = .{ .profiles = listed } };
 }
 
-fn profileNameLessThan(_: void, a: payload.ProfileSummary, b: payload.ProfileSummary) bool {
-    return std.mem.order(u8, a.name, b.name) == .lt;
+/// A named profile's state for the listing. A profile that is broken or
+/// cannot be read is reported as such, so one profile cannot hide the
+/// others; a change awaiting adoption is also warned about (§15.3.1).
+fn namedProfileState(ctx: *mere.Context, profile_name: []const u8, profile_path: []const u8) MereError!payload.ProfileSummary.State {
+    const store_root = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store" }) catch {
+        return MereError.OutOfMemory;
+    };
+    defer ctx.allocator.free(store_root);
+    const summary = mere.profile_layout.summarize(ctx, store_root, profile_path) catch |err| return switch (err) {
+        error.OutOfMemory => MereError.OutOfMemory,
+        error.PermissionDenied => .{ .unreadable = "permission denied" },
+        error.FileSystem => .{ .unreadable = "it could not be read" },
+    };
+    if (summary.awaiting_adoption) warnAwaitingAdoption(ctx, profile_name);
+    return switch (summary.active) {
+        .none => .empty,
+        .realization => |r| .{ .published = .{
+            .current = r.generation,
+            .generations = summary.generations,
+            .awaiting_adoption = summary.awaiting_adoption,
+        } },
+        .broken => |why| .{ .broken = .{
+            .reason = why.describe(),
+            .generations = summary.generations,
+            .awaiting_adoption = summary.awaiting_adoption,
+        } },
+    };
+}
+
+/// Warn that a named profile holds a change an older release made, which
+/// is not in effect until it is adopted (§15.3.1).
+pub fn warnAwaitingAdoption(ctx: *mere.Context, profile_name: []const u8) void {
+    const segments = [_]mere.ui.Segment{
+        .{ .text = "profile '", .kind = .normal },
+        .{ .text = profile_name, .kind = .detail },
+        .{ .text = "' holds a change from an older release that is not in effect yet; its next change or `mere store clean` adopts it", .kind = .normal },
+    };
+    emit.logSegmentsSeverity(ctx, .profile, .warn, &segments);
+}
+
+fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
 }
 
 /// List package names and versions from a profile's active realized state.

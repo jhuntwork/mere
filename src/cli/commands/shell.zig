@@ -6,6 +6,7 @@ const MereError = mere.errors.MereError;
 const namespace = mere.namespace;
 const emit = mere.ui.emit;
 const profile = mere.profile;
+const profile_cmd = @import("profile.zig");
 const path = mere.path;
 
 const shell_meta = command.CommandMeta{
@@ -301,7 +302,7 @@ test "a file is fully locked only when every entry, requested or not, has a cont
 /// The directory the shell enters. A named profile's active realization is
 /// resolved once, on entry (§15.11); one with nothing installed gives the
 /// path its single root would have, which does not exist.
-fn resolveProfileRoot(ctx: *mere.Context, profile_name: []const u8) ![]const u8 {
+pub fn resolveProfileRoot(ctx: *mere.Context, profile_name: []const u8) ![]const u8 {
     const allocator = ctx.allocator;
     const profile_dir = try std.fs.path.join(allocator, &.{ ctx.root_path, "mere", "profiles", profile_name });
     defer allocator.free(profile_dir);
@@ -312,7 +313,16 @@ fn resolveProfileRoot(ctx: *mere.Context, profile_name: []const u8) ![]const u8 
 
     const store_root = try std.fs.path.join(allocator, &.{ ctx.root_path, "mere", "store" });
     defer allocator.free(store_root);
-    if (try mere.profile_layout.activeDir(ctx, store_root, profile_dir)) |active_dir| return active_dir;
+    const active = try mere.profile_layout.activeDir(ctx, store_root, profile_dir);
+    // The shell enters `current`; a change an older release made beside
+    // it is not part of it until adopted (§15.3.1). Only a warning
+    // depends on it, so a failure to check does not stop the shell.
+    const awaiting = mere.profile_layout.awaitingAdoption(profile_dir) catch |err| blk: {
+        ctx.debug("ignored {s} while checking for a change awaiting adoption", .{@errorName(err)});
+        break :blk false;
+    };
+    if (awaiting) profile_cmd.warnAwaitingAdoption(ctx, profile_name);
+    if (active) |active_dir| return active_dir;
     return try std.fs.path.join(allocator, &.{ profile_dir, mere.profile_layout.ROOT_NAME });
 }
 

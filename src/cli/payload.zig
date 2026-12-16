@@ -11,16 +11,30 @@ pub const SearchHit = mere.search.SearchResult;
 
 pub const ProfileSummary = struct {
     name: []const u8,
-    /// The system profile keeps numbered generations; a named profile has one
-    /// live tree.
     state: State,
 
     pub const State = union(enum) {
         system: struct { current: ?u32, generations: usize },
-        /// A named profile whose tree has been published.
-        published,
-        /// A named profile with nothing published yet.
+        /// A named profile with something installed.
+        published: Named,
+        /// A named profile with nothing installed.
         empty,
+        /// A named profile with generations but no usable `current`
+        /// (§15.3.1). The reason is static text.
+        broken: struct { reason: []const u8, generations: usize, awaiting_adoption: bool },
+        /// A named profile that could not be read, such as another user's
+        /// private one. The reason is static text.
+        unreadable: []const u8,
+    };
+
+    pub const Named = struct {
+        /// The active generation; null when the profile is still in the
+        /// single-root layout.
+        current: ?u32,
+        generations: usize,
+        /// It holds a change from an older release that is not in effect
+        /// until a change or `mere store clean` adopts it.
+        awaiting_adoption: bool,
     };
 };
 
@@ -355,18 +369,27 @@ pub const ProfilesView = struct {
     profiles: []const Profile,
 
     pub const Kind = enum { system, named };
-    pub const State = enum { published, empty };
+    pub const State = enum { published, empty, broken, unreadable };
 
     pub const Profile = struct {
         name: []const u8,
         kind: Kind,
         /// For a named profile; null for the system profile.
         state: ?State,
-        /// For the system profile; null for a named one, and when it has no
-        /// current generation.
+        /// The active generation; null when there is none, when the profile
+        /// is broken or unreadable, and for a named profile still in the
+        /// single-root layout.
         current_generation: ?u32,
-        /// For the system profile; null for a named one.
+        /// How many generations the profile has; null when it is unreadable.
+        /// A named profile in the single-root layout has none and is still
+        /// published: `state` says whether anything is installed.
         generations: ?usize,
+        /// A named profile holds a change from an older release that is not
+        /// in effect until a change or `mere store clean` adopts it.
+        awaiting_adoption: bool,
+        /// Why a broken or unreadable profile could not be read; null
+        /// otherwise.
+        problem: ?[]const u8,
     };
 };
 
@@ -636,13 +659,44 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
                     .state = null,
                     .current_generation = system.current,
                     .generations = system.generations,
+                    .awaiting_adoption = false,
+                    .problem = null,
                 },
-                .published, .empty => .{
+                .published => |named| .{
                     .name = profile.name,
                     .kind = .named,
-                    .state = if (profile.state == .published) ProfilesView.State.published else ProfilesView.State.empty,
+                    .state = .published,
+                    .current_generation = named.current,
+                    .generations = named.generations,
+                    .awaiting_adoption = named.awaiting_adoption,
+                    .problem = null,
+                },
+                .empty => .{
+                    .name = profile.name,
+                    .kind = .named,
+                    .state = .empty,
+                    .current_generation = null,
+                    .generations = 0,
+                    .awaiting_adoption = false,
+                    .problem = null,
+                },
+                .broken => |broken| .{
+                    .name = profile.name,
+                    .kind = .named,
+                    .state = .broken,
+                    .current_generation = null,
+                    .generations = broken.generations,
+                    .awaiting_adoption = broken.awaiting_adoption,
+                    .problem = broken.reason,
+                },
+                .unreadable => |reason| .{
+                    .name = profile.name,
+                    .kind = .named,
+                    .state = .unreadable,
                     .current_generation = null,
                     .generations = null,
+                    .awaiting_adoption = false,
+                    .problem = reason,
                 },
             };
             try jw.write(ProfilesView{ .profiles = views });
@@ -1090,8 +1144,14 @@ fn renderProfiles(ctx: *mere.Context, phase: ?ui.Phase, maybe: ?[]const ProfileS
             } else {
                 emit.resultFmt(ctx, phase, "{s} [system]: (no current generation, {d} generations)", .{ profile.name, system.generations });
             },
-            .published => emit.resultFmt(ctx, phase, "{s}: root", .{profile.name}),
+            .published => |named| if (named.current) |gen| {
+                emit.resultFmt(ctx, phase, "{s}: gen-{d} ({d} generations)", .{ profile.name, gen, named.generations });
+            } else {
+                emit.resultFmt(ctx, phase, "{s}: root (single-root layout, {d} generations)", .{ profile.name, named.generations });
+            },
             .empty => emit.resultFmt(ctx, phase, "{s}: (empty)", .{profile.name}),
+            .broken => |broken| emit.resultFmt(ctx, phase, "{s}: broken, {s} ({d} generations)", .{ profile.name, broken.reason, broken.generations }),
+            .unreadable => |reason| emit.resultFmt(ctx, phase, "{s}: unreadable, {s}", .{ profile.name, reason }),
         }
     }
 }
