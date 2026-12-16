@@ -91,8 +91,25 @@ pub const RepoCache = struct {
     name: []const u8,
     /// The remote/source URL (owned)
     url: []const u8,
-    /// Absolute path to the local cache directory (owned)
+    /// Absolute path to the cache directory in use: `shared_dir` or
+    /// `user_dir` (borrowed from one of them).
     cache_dir: []const u8,
+    /// The root's cache, /mere/cache/repos/<trust-identity>, or the source
+    /// directory for a local repository (owned).
+    shared_dir: []const u8,
+    /// The per-user cache of a user who does not own the root, once
+    /// `resolveLocation` has decided one is needed (owned).
+    user_dir: ?[]const u8 = null,
+    /// The uid whose shared cache a per-user cache reader may trust.
+    shared_owner: std.posix.uid_t = 0,
+    location_resolved: bool = false,
+    /// Whether this process owns `<root>/mere`, and so the shared cache.
+    owns_root: bool = false,
+    /// Set once a sync or fallback has chosen between shared_dir and user_dir.
+    location_selected: bool = false,
+    /// Whether ensureRepository may turn to the other copy when the chosen
+    /// one does not open; false after a strict sync.
+    allow_other_copy: bool = true,
     /// Allowlist of trusted key fingerprints for signature verification (owned)
     trusted_fingerprints: []const []const u8,
     /// The managed local Repository instance (directory, db, packages)
@@ -151,6 +168,7 @@ pub const RepoCache = struct {
             .name = owned_name,
             .url = owned_url,
             .cache_dir = cache_dir,
+            .shared_dir = cache_dir,
             .trusted_fingerprints = owned_fps,
             .repository = null,
             .priority = priority,
@@ -185,7 +203,37 @@ pub const RepoCache = struct {
     /// entirely (TTL, or the caller opted out of syncing) or fell back to
     /// stale cached metadata after a failed sync.
     pub fn ensureRepository(self: *RepoCache, loaded_keys: []const sign.LoadedKey) !void {
-        if (self.repository == null) {
+        if (self.repository != null) return;
+        try self.resolveLocation();
+        const user_dir = self.user_dir orelse return self.openRepository(loaded_keys);
+        // Without a sync (`--no-sync`) nothing has chosen a copy yet.
+        if (!self.location_selected) {
+            self.location_selected = true;
+            // With neither copy usable, never fall through to a shared copy
+            // the root's owner does not hold; report the user's own instead.
+            if (!try self.selectNewest(user_dir) and !self.sharedTrusted()) self.cache_dir = user_dir;
+        }
+        self.openRepository(loaded_keys) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            // A strict sync stands by the copy it refreshed.
+            if (!self.allow_other_copy) return err;
+            // The other copy may still verify: a bad shared copy must not
+            // hide a good one of the user's own, nor the reverse.
+            const other = if (self.cache_dir.ptr == user_dir.ptr) self.shared_dir else user_dir;
+            if (other.ptr == self.shared_dir.ptr and !self.sharedTrusted()) return err;
+            const first = self.cache_dir;
+            self.cache_dir = other;
+            if (try candidateLastSync(self) == null) {
+                self.cache_dir = first;
+                return err;
+            }
+            self.ctx.debug("repository {s}: {s} did not open ({s}); trying {s}", .{ self.name, first, @errorName(err), other });
+            return self.openRepository(loaded_keys);
+        };
+    }
+
+    fn openRepository(self: *RepoCache, loaded_keys: []const sign.LoadedKey) !void {
+        {
             var verify_result = try self.verifyCachedDb(loaded_keys);
             defer verify_result.deinit(self.ctx.allocator);
 
@@ -239,14 +287,17 @@ pub const RepoCache = struct {
         if (self.repository) |*repo| {
             repo.deinit();
         }
-        self.ctx.allocator.free(self.cache_dir);
+        self.ctx.allocator.free(self.shared_dir);
+        if (self.user_dir) |dir| self.ctx.allocator.free(dir);
         freeFingerprints(self.ctx.allocator, self.trusted_fingerprints);
         self.ctx.allocator.free(self.name);
         self.ctx.allocator.free(self.url);
     }
 
-    /// Returns the cache container: /mere/cache/repos/<trust-identity>, or the
-    /// source directory for a local repository. Not the selected snapshot.
+    /// Returns the cache container in use: /mere/cache/repos/<trust-identity>,
+    /// a per-user copy for a user who does not own the root (see
+    /// resolveLocation), or the source directory for a local repository.
+    /// Not the selected snapshot.
     /// Ownership: Borrowed slice owned by RepoCache.
     pub fn cacheDir(self: RepoCache) []const u8 {
         return self.cache_dir;
@@ -274,28 +325,68 @@ pub const RepoCache = struct {
             return;
         }
 
+        try self.resolveLocation();
+        // The root's owner makes a new shared directory no one else can
+        // write, so readers can trust it. Anyone else left on the shared
+        // cache (no home) makes it as before.
+        const user_dir = self.user_dir orelse
+            return self.syncInto(client, options, loaded_keys, if (self.owns_root) 0o755 else 0o1777);
+
+        // A user who does not own the root refreshes into a cache of their
+        // own, unless the root owner's copy is fresh enough to use as it is.
+        self.location_selected = true;
+        self.allow_other_copy = options.allow_stale_fallback;
+        if (!options.force and self.sharedTrusted()) {
+            self.cache_dir = self.shared_dir;
+            if (try candidateFresh(self, syncNow(options), options.interval_seconds)) {
+                self.ctx.debug("repository {s}: using the fresh shared cache {s}", .{ self.name, self.shared_dir });
+                return;
+            }
+        }
+        self.cache_dir = user_dir;
+        return self.syncInto(client, options, loaded_keys, 0o700);
+    }
+
+    /// Refresh `cache_dir`, which this process may write.
+    fn syncInto(
+        self: *RepoCache,
+        client: download.TransferClient,
+        options: SyncOptions,
+        loaded_keys: []const sign.LoadedKey,
+        dir_mode: u32,
+    ) !void {
         const allocator = self.ctx.allocator;
         const cache_dir = self.cache_dir;
-        const now: u64 = if (options.now) |forced| forced else @intCast(std.Io.Clock.real.now(path.currentIo()).toSeconds());
+        const now = syncNow(options);
 
         // Synchronize the check/download/publish sequence per repository. The
         // lock is deliberately narrower than Mere's root-wide mutation lock,
         // so searches and operations using unrelated repositories do not
         // serialize each other.
-        var cache_dir_handle = path.makePathAndOpenDirMode(cache_dir, std.Io.File.Permissions.fromMode(0o1777)) catch |err| {
-            return switch (err) {
+        var cache_dir_handle = path.makePathAndOpenDirMode(cache_dir, std.Io.File.Permissions.fromMode(@intCast(dir_mode))) catch |err| {
+            const mapped: RepoCacheError = switch (err) {
                 error.FileNotFound => RepoCacheError.FileSystem,
                 error.AccessDenied => RepoCacheError.PermissionDenied,
                 else => RepoCacheError.FileSystem,
             };
+            // A home that cannot be written (HOME=/nonexistent) must not
+            // hide a usable copy, any more than a lock that cannot be taken.
+            if (options.allow_stale_fallback and try self.fallbackUsable()) {
+                ui.emit.logFmtSeverity(self.ctx, null, .warn, "cannot refresh repo {s}: {s}; using verified cached metadata", .{ self.name, @errorName(err) });
+                return;
+            }
+            return mapped;
         };
+        // An existing directory keeps its mode: making one an older release
+        // left 1777 private in place would drop the sticky protections over
+        // whatever others left in it. Readers simply do not trust it.
         cache_dir_handle.close(path.currentIo());
         // A refresh needs the sync lock. If it cannot be taken, a cache that
         // is already verified is still good to read: failing here would hide
         // metadata the caller could have used, which is how an ordinary user
         // lost `mere search` when root had created the lock.
         const sync_lock_fd = acquireSyncLock(self) catch |err| {
-            if (options.allow_stale_fallback and try cacheUsable(self)) {
+            if (options.allow_stale_fallback and try self.fallbackUsable()) {
                 const age = try cacheAgeSeconds(self, now);
                 if (age) |seconds| {
                     ui.emit.logFmtSeverity(self.ctx, null, .warn, "cannot refresh repo {s}: {s}; using verified cached metadata ({d}s old)", .{ self.name, @errorName(err), seconds });
@@ -372,7 +463,7 @@ pub const RepoCache = struct {
                 // failed durability barrier as a stale-cache fallback success.
                 return self.ctx.fail(RepoCacheError.FileSystem, self.cache_dir, "repository snapshot selected but not durable; retry sync to persist or replace the selection");
             }
-            if (options.allow_stale_fallback and try cacheUsable(self)) {
+            if (options.allow_stale_fallback and try self.fallbackUsable()) {
                 const hint = if (err == RepoCacheError.PermissionDenied)
                     " (permission denied — check ownership of cache directory)"
                 else
@@ -387,6 +478,114 @@ pub const RepoCache = struct {
             }
             return err;
         }
+    }
+
+    /// Decide who refreshes this repository's metadata where (spec §9.3).
+    /// The owner of `<root>/mere` publishes into the shared cache. Any other
+    /// user refreshes into `~/.cache/mere/roots/<root-key>/repos/<identity>`
+    /// and reads the shared cache only when that owner's directory holds it.
+    fn resolveLocation(self: *RepoCache) RepoCacheError!void {
+        return self.resolveLocationAs(std.os.linux.geteuid());
+    }
+
+    fn resolveLocationAs(self: *RepoCache, euid: std.posix.uid_t) RepoCacheError!void {
+        if (self.location_resolved or self.is_local) return;
+        const owner = try rootOwner(self.ctx) orelse {
+            self.location_resolved = true;
+            return;
+        };
+        // Root may write anywhere, and must never write into the home a
+        // preserved HOME names (sudo): it keeps the shared cache.
+        if (owner == euid or euid == 0) {
+            self.owns_root = owner == euid;
+            self.location_resolved = true;
+            return;
+        }
+        const base = path.getDefaultMereCacheDirectory(self.ctx) catch |err| {
+            if (err == error.OutOfMemory) return RepoCacheError.OutOfMemory;
+            // Without a home there is nowhere of the user's own to write,
+            // so the shared cache is used exactly as before.
+            self.ctx.debug("repository {s}: no per-user cache ({s}); using the shared cache only", .{ self.name, @errorName(err) });
+            self.location_resolved = true;
+            return;
+        };
+        defer self.ctx.allocator.free(base);
+        // An empty or relative HOME is no home either.
+        if (!std.fs.path.isAbsolute(base)) {
+            self.ctx.debug("repository {s}: home {s} is not absolute; using the shared cache only", .{ self.name, base });
+            self.location_resolved = true;
+            return;
+        }
+        const key = rootKey(self.ctx.allocator, self.ctx.root_path) catch return RepoCacheError.OutOfMemory;
+        self.user_dir = std.fs.path.join(self.ctx.allocator, &.{ base, "roots", &key, "repos", std.fs.path.basename(self.shared_dir) }) catch
+            return RepoCacheError.OutOfMemory;
+        self.shared_owner = owner;
+        self.location_resolved = true;
+    }
+
+    /// The shared cache is worth reading by a per-user cache reader only when
+    /// the root's owner owns it and no one else can write it: metadata is
+    /// verified either way, but a copy another user planted could hold back
+    /// updates. A directory left writable by others is never trusted.
+    fn sharedTrusted(self: *RepoCache) bool {
+        const st = pathStat(self.ctx.allocator, self.shared_dir, false) catch |err| {
+            self.ctx.debug("repository {s}: shared cache {s} not inspected: {s}", .{ self.name, self.shared_dir, @errorName(err) });
+            return false;
+        };
+        const linux = std.os.linux;
+        if (st.mode & linux.S.IFMT != linux.S.IFDIR or st.uid != self.shared_owner or st.mode & 0o022 != 0) return false;
+        // The record of the last sync is written only after a publication,
+        // so the owner's record means the owner published `current` too; one
+        // left by another user while the directory was writable does not.
+        const record = std.fs.path.join(self.ctx.allocator, &.{ self.shared_dir, last_sync_filename }) catch {
+            self.ctx.debug("repository {s}: no memory to inspect the shared cache", .{self.name});
+            return false;
+        };
+        defer self.ctx.allocator.free(record);
+        const record_st = pathStat(self.ctx.allocator, record, false) catch |err| {
+            self.ctx.debug("repository {s}: {s} not inspected: {s}", .{ self.name, record, @errorName(err) });
+            return false;
+        };
+        if (record_st.uid != self.shared_owner) return false;
+        // Nor may a `current` pointer someone else made choose the snapshot.
+        // A cache from before snapshots has none, and reads the flat pair.
+        const pointer = std.fs.path.join(self.ctx.allocator, &.{ self.shared_dir, "current" }) catch {
+            self.ctx.debug("repository {s}: no memory to inspect the shared cache", .{self.name});
+            return false;
+        };
+        defer self.ctx.allocator.free(pointer);
+        const pointer_st = pathStat(self.ctx.allocator, pointer, false) catch |err| {
+            if (err == error.FileNotFound) return true;
+            self.ctx.debug("repository {s}: {s} not inspected: {s}", .{ self.name, pointer, @errorName(err) });
+            return false;
+        };
+        return pointer_st.uid == self.shared_owner;
+    }
+
+    /// A per-user cache reader with nothing fresh to refresh from uses the
+    /// newer of the two verified-looking copies.
+    fn fallbackUsable(self: *RepoCache) RepoCacheError!bool {
+        const user_dir = self.user_dir orelse return cacheUsable(self);
+        return self.selectNewest(user_dir);
+    }
+
+    /// Point cache_dir at the newer usable copy, shared or the user's own.
+    /// Returns false, leaving cache_dir alone, when neither is usable.
+    fn selectNewest(self: *RepoCache, user_dir: []const u8) RepoCacheError!bool {
+        const previous = self.cache_dir;
+        self.cache_dir = user_dir;
+        const own = try candidateLastSync(self);
+        self.cache_dir = self.shared_dir;
+        const shared = if (self.sharedTrusted()) try candidateLastSync(self) else null;
+        if (shared) |shared_at| {
+            if (own == null or shared_at > own.?) return true;
+        }
+        if (own != null) {
+            self.cache_dir = user_dir;
+            return true;
+        }
+        self.cache_dir = previous;
+        return false;
     }
 
     fn invalidateRepository(self: *RepoCache) void {
@@ -645,6 +844,83 @@ fn cacheAgeSeconds(self: *RepoCache, now: u64) RepoCacheError!?u64 {
     const last_sync = try readLastSync(self, self.ctx.allocator);
     if (last_sync == null or now < last_sync.?) return null;
     return now - last_sync.?;
+}
+
+fn syncNow(options: SyncOptions) u64 {
+    return if (options.now) |forced| forced else @intCast(std.Io.Clock.real.now(path.currentIo()).toSeconds());
+}
+
+/// When `cache_dir` holds both files and a recorded sync, the time of that
+/// sync. A copy this user cannot read is simply not a candidate.
+fn candidateLastSync(self: *RepoCache) RepoCacheError!?u64 {
+    const at = readLastSync(self, self.ctx.allocator) catch |err| {
+        if (err == error.OutOfMemory) return RepoCacheError.OutOfMemory;
+        self.ctx.debug("repository cache {s} not usable: {s}", .{ self.cache_dir, @errorName(err) });
+        return @as(?u64, null);
+    } orelse return null;
+    const present = cacheFilesExist(self) catch |err| {
+        if (err == error.OutOfMemory) return RepoCacheError.OutOfMemory;
+        self.ctx.debug("repository cache {s} not usable: {s}", .{ self.cache_dir, @errorName(err) });
+        return @as(?u64, null);
+    };
+    return if (present) at else null;
+}
+
+/// Whether `cache_dir` is a usable copy synced within `interval_seconds`.
+fn candidateFresh(self: *RepoCache, now: u64, interval_seconds: u64) RepoCacheError!bool {
+    if (interval_seconds == 0) return false;
+    const at = try candidateLastSync(self) orelse return false;
+    return now >= at and now - at <= interval_seconds;
+}
+
+/// The owner of `<root>/mere`, or of the root itself before that exists;
+/// null when neither can be inspected.
+fn rootOwner(ctx: *mere.Context) RepoCacheError!?std.posix.uid_t {
+    const mere_dir = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere" }) catch return RepoCacheError.OutOfMemory;
+    defer ctx.allocator.free(mere_dir);
+    for ([_][]const u8{ mere_dir, ctx.root_path }) |candidate| {
+        return (pathStat(ctx.allocator, candidate, true) catch |err| switch (err) {
+            error.OutOfMemory => return RepoCacheError.OutOfMemory,
+            error.FileNotFound => continue,
+            else => {
+                ctx.debug("cannot inspect owner of {s}: {s}", .{ candidate, @errorName(err) });
+                return null;
+            },
+        }).uid;
+    }
+    return null;
+}
+
+const PathStat = struct { uid: std.posix.uid_t, mode: u32 };
+
+/// The owner and mode of `file_path`; `follow` decides whether a final
+/// symlink is followed or itself inspected.
+fn pathStat(allocator: std.mem.Allocator, file_path: []const u8, follow: bool) !PathStat {
+    const linux = std.os.linux;
+    const z = try allocator.dupeSentinel(u8, file_path, 0);
+    defer allocator.free(z);
+    var stx: linux.Statx = undefined;
+    const flags: u32 = if (follow) 0 else linux.AT.SYMLINK_NOFOLLOW;
+    switch (linux.errno(linux.statx(linux.AT.FDCWD, z, flags, .{ .UID = true, .MODE = true, .TYPE = true }, &stx))) {
+        .SUCCESS => {},
+        .NOENT, .NOTDIR => return error.FileNotFound,
+        .ACCES, .PERM => return error.PermissionDenied,
+        .NOMEM => return error.OutOfMemory,
+        else => return error.FileSystem,
+    }
+    if (!stx.mask.UID or !stx.mask.MODE) return error.FileSystem;
+    return .{ .uid = stx.uid, .mode = stx.mode };
+}
+
+/// Sixteen hex characters naming a root inside a user's cache, so that
+/// trees selected with `--root` keep their metadata apart. The path is
+/// normalized first, so `/mnt/t/` and `/mnt/t` share one cache.
+fn rootKey(allocator: std.mem.Allocator, root_path: []const u8) error{OutOfMemory}![16]u8 {
+    const normal = try std.fs.path.resolve(allocator, &.{root_path});
+    defer allocator.free(normal);
+    var digest: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
+    std.crypto.hash.Blake3.hash(normal, &digest, .{});
+    return std.fmt.bytesToHex(digest[0..8].*, .lower);
 }
 
 fn acquireSyncLock(self: *RepoCache) RepoCacheError!std.posix.fd_t {
@@ -1327,6 +1603,386 @@ test "sync still fails when the lock cannot be taken and there is no usable cach
         RepoCacheError.PermissionDenied,
         cache.sync(client, .{ .interval_seconds = 0 }, loaded_keys.items),
     );
+}
+
+/// A signed, empty repository served by a dummy client, for the per-user
+/// cache tests (#94). A real second uid needs root, so these tests make a
+/// RepoCache act as a user who does not own the root by setting the fields
+/// `resolveLocation` would.
+const UserCacheFixture = struct {
+    const th = @import("test_helpers.zig");
+    const db_url = "https://repo.example.com/shared/repo.db";
+    const sig_url = "https://repo.example.com/shared/repo.db.sig";
+
+    env: *th.TestEnv,
+    fingerprint: []const u8,
+    keys: [1]sign.LoadedKey,
+    bytes: []u8,
+    signature: [64]u8,
+    dummy: th.DummyClient,
+    vtable: download.TransferClient.VTable = .{ .download_file = th.dummy_download_file },
+
+    fn init(self: *UserCacheFixture) !void {
+        self.env = try th.createTestEnv();
+        const ctx = &self.env.ctx;
+        const keypair = try sign.generateKeyPair();
+        self.fingerprint = try keypair.public_key.fingerprint(ctx.allocator);
+        self.keys = .{.{ .public_key = keypair.public_key, .fingerprint = self.fingerprint, .path = "user-cache-fixture" }};
+        const fixture_dir = try std.fs.path.join(ctx.allocator, &.{ self.env.path, "fixture" });
+        defer ctx.allocator.free(fixture_dir);
+        {
+            var repo = try Repository.init(ctx, fixture_dir, false);
+            repo.deinit();
+        }
+        var fixture = try path.openExistingDir(fixture_dir);
+        defer fixture.close(path.currentIo());
+        self.bytes = try fixture.readFileAlloc(path.currentIo(), repo_history.REPO_DB_FILENAME, ctx.allocator, .limited(16 * 1024 * 1024));
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(self.bytes, &digest, .{});
+        self.signature = try sign.signBytes(&keypair.secret_key.key, &digest);
+        self.dummy = th.DummyClient.init(ctx.allocator);
+        self.vtable = .{ .download_file = th.dummy_download_file };
+    }
+
+    fn deinit(self: *UserCacheFixture) void {
+        const allocator = self.env.ctx.allocator;
+        self.dummy.deinit();
+        allocator.free(self.bytes);
+        allocator.free(self.fingerprint);
+        self.env.cleanup();
+        std.testing.allocator.destroy(self.env);
+    }
+
+    fn serve(self: *UserCacheFixture) !void {
+        try self.dummy.set(db_url, self.bytes);
+        try self.dummy.set(sig_url, &self.signature);
+    }
+
+    fn client(self: *UserCacheFixture) download.TransferClient {
+        return .{ .ptr = @ptrCast(&self.dummy), .vtable = &self.vtable };
+    }
+
+    /// A cache acting for the root's owner: the shared cache, as today.
+    fn ownerCache(self: *UserCacheFixture) !RepoCache {
+        return RepoCache.init(&self.env.ctx, "shared", "https://repo.example.com/shared", &.{self.fingerprint}, 100);
+    }
+
+    /// A cache acting for another user. The shared cache counts as the
+    /// root owner's only when `shared_trusted`.
+    fn userCache(self: *UserCacheFixture, shared_trusted: bool) !RepoCache {
+        const ctx = &self.env.ctx;
+        var cache = try self.ownerCache();
+        errdefer cache.deinit();
+        cache.user_dir = try std.fs.path.join(ctx.allocator, &.{ self.env.path, "home-cache", std.fs.path.basename(cache.shared_dir) });
+        const euid = std.os.linux.geteuid();
+        cache.shared_owner = if (shared_trusted) euid else euid +% 1;
+        cache.location_resolved = true;
+        return cache;
+    }
+};
+
+fn expectMissing(dir: []const u8) !void {
+    std.Io.Dir.accessAbsolute(path.currentIo(), dir, .{}) catch |err| {
+        try std.testing.expectEqual(error.FileNotFound, err);
+        return;
+    };
+    return error.TestUnexpectedResult;
+}
+
+test "resolveLocation keeps the shared cache for the root's owner" {
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var cache = try f.ownerCache();
+    defer cache.deinit();
+    try cache.resolveLocation();
+    try std.testing.expect(cache.user_dir == null);
+    try std.testing.expect(cache.location_resolved);
+    try std.testing.expect(cache.owns_root);
+
+    // A new shared directory is one no one else can add to.
+    try f.serve();
+    try cache.sync(f.client(), .{ .now = 100 }, &f.keys);
+    const st = try pathStat(f.env.ctx.allocator, cache.shared_dir, false);
+    try std.testing.expectEqual(@as(u32, 0), st.mode & 0o7022);
+}
+
+test "rootKey keeps roots apart and is stable" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqualSlices(u8, &try rootKey(a, "/"), &try rootKey(a, "/"));
+    try std.testing.expectEqualSlices(u8, &try rootKey(a, "/mnt/target"), &try rootKey(a, "/mnt/target/"));
+    try std.testing.expectEqualSlices(u8, &try rootKey(a, "/mnt/target"), &try rootKey(a, "/mnt/./x/../target"));
+    try std.testing.expect(!std.mem.eql(u8, &try rootKey(a, "/"), &try rootKey(a, "/mnt/target")));
+}
+
+test "a user who does not own the root refreshes into their own cache" {
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.serve();
+    var cache = try f.userCache(true);
+    defer cache.deinit();
+
+    try cache.sync(f.client(), .{ .now = 100 }, &f.keys);
+    try std.testing.expectEqualStrings(cache.user_dir.?, cache.cache_dir);
+    try expectMissing(cache.shared_dir);
+    try cache.ensureRepository(&f.keys);
+    try std.testing.expectEqualStrings(cache.user_dir.?, cache.cache_dir);
+}
+
+test "a user reads a fresh shared cache without downloading" {
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.serve();
+    {
+        var owner = try f.ownerCache();
+        defer owner.deinit();
+        try owner.sync(f.client(), .{ .now = 100 }, &f.keys);
+    }
+    // Nothing is served now: a download would fail the sync.
+    f.dummy.deinit();
+    f.dummy = UserCacheFixture.th.DummyClient.init(f.env.ctx.allocator);
+
+    var cache = try f.userCache(true);
+    defer cache.deinit();
+    try cache.sync(f.client(), .{ .now = 150, .interval_seconds = 900 }, &f.keys);
+    try std.testing.expectEqualStrings(cache.shared_dir, cache.cache_dir);
+    try expectMissing(cache.user_dir.?);
+    try cache.ensureRepository(&f.keys);
+}
+
+test "a user ignores a shared cache the root's owner does not own" {
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.serve();
+    {
+        var owner = try f.ownerCache();
+        defer owner.deinit();
+        try owner.sync(f.client(), .{ .now = 100 }, &f.keys);
+    }
+    f.dummy.deinit();
+    f.dummy = UserCacheFixture.th.DummyClient.init(f.env.ctx.allocator);
+
+    var cache = try f.userCache(false);
+    defer cache.deinit();
+    // Fresh as it is, the shared copy is not used, and the failed refresh
+    // has nothing of the user's own to fall back to.
+    if (cache.sync(f.client(), .{ .now = 150, .interval_seconds = 900 }, &f.keys)) |_| {
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    try std.testing.expectEqualStrings(cache.user_dir.?, cache.cache_dir);
+}
+
+test "a failed refresh falls back to the newer of the shared and own caches" {
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.serve();
+    {
+        var mine = try f.userCache(true);
+        defer mine.deinit();
+        try mine.sync(f.client(), .{ .now = 100, .force = true }, &f.keys);
+    }
+    {
+        var owner = try f.ownerCache();
+        defer owner.deinit();
+        try owner.sync(f.client(), .{ .now = 200 }, &f.keys);
+    }
+    f.dummy.deinit();
+    f.dummy = UserCacheFixture.th.DummyClient.init(f.env.ctx.allocator);
+
+    // Both copies are stale at 5000, the refresh fails, the shared is newer.
+    var cache = try f.userCache(true);
+    defer cache.deinit();
+    try cache.sync(f.client(), .{ .now = 5000, .interval_seconds = 900 }, &f.keys);
+    try std.testing.expectEqualStrings(cache.shared_dir, cache.cache_dir);
+
+    // Strict sync never falls back.
+    var strict = try f.userCache(true);
+    defer strict.deinit();
+    if (strict.sync(f.client(), .{ .now = 5000, .force = true, .allow_stale_fallback = false }, &f.keys)) |_| {
+        return error.TestUnexpectedResult;
+    } else |_| {}
+}
+
+test "without a sync a user reads the newer copy, and the other when it fails" {
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.serve();
+    {
+        var owner = try f.ownerCache();
+        defer owner.deinit();
+        try owner.sync(f.client(), .{ .now = 100 }, &f.keys);
+    }
+    {
+        var mine = try f.userCache(true);
+        defer mine.deinit();
+        try mine.sync(f.client(), .{ .now = 200, .force = true }, &f.keys);
+    }
+    {
+        var cache = try f.userCache(true);
+        defer cache.deinit();
+        try cache.ensureRepository(&f.keys);
+        try std.testing.expectEqualStrings(cache.user_dir.?, cache.cache_dir);
+    }
+
+    // A newer but unverifiable copy of the user's own must not hide the
+    // shared one.
+    var cache = try f.userCache(true);
+    defer cache.deinit();
+    const user_dir = cache.user_dir.?;
+    var dir = try path.openExistingDir(user_dir);
+    defer dir.close(path.currentIo());
+    // Drop the snapshot pointer so the legacy flat pair below is selected.
+    try dir.deleteFile(path.currentIo(), "current");
+    _ = try publish.replaceFile(dir, repo_history.REPO_DB_FILENAME, "not a database", .{});
+    _ = try publish.replaceFile(dir, repo_history.REPO_SIG_FILENAME, "not a signature", .{});
+    cache.cache_dir = user_dir;
+    try writeLastSync(&cache, 300);
+    cache.cache_dir = cache.shared_dir;
+    try cache.ensureRepository(&f.keys);
+    try std.testing.expectEqualStrings(cache.shared_dir, cache.cache_dir);
+}
+
+test "resolveLocation gives another user a cache under their home, keyed by root" {
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    const other = std.os.linux.geteuid() +% 1;
+    {
+        var cache = try f.ownerCache();
+        defer cache.deinit();
+        try cache.resolveLocationAs(if (other == 0) 2 else other);
+        const key = try rootKey(ctx.allocator, ctx.root_path);
+        const expected = try std.fs.path.join(ctx.allocator, &.{ f.env.path, ".cache", "mere", "roots", &key, "repos", std.fs.path.basename(cache.shared_dir) });
+        defer ctx.allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, cache.user_dir.?);
+        try std.testing.expectEqual(std.os.linux.geteuid(), cache.shared_owner);
+    }
+    {
+        // Root keeps the shared cache whatever HOME says.
+        var cache = try f.ownerCache();
+        defer cache.deinit();
+        try cache.resolveLocationAs(0);
+        try std.testing.expect(cache.user_dir == null);
+    }
+    // An empty or relative HOME is no home.
+    for ([_][]const u8{ "relative-home", "" }) |home| {
+        ctx.home_dir = home;
+        defer ctx.home_dir = f.env.path;
+        var cache = try f.ownerCache();
+        defer cache.deinit();
+        try cache.resolveLocationAs(if (other == 0) 2 else other);
+        try std.testing.expect(cache.user_dir == null);
+    }
+}
+
+test "a shared cache others can write is not trusted, and the owner leaves its mode" {
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.serve();
+    var owner = try f.ownerCache();
+    defer owner.deinit();
+    try owner.sync(f.client(), .{ .now = 100 }, &f.keys);
+
+    var cache = try f.userCache(true);
+    defer cache.deinit();
+    try std.testing.expect(cache.sharedTrusted());
+    {
+        // As an older release left it.
+        var dir = try path.openExistingDir(cache.shared_dir);
+        defer dir.close(path.currentIo());
+        try dir.setPermissions(path.currentIo(), .fromMode(0o1777));
+    }
+    try std.testing.expect(!cache.sharedTrusted());
+    // Tightening it in place would drop the sticky protections over what
+    // others may have left in it, so the owner's refresh leaves the mode.
+    try owner.sync(f.client(), .{ .now = 200, .force = true }, &f.keys);
+    try std.testing.expect(!cache.sharedTrusted());
+    const st = try pathStat(f.env.ctx.allocator, cache.shared_dir, false);
+    try std.testing.expectEqual(@as(u32, 0o1777), st.mode & 0o7777);
+}
+
+test "a user whose cache cannot be made still reads a stale trusted shared copy" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.serve();
+    {
+        var owner = try f.ownerCache();
+        defer owner.deinit();
+        try owner.sync(f.client(), .{ .now = 100 }, &f.keys);
+    }
+    // A home that cannot be written, as for HOME=/nonexistent.
+    const ctx = &f.env.ctx;
+    const locked = try std.fs.path.join(ctx.allocator, &.{ f.env.path, "locked-home" });
+    defer ctx.allocator.free(locked);
+    try path.ensureDirExists(locked);
+    var locked_dir = try path.openExistingDir(locked);
+    defer locked_dir.close(path.currentIo());
+    try locked_dir.setPermissions(path.currentIo(), .fromMode(0o555));
+    defer locked_dir.setPermissions(path.currentIo(), .fromMode(0o755)) catch {};
+
+    var cache = try f.userCache(true);
+    defer cache.deinit();
+    ctx.allocator.free(cache.user_dir.?);
+    cache.user_dir = try std.fs.path.join(ctx.allocator, &.{ locked, ".cache", "mere", "repos", "x" });
+    try cache.sync(f.client(), .{ .now = 5000, .interval_seconds = 900 }, &f.keys);
+    try std.testing.expectEqualStrings(cache.shared_dir, cache.cache_dir);
+    try cache.ensureRepository(&f.keys);
+
+    // Strict sync still reports the failure.
+    var strict = try f.userCache(true);
+    defer strict.deinit();
+    ctx.allocator.free(strict.user_dir.?);
+    strict.user_dir = try std.fs.path.join(ctx.allocator, &.{ locked, ".cache", "mere", "repos", "x" });
+    try std.testing.expectError(RepoCacheError.PermissionDenied, strict.sync(f.client(), .{ .now = 5000, .force = true, .allow_stale_fallback = false }, &f.keys));
+}
+
+test "without a sync a user with no usable copy does not read an untrusted shared one" {
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.serve();
+    {
+        var owner = try f.ownerCache();
+        defer owner.deinit();
+        try owner.sync(f.client(), .{ .now = 100 }, &f.keys);
+    }
+    var cache = try f.userCache(false);
+    defer cache.deinit();
+    if (cache.ensureRepository(&f.keys)) |_| return error.TestUnexpectedResult else |_| {}
+    try std.testing.expectEqualStrings(cache.user_dir.?, cache.cache_dir);
+}
+
+test "after a strict sync a user does not turn to the shared copy" {
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.serve();
+    {
+        var owner = try f.ownerCache();
+        defer owner.deinit();
+        try owner.sync(f.client(), .{ .now = 100 }, &f.keys);
+    }
+    var cache = try f.userCache(true);
+    defer cache.deinit();
+    try cache.sync(f.client(), .{ .now = 200, .force = true, .allow_stale_fallback = false }, &f.keys);
+    try std.testing.expectEqualStrings(cache.user_dir.?, cache.cache_dir);
+    // The refreshed copy goes bad before it is opened.
+    var dir = try path.openExistingDir(cache.user_dir.?);
+    defer dir.close(path.currentIo());
+    try dir.deleteFile(path.currentIo(), "current");
+    _ = try publish.replaceFile(dir, repo_history.REPO_DB_FILENAME, "not a database", .{});
+    _ = try publish.replaceFile(dir, repo_history.REPO_SIG_FILENAME, "not a signature", .{});
+    if (cache.ensureRepository(&f.keys)) |_| return error.TestUnexpectedResult else |_| {}
+    try std.testing.expectEqualStrings(cache.user_dir.?, cache.cache_dir);
 }
 
 test "ensurePackageArchiveCached uses dummy HTTP client" {
