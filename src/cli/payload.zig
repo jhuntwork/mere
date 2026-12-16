@@ -24,9 +24,17 @@ pub const ProfileSummary = struct {
     };
 };
 
+pub const Generations = struct {
+    /// The profile's name; owned.
+    profile: []u8,
+    /// Oldest first.
+    list: []GenerationSummary,
+};
+
 pub const GenerationSummary = struct {
     number: u32,
-    /// The generation the system profile points at.
+    /// The profile's active generation: the one `current` points at, or
+    /// for a named profile whose `current` is missing, the one read instead.
     current: bool,
     /// Has a GC root, so `mere store clean` keeps what it references.
     rooted: bool,
@@ -174,9 +182,8 @@ pub const Payload = union(enum) {
     /// `mere profile list`: every profile, sorted by name. Null when the
     /// profiles directory does not exist.
     profiles: ?[]ProfileSummary,
-    /// `mere store generation list`: the system profile's generations, oldest
-    /// first.
-    generations: []GenerationSummary,
+    /// `mere store generation list`: a profile's generations.
+    generations: Generations,
     /// `mere store verify`: the report, whether or not it found issues. A
     /// report with issues is returned with a failure.
     verification: Verification,
@@ -214,7 +221,10 @@ pub const Payload = union(enum) {
                 for (profiles) |profile| allocator.free(profile.name);
                 allocator.free(profiles);
             },
-            .generations => |generations| allocator.free(generations),
+            .generations => |generations| {
+                allocator.free(generations.profile);
+                allocator.free(generations.list);
+            },
             .verification => |*verification| verification.report.deinit(allocator),
             .etc_status => |*status| status.deinit(),
             .etc_diff => |*etc_diff| {
@@ -260,7 +270,7 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
     switch (payload.*) {
         .search_hits => |hits| for (hits) |hit| renderSearchHit(ctx, phase, hit),
         .profiles => |maybe| renderProfiles(ctx, phase, maybe),
-        .generations => |generations| renderGenerations(ctx, phase, generations),
+        .generations => |*generations| renderGenerations(ctx, phase, generations),
         .verification => |*verification| renderVerification(ctx, phase, verification),
         .etc_status => |*status| renderEtcStatus(ctx, phase, status),
         .etc_diff => |*etc_diff| renderEtcDiff(ctx, phase, etc_diff),
@@ -361,8 +371,7 @@ pub const ProfilesView = struct {
 };
 
 pub const GenerationsView = struct {
-    /// The profile the generations belong to. Only the system profile keeps
-    /// generations.
+    /// The profile the generations belong to.
     profile: []const u8,
     /// Oldest first; empty when the profile has none.
     generations: []const GenerationSummary,
@@ -638,7 +647,7 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
             };
             try jw.write(ProfilesView{ .profiles = views });
         },
-        .generations => |generations| try jw.write(GenerationsView{ .profile = "system", .generations = generations }),
+        .generations => |generations| try jw.write(GenerationsView{ .profile = generations.profile, .generations = generations.list }),
         .verification => |*verification| {
             const report = &verification.report;
             const issues = try arena.alloc(VerificationView.Issue, report.issues.items.len);
@@ -760,13 +769,13 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
     }
 }
 
-fn renderGenerations(ctx: *mere.Context, phase: ?ui.Phase, generations: []const GenerationSummary) void {
-    if (generations.len == 0) {
+fn renderGenerations(ctx: *mere.Context, phase: ?ui.Phase, generations: *const Generations) void {
+    if (generations.list.len == 0) {
         emit.resultLine(ctx, phase, "No generations found");
         return;
     }
-    emit.resultLine(ctx, phase, "Generations for profile 'system':");
-    for (generations) |generation| {
+    emit.resultFmt(ctx, phase, "Generations for profile '{s}':", .{generations.profile});
+    for (generations.list) |generation| {
         var flags_buf: [3]u8 = undefined;
         var flags_len: usize = 0;
         for ([_]struct { bool, u8 }{

@@ -248,10 +248,16 @@ fn prepareForChangeAs(ctx: *Context, store_root: []const u8, profile_dir: []cons
     var dir = openProfile(profile_dir) catch |err|
         return ctx.fail(mapFsError(err), profile_dir, "failed to open profile directory");
     defer dir.close(io);
+    try checkOwner(ctx, dir, profile_dir, euid);
+    return prepareIn(ctx, store_root, dir, profile_dir);
+}
+
+/// Refuse a change to the profile open as `dir` unless `euid` owns the
+/// directory (§15.3.1).
+fn checkOwner(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8, euid: std.os.linux.uid_t) PrepareError!void {
     const owner = ownerOf(dir) catch |err|
         return ctx.fail(err, profile_dir, "failed to read the profile directory's owner");
     try requireOwner(ctx, profile_dir, owner.uid, euid);
-    return prepareIn(ctx, store_root, dir, profile_dir);
 }
 
 /// Refuse a change to a profile whose directory `owner_uid` owns, made
@@ -262,6 +268,123 @@ fn requireOwner(ctx: *Context, profile_dir: []const u8, owner_uid: std.os.linux.
         .subject = profile_dir,
         .hint = "run the command as the user who owns the profile directory",
     }, "the profile directory belongs to uid {d}; only its owner may change the profile", .{owner_uid});
+}
+
+pub const ManageError = PrepareError || error{ ProfileNotFound, GenerationNotFound, CannotDeleteActive };
+
+/// A named profile open to manage its generations (§15.10).
+pub const Managed = struct {
+    dir: std.Io.Dir,
+    /// The generation `current` names; null when nothing is installed.
+    current: ?u32,
+
+    pub fn close(self: *Managed) void {
+        self.dir.close(path.currentIo());
+    }
+};
+
+/// Open an existing named profile to keep, unkeep or delete its
+/// generations. Managing generations is a change, so it runs only as the
+/// directory's owner, and the profile is first prepared as for any change
+/// (prepareIn): after that `current` names the active realization, however
+/// it was found. The caller holds the store lock.
+pub fn openForManagement(ctx: *Context, store_root: []const u8, profile_dir: []const u8) ManageError!Managed {
+    return openForManagementAs(ctx, store_root, profile_dir, std.os.linux.geteuid());
+}
+
+fn openForManagementAs(ctx: *Context, store_root: []const u8, profile_dir: []const u8, euid: std.os.linux.uid_t) ManageError!Managed {
+    const io = path.currentIo();
+    var dir = openProfile(profile_dir) catch |err| return switch (err) {
+        error.FileNotFound => ctx.fail(error.ProfileNotFound, profile_dir, null),
+        else => ctx.fail(mapFsError(err), profile_dir, "failed to open profile directory"),
+    };
+    errdefer dir.close(io);
+    try checkOwner(ctx, dir, profile_dir, euid);
+    const prepared = try prepareIn(ctx, store_root, dir, profile_dir);
+    return .{ .dir = dir, .current = prepared.current };
+}
+
+/// Mark `gen-<number>` as explicitly kept, with an optional note (§12).
+pub fn keepGeneration(ctx: *Context, managed: Managed, profile_dir: []const u8, number: u32, note: ?[]const u8) ManageError!void {
+    const io = path.currentIo();
+    var gen_dir = try openManagedGeneration(ctx, managed, profile_dir, number);
+    defer gen_dir.close(io);
+    try writeMarker(ctx, gen_dir, profile_dir, KEEP_MARKER, "");
+    if (note) |text| try writeMarker(ctx, gen_dir, profile_dir, KEEP_NOTE, text);
+}
+
+/// Remove `gen-<number>`'s keep marker and note, if any. The generation may
+/// still be kept by the retention window.
+pub fn unkeepGeneration(ctx: *Context, managed: Managed, profile_dir: []const u8, number: u32) ManageError!void {
+    const io = path.currentIo();
+    var gen_dir = try openManagedGeneration(ctx, managed, profile_dir, number);
+    defer gen_dir.close(io);
+    for ([_][]const u8{ KEEP_MARKER, KEEP_NOTE }) |name| {
+        gen_dir.deleteFile(io, name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return ctx.failFmt(mapFsError(err), profile_dir, "failed to remove gen-{d}/{s}", .{ number, name }),
+        };
+    }
+}
+
+/// Delete `gen-<number>`, unless it is the active realization.
+pub fn deleteGeneration(ctx: *Context, managed: Managed, profile_dir: []const u8, number: u32) ManageError!void {
+    if (managed.current == number) {
+        return ctx.failFmt(error.CannotDeleteActive, profile_dir, "gen-{d} is the profile's current generation", .{number});
+    }
+    var gen_dir = try openManagedGeneration(ctx, managed, profile_dir, number);
+    gen_dir.close(path.currentIo());
+    removeGeneration(managed.dir, number) catch |err|
+        return ctx.failFmt(err, profile_dir, "failed to delete gen-{d}", .{number});
+}
+
+fn openManagedGeneration(ctx: *Context, managed: Managed, profile_dir: []const u8, number: u32) ManageError!std.Io.Dir {
+    return openGeneration(managed.dir, number) catch |err| return switch (err) {
+        error.FileNotFound => ctx.failFmt(error.GenerationNotFound, profile_dir, "the profile has no gen-{d}", .{number}),
+        error.NotDir, error.SymLinkLoop => ctx.failFmt(error.InvalidInput, profile_dir, "gen-{d} is not a generation directory", .{number}),
+        else => ctx.failFmt(mapFsError(err), profile_dir, "failed to open gen-{d}", .{number}),
+    };
+}
+
+fn writeMarker(ctx: *Context, gen_dir: std.Io.Dir, profile_dir: []const u8, name: []const u8, text: []const u8) ManageError!void {
+    const io = path.currentIo();
+    var file = gen_dir.createFile(io, name, .{}) catch |err|
+        return ctx.failFmt(mapFsError(err), profile_dir, "failed to write {s}", .{name});
+    defer file.close(io);
+    file.writeStreamingAll(io, text) catch |err|
+        return ctx.failFmt(mapFsError(err), profile_dir, "failed to write {s}", .{name});
+}
+
+/// One generation as `mere store generation list` reports it.
+pub const GenerationState = struct {
+    number: u32,
+    /// The active realization (rules 1, 3 and 4 of §15.3.1).
+    active: bool,
+    /// In the set `mere store clean` takes roots from.
+    rooted: bool,
+    /// Holds a keep marker.
+    kept: bool,
+};
+
+/// The generations of the profile open as `dir`, ascending. A broken
+/// profile lists its generations with none active, so they can still be
+/// seen. Caller frees.
+pub fn generationStates(allocator: std.mem.Allocator, store_root: []const u8, dir: std.Io.Dir) Error![]GenerationState {
+    var kept = try retention(allocator, store_root, dir, @import("gcroots.zig").DEFAULT_RETENTION_COUNT);
+    defer kept.deinit(allocator);
+    const active: ?u32 = switch (try resolveIn(allocator, store_root, dir)) {
+        .realization => |r| r.generation,
+        else => null,
+    };
+    const states = allocator.alloc(GenerationState, kept.all.len) catch return error.OutOfMemory;
+    errdefer allocator.free(states);
+    for (kept.all, states) |number, *state| state.* = .{
+        .number = number,
+        .active = active == number,
+        .rooted = kept.keeps(number),
+        .kept = try hasKeepMarker(dir, number),
+    };
+    return states;
 }
 
 /// prepareForChange for the profile open as `dir`, as openProfile opens it;
@@ -633,6 +756,7 @@ fn hasKeepMarker(dir: std.Io.Dir, number: u32) Error!bool {
 }
 
 const KEEP_MARKER = @import("gcroots.zig").KEEP_MARKER;
+const KEEP_NOTE = @import("gcroots.zig").KEEP_NOTE;
 
 /// Remove `gen-<number>` from the profile, following no link.
 pub fn removeGeneration(dir: std.Io.Dir, number: u32) Error!void {
@@ -974,6 +1098,155 @@ test "prepareForChange refuses a profile directory that is a link" {
     defer target.close(io);
     var it = target.iterate();
     try testing.expectEqual(@as(?std.Io.Dir.Entry, null), try it.next(io));
+}
+
+fn expectEntries(dir_path: []const u8, comptime names: []const []const u8) !void {
+    const io = path.currentIo();
+    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        count += 1;
+        for (names) |name| {
+            if (std.mem.eql(u8, name, entry.name)) break;
+        } else {
+            std.debug.print("unexpected entry {s}\n", .{entry.name});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expectEqual(names.len, count);
+}
+
+test "managing generations is refused unless its user owns the profile directory" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    try f.realization("gen-1", 1);
+    try f.realization("gen-2", 2);
+    try f.link("current", "gen-2");
+    const euid = std.os.linux.geteuid();
+    const other: std.os.linux.uid_t = if (euid == 0) 1000 else 0;
+
+    try testing.expectError(error.PermissionDenied, openForManagementAs(ctx, f.store_root, f.profile_dir, other));
+    try testing.expectEqualStrings("run the command as the user who owns the profile directory", ctx.getDiagnosticContext().hint.?);
+    // Refused before anything was touched: not even the compatibility link.
+    try expectEntries(f.profile_dir, &.{ "gen-1", "gen-2", "current" });
+}
+
+test "managing a missing profile fails as not found and creates nothing" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    const a = ctx.allocator;
+    const absent = try std.fs.path.join(a, &.{ f.env.path, "mere", "profiles", "absent" });
+    defer a.free(absent);
+    try testing.expectError(error.ProfileNotFound, openForManagement(ctx, f.store_root, absent));
+    try testing.expectError(error.FileNotFound, openProfile(absent));
+}
+
+test "keep and unkeep a named profile's generation" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    const a = ctx.allocator;
+    for ([_]u32{ 1, 2, 3, 4 }) |n| {
+        var buf: [generation_name_max]u8 = undefined;
+        try f.realization(generationName(&buf, n), n);
+    }
+    try f.link("current", "gen-4");
+
+    var managed = try openForManagement(ctx, f.store_root, f.profile_dir);
+    defer managed.close();
+    try keepGeneration(ctx, managed, f.profile_dir, 1, "known good");
+    const note_path = try std.fs.path.join(a, &.{ f.profile_dir, "gen-1", KEEP_NOTE });
+    defer a.free(note_path);
+    const note = try std.Io.Dir.cwd().readFileAlloc(path.currentIo(), note_path, a, .limited(64));
+    defer a.free(note);
+    try testing.expectEqualStrings("known good", note);
+
+    {
+        const states = try generationStates(a, f.store_root, managed.dir);
+        defer a.free(states);
+        try testing.expectEqualSlices(GenerationState, &.{
+            .{ .number = 1, .active = false, .rooted = true, .kept = true },
+            .{ .number = 2, .active = false, .rooted = false, .kept = false },
+            .{ .number = 3, .active = false, .rooted = true, .kept = false },
+            .{ .number = 4, .active = true, .rooted = true, .kept = false },
+        }, states);
+    }
+
+    try unkeepGeneration(ctx, managed, f.profile_dir, 1);
+    try expectEntries(std.fs.path.dirname(note_path).?, &.{generation.MANIFEST_FILENAME});
+    // Unkeeping twice is harmless; a generation that is not there is not.
+    try unkeepGeneration(ctx, managed, f.profile_dir, 1);
+    try testing.expectError(error.GenerationNotFound, keepGeneration(ctx, managed, f.profile_dir, 9, null));
+    try testing.expectEqualStrings("the profile has no gen-9", ctx.getDiagnosticContext().details.?);
+}
+
+test "delete refuses the active generation, however it was found" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    // Rule 3: gen-2 is a root/ an interrupted conversion renamed.
+    try f.realization("gen-1", 1);
+    try f.realization("gen-2", null);
+
+    var managed = try openForManagement(ctx, f.store_root, f.profile_dir);
+    defer managed.close();
+    // Preparing published current, so the active generation is final.
+    try testing.expectEqual(@as(?u32, 2), managed.current);
+    try testing.expectError(error.CannotDeleteActive, deleteGeneration(ctx, managed, f.profile_dir, 2));
+    try testing.expectEqualStrings("gen-2 is the profile's current generation", ctx.getDiagnosticContext().details.?);
+
+    try deleteGeneration(ctx, managed, f.profile_dir, 1);
+    try expectEntries(f.profile_dir, &.{ "gen-2", "current", "root" });
+    try testing.expectError(error.GenerationNotFound, deleteGeneration(ctx, managed, f.profile_dir, 1));
+}
+
+test "delete refuses the only generation of a profile that lost current" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    // Rule 4: a first publish interrupted before `current`.
+    try f.realization("gen-1", 1);
+
+    var managed = try openForManagement(ctx, f.store_root, f.profile_dir);
+    defer managed.close();
+    try testing.expectEqual(@as(?u32, 1), managed.current);
+    try expectRealization(try f.resolve(), .current, 1);
+    try testing.expectError(error.CannotDeleteActive, deleteGeneration(ctx, managed, f.profile_dir, 1));
+    try expectEntries(f.profile_dir, &.{ "gen-1", "current", "root" });
+}
+
+test "delete refuses a link where a generation is expected" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    try f.realization("gen-1", 1);
+    try f.link("current", "gen-1");
+    try f.link("gen-2", "gen-1");
+
+    var managed = try openForManagement(ctx, f.store_root, f.profile_dir);
+    defer managed.close();
+    try testing.expectError(error.InvalidInput, deleteGeneration(ctx, managed, f.profile_dir, 2));
+    try expectEntries(f.profile_dir, &.{ "gen-1", "gen-2", "current", "root" });
+}
+
+test "a broken profile lists its generations with none active" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const a = f.env.ctx.allocator;
+    try f.realization("gen-1", 1);
+    try f.realization("gen-2", 2);
+    var dir = try openProfile(f.profile_dir);
+    defer dir.close(path.currentIo());
+    const states = try generationStates(a, f.store_root, dir);
+    defer a.free(states);
+    try testing.expectEqualSlices(GenerationState, &.{
+        .{ .number = 1, .active = false, .rooted = true, .kept = false },
+        .{ .number = 2, .active = false, .rooted = true, .kept = false },
+    }, states);
 }
 
 test "rule 5: generations no rule selects are broken" {

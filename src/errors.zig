@@ -313,6 +313,8 @@ pub fn getUserFriendlyMessage(err: anyerror) []const u8 {
         error.UserNamespacesDisabled => "user namespaces are disabled on this system",
         error.OverlayFsUnavailable => "overlayfs is not available on this system",
         error.ProfileNotFound => "profile not found",
+        error.GenerationNotFound => "generation not found",
+        error.CannotDeleteActive => "cannot delete the active generation",
         error.WorkspaceNotFound => "build workspace not found",
         error.MountPrivateError => "failed to make mounts private in the namespace",
         error.MountTmpfsError => "failed to mount a tmpfs in the namespace",
