@@ -1999,7 +1999,7 @@ Generation commands apply to any profile: the system profile by default, a named
 
 **`mere store generation delete <N>`**: Removes the generation directory and, for the system profile, its GC root. Error if generation is the profile's active realization (`current`, or as §15.3.1 finds it).
 
-**`mere store generation activate <N>`**: Switches the profile's `current` to an existing generation (§8). For the system profile this is system activation, with host integration.
+**`mere store generation activate <N>`**: Switches the profile's `current` to an existing generation (§8). For the system profile this is system activation, with host integration. For a named profile it only switches `current`, after checking that every store object the generation's manifest names is still present (with `--verify-store`, that each matches its hash): `mere store clean` may have removed the objects of a generation outside the retention window (§12).
 
 #### 15.11 Atomic Publishing
 

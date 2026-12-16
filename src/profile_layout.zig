@@ -24,6 +24,7 @@ const std = @import("std");
 const generation = @import("generation.zig");
 const path = @import("path.zig");
 const publish = @import("publish.zig");
+const store = @import("store.zig");
 const Context = @import("mere.zig").Context;
 const errors = @import("errors.zig");
 
@@ -336,6 +337,104 @@ pub fn deleteGeneration(ctx: *Context, managed: Managed, profile_dir: []const u8
     gen_dir.close(path.currentIo());
     removeGeneration(managed.dir, number) catch |err|
         return ctx.failFmt(err, profile_dir, "failed to delete gen-{d}", .{number});
+}
+
+pub const ActivateError = ManageError || error{CorruptData};
+
+/// How `activateGeneration` checks the target generation's store objects.
+pub const ObjectCheck = enum {
+    /// Each object is present as a directory.
+    presence,
+    /// Each object is present and its content matches its hash.
+    content,
+};
+
+/// Point the profile's `current` at `gen-<number>`, an existing generation
+/// (§15.10). The generation must be a real directory with a readable
+/// manifest whose store objects are all present: a generation outside the
+/// retention window may have lost them to `mere store clean` (§12).
+/// Returns false when `gen-<number>` is already the active realization,
+/// and changes nothing then.
+pub fn activateGeneration(
+    ctx: *Context,
+    managed: Managed,
+    store_root: []const u8,
+    profile_dir: []const u8,
+    number: u32,
+    check: ObjectCheck,
+) ActivateError!bool {
+    const io = path.currentIo();
+    var gen_dir = try openManagedGeneration(ctx, managed, profile_dir, number);
+    defer gen_dir.close(io);
+    if (managed.current == number) return false;
+
+    var manifest = generation.readManifestAt(ctx.allocator, store_root, gen_dir) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.PermissionDenied => ctx.failFmt(error.PermissionDenied, profile_dir, "failed to read gen-{d}/{s}", .{ number, generation.MANIFEST_FILENAME }),
+        error.GenerationNotFound => ctx.failFmt(error.InvalidInput, profile_dir, "gen-{d} has no {s}", .{ number, generation.MANIFEST_FILENAME }),
+        error.FileSystem => ctx.failFmt(error.FileSystem, profile_dir, "failed to read gen-{d}/{s}", .{ number, generation.MANIFEST_FILENAME }),
+        else => ctx.failFmt(error.InvalidInput, profile_dir, "gen-{d}/{s} is not a valid manifest", .{ number, generation.MANIFEST_FILENAME }),
+    };
+    defer manifest.deinit();
+    try requireObjects(ctx, &manifest, store_root, profile_dir, number, check);
+
+    try publishCurrent(ctx, managed.dir, profile_dir, number);
+    return true;
+}
+
+/// Fail unless every store object `manifest` names is present in the
+/// store, and with `.content` matches its hash. Objects are opened as
+/// entries of the store directory, never by a path the manifest could
+/// steer elsewhere.
+fn requireObjects(
+    ctx: *Context,
+    manifest: *const generation.GenerationManifest,
+    store_root: []const u8,
+    profile_dir: []const u8,
+    number: u32,
+    check: ObjectCheck,
+) ActivateError!void {
+    const io = path.currentIo();
+    var store_dir = std.Io.Dir.openDirAbsolute(io, store_root, .{}) catch |err|
+        return ctx.fail(mapFsError(err), store_root, "failed to open the store");
+    defer store_dir.close(io);
+
+    for (manifest.packages.items) |pkg| {
+        const name = storeEntryName(store_root, pkg.store_path) orelse
+            return ctx.failFmt(error.InvalidInput, profile_dir, "gen-{d}/{s} names an invalid store object for {s}", .{ number, generation.MANIFEST_FILENAME, pkg.name });
+        var object = store_dir.openDir(io, name, .{ .follow_symlinks = false }) catch |err| return switch (err) {
+            error.FileNotFound => ctx.failWith(error.FileSystem, .{
+                .subject = pkg.store_path,
+                .hint = "activate a generation whose packages are still in the store",
+            }, "gen-{d} needs {s}, which is no longer in the store", .{ number, pkg.name }),
+            error.NotDir, error.SymLinkLoop => ctx.failFmt(error.FileSystem, pkg.store_path, "gen-{d} needs {s}, but the store holds something other than its object directory", .{ number, pkg.name }),
+            else => ctx.fail(mapFsError(err), pkg.store_path, "failed to open store object"),
+        };
+        object.close(io);
+        if (check == .content) {
+            _ = store.verifyObjectContent(ctx, pkg.store_path, pkg.content_hash) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.PermissionDenied => error.PermissionDenied,
+                error.CorruptData => error.CorruptData,
+                error.InvalidInput => error.InvalidInput,
+                error.FileSystem => error.FileSystem,
+                // verifyObjectContent records the errors above itself.
+                else => ctx.failFmt(error.FileSystem, pkg.store_path, "failed to verify {s}'s store object: {s}", .{ pkg.name, @errorName(err) }),
+            };
+        }
+    }
+}
+
+/// The store directory entry `store_path` names, when it is one entry of
+/// `store_root`.
+fn storeEntryName(store_root: []const u8, store_path: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, store_path, store_root)) return null;
+    const rest = store_path[store_root.len..];
+    if (rest.len < 2 or rest[0] != '/') return null;
+    const name = rest[1..];
+    if (std.mem.findScalar(u8, name, '/') != null) return null;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return null;
+    return name;
 }
 
 fn openManagedGeneration(ctx: *Context, managed: Managed, profile_dir: []const u8, number: u32) ManageError!std.Io.Dir {
@@ -1231,6 +1330,197 @@ test "delete refuses a link where a generation is expected" {
     defer managed.close();
     try testing.expectError(error.InvalidInput, deleteGeneration(ctx, managed, f.profile_dir, 2));
     try expectEntries(f.profile_dir, &.{ "gen-1", "gen-2", "current", "root" });
+}
+
+const test_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+/// Make `gen-<number>` a generation whose manifest names one package,
+/// `foo` 1.0, and put its store object in the store when `present`.
+fn generationWithObject(f: *Fixture, number: u32, present: bool) !void {
+    return generationWithHash(f, number, test_hash, present);
+}
+
+/// generationWithObject for the object whose content hash is `hash`.
+fn generationWithHash(f: *Fixture, number: u32, hash: []const u8, present: bool) !void {
+    const a = f.env.ctx.allocator;
+    var buf: [generation_name_max]u8 = undefined;
+    const dir_path = try std.fs.path.join(a, &.{ f.profile_dir, generationName(&buf, number) });
+    defer a.free(dir_path);
+    try path.ensureDirExists(dir_path);
+    const object = try objectPath(f, hash);
+    defer a.free(object);
+    if (present) try path.ensureDirExists(object);
+    var manifest = generation.GenerationManifest.init(a, number);
+    defer manifest.deinit();
+    try manifest.addPackage("foo", "1.0", 1, "x86_64", object, hash);
+    try generation.writeManifest(&f.env.ctx, dir_path, &manifest);
+}
+
+fn objectPath(f: *Fixture, hash: []const u8) ![]u8 {
+    const a = f.env.ctx.allocator;
+    const name = try a.print("{s}-foo-1.0", .{hash});
+    defer a.free(name);
+    return std.fs.path.join(a, &.{ f.store_root, name });
+}
+
+test "activate switches a named profile's current to an existing generation" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    try generationWithObject(&f, 1, true);
+    try f.realization("gen-2", 2);
+    try f.link("current", "gen-2");
+
+    var managed = try openForManagement(ctx, f.store_root, f.profile_dir);
+    defer managed.close();
+    try testing.expect(try activateGeneration(ctx, managed, f.store_root, f.profile_dir, 1, .presence));
+    try expectRealization(try f.resolve(), .current, 1);
+    // Every generation is kept; only the pointer moved.
+    try expectEntries(f.profile_dir, &.{ "gen-1", "gen-2", "current", "root" });
+
+    try testing.expectError(error.GenerationNotFound, activateGeneration(ctx, managed, f.store_root, f.profile_dir, 9, .presence));
+    try testing.expectEqualStrings("the profile has no gen-9", ctx.getDiagnosticContext().details.?);
+}
+
+test "activating is refused unless its user owns the profile directory" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    try generationWithObject(&f, 1, true);
+    try f.realization("gen-2", 2);
+    try f.link("current", "gen-2");
+    const euid = std.os.linux.geteuid();
+    const other: std.os.linux.uid_t = if (euid == 0) 1000 else 0;
+
+    // activateGeneration takes only a profile opened for management, which
+    // only its owner can open.
+    try testing.expectError(error.PermissionDenied, openForManagementAs(ctx, f.store_root, f.profile_dir, other));
+    try expectRealization(try f.resolve(), .current, 2);
+}
+
+test "activating the active generation changes nothing" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    try f.realization("gen-1", 1);
+    try f.link("current", "gen-1");
+
+    var managed = try openForManagement(ctx, f.store_root, f.profile_dir);
+    defer managed.close();
+    try testing.expect(!try activateGeneration(ctx, managed, f.store_root, f.profile_dir, 1, .presence));
+    try expectRealization(try f.resolve(), .current, 1);
+}
+
+test "activate refuses a generation whose store objects are gone" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    // As after `mere store clean` pruned an unkept generation's objects.
+    try generationWithObject(&f, 1, false);
+    try f.realization("gen-2", 2);
+    try f.link("current", "gen-2");
+
+    var managed = try openForManagement(ctx, f.store_root, f.profile_dir);
+    defer managed.close();
+    try testing.expectError(error.FileSystem, activateGeneration(ctx, managed, f.store_root, f.profile_dir, 1, .presence));
+    const record = ctx.getDiagnosticContext();
+    try testing.expectEqualStrings("gen-1 needs foo, which is no longer in the store", record.details.?);
+    try testing.expectEqualStrings("activate a generation whose packages are still in the store", record.hint.?);
+    try expectRealization(try f.resolve(), .current, 2);
+}
+
+test "activate refuses a generation without a manifest, or a link in its place" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    const a = ctx.allocator;
+    try f.realization("gen-2", 2);
+    try f.link("current", "gen-2");
+    const bare = try std.fs.path.join(a, &.{ f.profile_dir, "gen-1" });
+    defer a.free(bare);
+    try path.ensureDirExists(bare);
+    try f.link("gen-3", "gen-2");
+
+    var managed = try openForManagement(ctx, f.store_root, f.profile_dir);
+    defer managed.close();
+    try testing.expectError(error.InvalidInput, activateGeneration(ctx, managed, f.store_root, f.profile_dir, 1, .presence));
+    try testing.expectEqualStrings("gen-1 has no " ++ generation.MANIFEST_FILENAME, ctx.getDiagnosticContext().details.?);
+    try testing.expectError(error.InvalidInput, activateGeneration(ctx, managed, f.store_root, f.profile_dir, 3, .presence));
+    try testing.expectEqualStrings("gen-3 is not a generation directory", ctx.getDiagnosticContext().details.?);
+    try expectRealization(try f.resolve(), .current, 2);
+}
+
+test "activate with a content check refuses an object that does not match" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    try generationWithObject(&f, 1, true);
+    try f.realization("gen-2", 2);
+    try f.link("current", "gen-2");
+
+    var managed = try openForManagement(ctx, f.store_root, f.profile_dir);
+    defer managed.close();
+    // The object is an empty directory, so its content cannot match.
+    try testing.expectError(error.CorruptData, activateGeneration(ctx, managed, f.store_root, f.profile_dir, 1, .content));
+    try expectRealization(try f.resolve(), .current, 2);
+}
+
+test "activate with a content check accepts an object that matches" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    const a = ctx.allocator;
+    const io = path.currentIo();
+    // Build the object under a temporary name, then name it by its hash.
+    const staging = try std.fs.path.join(a, &.{ f.store_root, "staging" });
+    defer a.free(staging);
+    var object_dir = try path.makePathAndOpenDir(staging);
+    try object_dir.writeFile(io, .{ .sub_path = "tool", .data = "content" });
+    object_dir.close(io);
+    const hash = try @import("hash.zig").calculateStoreContentHash(a, staging, null);
+    defer a.free(hash);
+    const object = try objectPath(&f, hash);
+    defer a.free(object);
+    try std.Io.Dir.renameAbsolute(staging, object, io);
+
+    try generationWithHash(&f, 1, hash, true);
+    try f.realization("gen-2", 2);
+    try f.link("current", "gen-2");
+
+    var managed = try openForManagement(ctx, f.store_root, f.profile_dir);
+    defer managed.close();
+    try testing.expect(try activateGeneration(ctx, managed, f.store_root, f.profile_dir, 1, .content));
+    try expectRealization(try f.resolve(), .current, 1);
+}
+
+test "activate refuses a store entry that is not an object directory" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    const a = ctx.allocator;
+    const io = path.currentIo();
+    try generationWithObject(&f, 1, false);
+    try f.realization("gen-2", 2);
+    try f.link("current", "gen-2");
+    // A link in the store where gen-1's object should be.
+    const object = try objectPath(&f, test_hash);
+    defer a.free(object);
+    try std.Io.Dir.symLinkAbsolute(io, f.profile_dir, object, .{});
+
+    var managed = try openForManagement(ctx, f.store_root, f.profile_dir);
+    defer managed.close();
+    try testing.expectError(error.FileSystem, activateGeneration(ctx, managed, f.store_root, f.profile_dir, 1, .presence));
+    try testing.expectEqualStrings("gen-1 needs foo, but the store holds something other than its object directory", ctx.getDiagnosticContext().details.?);
+    try expectRealization(try f.resolve(), .current, 2);
+}
+
+test "storeEntryName accepts only one entry of the store" {
+    try testing.expectEqualStrings("abc-foo-1", storeEntryName("/s", "/s/abc-foo-1").?);
+    try testing.expectEqual(@as(?[]const u8, null), storeEntryName("/s", "/s/a/b"));
+    try testing.expectEqual(@as(?[]const u8, null), storeEntryName("/s", "/s/.."));
+    try testing.expectEqual(@as(?[]const u8, null), storeEntryName("/s", "/sx/a"));
+    try testing.expectEqual(@as(?[]const u8, null), storeEntryName("/s", "/s/"));
+    try testing.expectEqual(@as(?[]const u8, null), storeEntryName("/s", "/t/a"));
 }
 
 test "a broken profile lists its generations with none active" {

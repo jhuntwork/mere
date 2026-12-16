@@ -191,6 +191,31 @@ fn manageNamed(ctx: *mere.Context, name: []const u8, action: Action, gen_num: u3
     return null;
 }
 
+/// Switch a named profile's `current` to an existing generation. Only the
+/// profile's owner may (§15.10). Unlike the system profile there is no
+/// host integration and no GC root to update: a named profile's roots are
+/// read from its own directory.
+fn activateNamed(ctx: *mere.Context, name: []const u8, gen_num: u32, verify_store: bool) MereError!types.CommandResult {
+    const profile_dir = switch (try namedProfileDir(ctx, name)) {
+        .dir => |dir| dir,
+        .refused => |result| return result,
+    };
+    defer ctx.allocator.free(profile_dir);
+    const store_root = try storeRoot(ctx);
+    defer ctx.allocator.free(store_root);
+
+    if (try command.acquireStoreLockOrResult(ctx)) |result| return result;
+    defer ctx.releaseStoreLock();
+
+    var managed = profile_layout.openForManagement(ctx, store_root, profile_dir) catch |err|
+        return try command.errorResult(ctx, err, null);
+    defer managed.close();
+    const check: profile_layout.ObjectCheck = if (verify_store) .content else .presence;
+    const changed = profile_layout.activateGeneration(ctx, managed, store_root, profile_dir, gen_num, check) catch |err|
+        return try command.errorResult(ctx, err, null);
+    return doneResult(ctx, if (changed) "activated" else "already active", gen_num);
+}
+
 /// Recompute GC-root symlinks for `profile_dir` after a keep/unkeep change.
 /// `keepGeneration`/`unkeepGeneration` only touch the `.keep` marker file;
 /// without this, a kept generation has no GC root, so `mere store clean`
@@ -280,6 +305,7 @@ const activate_meta = command.CommandMeta{
             .description = "Verify store content hashes during activation (slow)",
             .flag_type = .bool,
         },
+        profileFlag("Profile whose generation to activate (default: system)"),
     },
 };
 
@@ -524,6 +550,8 @@ pub fn handleActivate(ctx: *mere.Context, args: *const types.ParsedArgs) MereErr
     };
 
     const verify_store = args.getBool("verify-store");
+    if (namedProfile(args)) |name| return activateNamed(ctx, name, gen_num, verify_store);
+
     // Rollback must use the selected init provider just like install/upgrade.
     _ = ctx.getConfig() catch |err| return try command.errorResult(ctx, err, "failed to load configuration");
 

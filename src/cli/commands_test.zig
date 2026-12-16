@@ -2696,6 +2696,77 @@ test "generation keep, unkeep and delete -p act on the named profile's own direc
     _ = try tmp.dir.readLink(io, "mere/gc-roots/profiles/system/kept/gen-1", &link_buf);
 }
 
+test "generation activate -p switches only the named profile's current" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    try tmp.dir.createDirPath(io, "mere/store");
+
+    for ([_][]const u8{ "dev", "system" }) |name| {
+        for ([_]u32{ 1, 2 }) |number| {
+            const gen_path = try std.fmt.allocPrint(testing.allocator, "{s}/mere/profiles/{s}/gen-{d}", .{ ctx.root_path, name, number });
+            defer testing.allocator.free(gen_path);
+            try writeProfileManifest(&ctx, gen_path, number, &.{.{ .name = "zlib", .version = "1.3.1", .release = 1 }});
+        }
+        const current = try std.fmt.allocPrint(testing.allocator, "mere/profiles/{s}/" ++ mere.generation.CURRENT_SYMLINK, .{name});
+        defer testing.allocator.free(current);
+        try tmp.dir.symLink(io, "gen-2", current, .{});
+    }
+
+    var args = try makeArgs(&.{"1"});
+    defer args.deinit();
+    try args.flags.put("profile", .{ .string = "dev" });
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+
+    // gen-1's object is not in the store: refused, nothing switched.
+    {
+        const result = try generation_cmd.handleActivate(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(!result.success);
+        const len = try tmp.dir.readLink(io, "mere/profiles/dev/" ++ mere.generation.CURRENT_SYMLINK, &link_buf);
+        try testing.expectEqualStrings("gen-2", link_buf[0..len]);
+    }
+
+    try tmp.dir.createDirPath(io, "mere/store/" ++ repeat("a", 64) ++ "-zlib-1.3.1");
+    // With --verify-store the object's content must match: an empty
+    // directory does not.
+    {
+        try args.flags.put("verify-store", .{ .bool = true });
+        defer _ = args.flags.remove("verify-store");
+        const result = try generation_cmd.handleActivate(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(!result.success);
+        try testing.expectEqual(@as(u8, 4), result.exit_code);
+        const len = try tmp.dir.readLink(io, "mere/profiles/dev/" ++ mere.generation.CURRENT_SYMLINK, &link_buf);
+        try testing.expectEqualStrings("gen-2", link_buf[0..len]);
+    }
+    {
+        const result = try generation_cmd.handleActivate(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(result.success);
+        try testing.expectEqualStrings("activated", result.segments.?[1].text);
+        const len = try tmp.dir.readLink(io, "mere/profiles/dev/" ++ mere.generation.CURRENT_SYMLINK, &link_buf);
+        try testing.expectEqualStrings("gen-1", link_buf[0..len]);
+    }
+    {
+        const result = try generation_cmd.handleActivate(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(result.success);
+        try testing.expectEqualStrings("already active", result.segments.?[1].text);
+    }
+
+    // The system profile was not touched, and a named profile takes no GC
+    // roots.
+    const len = try tmp.dir.readLink(io, "mere/profiles/system/" ++ mere.generation.CURRENT_SYMLINK, &link_buf);
+    try testing.expectEqualStrings("gen-2", link_buf[0..len]);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "mere/gc-roots", .{}));
+}
+
 test "search returns matching packages as a payload and renders one line each" {
     const testing = std.testing;
     var tmp = testing.tmpDir(.{});
