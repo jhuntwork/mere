@@ -17,6 +17,7 @@ const profile_cmd = @import("commands/profile.zig");
 const search_cmd = @import("commands/search.zig");
 const why_cmd = @import("commands/why.zig");
 const info_cmd = @import("commands/info.zig");
+const history_cmd = @import("commands/history.zig");
 const sync_cmd = @import("commands/sync.zig");
 const store_cmd = @import("commands/store.zig");
 const service_cmd = @import("commands/service.zig");
@@ -221,6 +222,10 @@ pub fn registerCommands(allocator: std.mem.Allocator, cli_system: *cli.CLI, root
     const why_command = try why_cmd.createCommand(allocator);
     try cli_system.registerCommand(why_command);
     try root_command.addSubcommand(why_command);
+
+    const history_command = try history_cmd.createCommand(allocator);
+    try cli_system.registerCommand(history_command);
+    try root_command.addSubcommand(history_command);
 
     // Create service management commands (top-level verbs)
     const service_commands = try service_cmd.createCommands(allocator);
