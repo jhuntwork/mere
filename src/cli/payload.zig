@@ -219,6 +219,8 @@ pub const Payload = union(enum) {
     info: *mere.package_info.Info,
     /// `mere history`.
     history: *mere.history.History,
+    /// `mere rollback`.
+    rollback: *mere.rollback.Plan,
     /// `mere install`, `upgrade`, `uninstall` and `profile apply`.
     change: *Change,
     /// `mere describe`: the description of the command surface, which the
@@ -271,6 +273,7 @@ pub const Payload = union(enum) {
             .why => |why| why.destroy(allocator),
             .info => |info| info.destroy(allocator),
             .history => |history| history.destroy(allocator),
+            .rollback => |plan| plan.destroy(allocator),
             .change => |change| Change.destroy(change, allocator),
             .surface => {},
         }
@@ -310,6 +313,7 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
         .why => |why| renderWhy(ctx, phase, why),
         .info => |info| renderInfo(ctx, phase, info),
         .history => |history| renderHistory(ctx, phase, history),
+        .rollback => |plan| renderRollback(ctx, phase, plan),
         .change => |change| renderChange(ctx, phase, change),
         .surface => unreachable,
     }
@@ -350,6 +354,7 @@ pub fn View(comptime tag: Tag) type {
         .why => WhyView,
         .info => InfoView,
         .history => HistoryView,
+        .rollback => RollbackView,
         .change => ChangeView,
         .surface => void,
     };
@@ -416,6 +421,27 @@ pub const HistoryView = struct {
     entries: []const Entry,
 
     pub const Entry = mere.history.Entry;
+};
+
+pub const RollbackView = struct {
+    profile: []const u8,
+    /// The generation that was active.
+    from: u32,
+    /// The generation rolled back to; equal to `from` when it already was
+    /// active.
+    to: u32,
+    /// `--dry-run`: nothing was activated.
+    dry_run: bool,
+    /// How `to`'s packages differ from `from`'s, by package name; null when
+    /// `from`'s manifest could not be read.
+    changes: ?[]const PackageChange,
+    /// For the system profile once activated: what activation did to /etc
+    /// and boot artifacts. Null otherwise, including when `to` was already
+    /// active.
+    system: ?System,
+
+    pub const PackageChange = mere.history.Change;
+    pub const System = mere.rollback.Plan.System;
 };
 
 pub const VerificationView = struct {
@@ -782,6 +808,14 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
             .problem = history.problem,
             .entries = history.entries,
         }),
+        .rollback => |plan| try jw.write(RollbackView{
+            .profile = plan.profile,
+            .from = plan.from,
+            .to = plan.to,
+            .dry_run = plan.dry_run,
+            .changes = plan.changes,
+            .system = plan.system,
+        }),
         .why => |why| try jw.write(WhyView{
             .profile = why.profile,
             .package = why.package,
@@ -927,6 +961,50 @@ fn writeHistoryEntry(w: *std.Io.Writer, entry: mere.history.Entry, previous: ?u3
     // one it was made from after a rollback, or an older one when the
     // generation before it cannot be read.
     if (previous != base) try w.print(" (from gen-{d})", .{base});
+}
+
+/// `Rolled back profile 'system' from gen-5 to gen-3:`, then one change per
+/// line, in history's notation: every change, since this is what the
+/// rollback did (or, with `--dry-run`, would do).
+fn renderRollback(ctx: *mere.Context, phase: ?ui.Phase, plan: *const mere.rollback.Plan) void {
+    if (plan.from == plan.to) {
+        emit.resultFmt(ctx, phase, "Profile '{s}' is already at gen-{d}", .{ plan.profile, plan.to });
+        return;
+    }
+    const verb = if (plan.dry_run) "Would roll back" else "Rolled back";
+    const changes = plan.changes orelse {
+        emit.resultFmt(ctx, phase, "{s} profile '{s}' from gen-{d} to gen-{d} (gen-{d}'s manifest could not be read, so its changes are unknown)", .{ verb, plan.profile, plan.from, plan.to, plan.from });
+        renderRollbackSystem(ctx, phase, plan);
+        return;
+    };
+    if (changes.len == 0) {
+        emit.resultFmt(ctx, phase, "{s} profile '{s}' from gen-{d} to gen-{d}: no package changes", .{ verb, plan.profile, plan.from, plan.to });
+    } else {
+        emit.resultFmt(ctx, phase, "{s} profile '{s}' from gen-{d} to gen-{d}:", .{ verb, plan.profile, plan.from, plan.to });
+    }
+    var line: std.Io.Writer.Allocating = .init(ctx.allocator);
+    defer line.deinit();
+    for (changes) |change| {
+        line.clearRetainingCapacity();
+        line.writer.writeAll("  ") catch return emitFormatFailure(ctx, phase);
+        writeHistoryChange(&line.writer, change) catch return emitFormatFailure(ctx, phase);
+        emit.resultLine(ctx, phase, line.written());
+    }
+    renderRollbackSystem(ctx, phase, plan);
+}
+
+fn renderRollbackSystem(ctx: *mere.Context, phase: ?ui.Phase, plan: *const mere.rollback.Plan) void {
+    const system = plan.system orelse return;
+    emit.resultFmt(ctx, phase, "/etc: {d} files copied, {d} unchanged, {d} differing; {d} boot artifacts staged; run 'mere etc status'", .{
+        system.etc_copied,
+        system.etc_unchanged,
+        system.etc_differing,
+        system.boot_artifacts_staged,
+    });
+}
+
+fn emitFormatFailure(ctx: *mere.Context, phase: ?ui.Phase) void {
+    emit.logFmtSeverity(ctx, phase, .warn, "cannot format a result line (OutOfMemory)", .{});
 }
 
 fn writeHistoryChange(w: *std.Io.Writer, change: mere.history.Change) std.Io.Writer.Error!void {

@@ -201,19 +201,29 @@ fn activateNamed(ctx: *mere.Context, name: []const u8, gen_num: u32, verify_stor
         .refused => |result| return result,
     };
     defer ctx.allocator.free(profile_dir);
-    const store_root = try storeRoot(ctx);
-    defer ctx.allocator.free(store_root);
 
     if (try command.acquireStoreLockOrResult(ctx)) |result| return result;
     defer ctx.releaseStoreLock();
 
+    const changed = switch (try activateNamedLocked(ctx, profile_dir, gen_num, verify_store)) {
+        .done => |changed| changed,
+        .failed => |result| return result,
+    };
+    return doneResult(ctx, if (changed) "activated" else "already active", gen_num);
+}
+
+/// Activate a named profile's generation; the caller holds the store lock.
+/// `done` says whether `current` changed.
+pub fn activateNamedLocked(ctx: *mere.Context, profile_dir: []const u8, gen_num: u32, verify_store: bool) MereError!union(enum) { done: bool, failed: types.CommandResult } {
+    const store_root = try storeRoot(ctx);
+    defer ctx.allocator.free(store_root);
     var managed = profile_layout.openForManagement(ctx, store_root, profile_dir) catch |err|
-        return try command.errorResult(ctx, err, null);
+        return .{ .failed = try command.errorResult(ctx, err, null) };
     defer managed.close();
     const check: profile_layout.ObjectCheck = if (verify_store) .content else .presence;
     const changed = profile_layout.activateGeneration(ctx, managed, store_root, profile_dir, gen_num, check) catch |err|
-        return try command.errorResult(ctx, err, null);
-    return doneResult(ctx, if (changed) "activated" else "already active", gen_num);
+        return .{ .failed = try command.errorResult(ctx, err, null) };
+    return .{ .done = changed };
 }
 
 /// Recompute GC-root symlinks for `profile_dir` after a keep/unkeep change.
@@ -558,6 +568,17 @@ pub fn handleActivate(ctx: *mere.Context, args: *const types.ParsedArgs) MereErr
     if (try command.acquireStoreLockOrResult(ctx)) |result| return result;
     defer ctx.releaseStoreLock();
 
+    const result = switch (try activateSystemLocked(ctx, gen_num, verify_store)) {
+        .done => |done| done,
+        .failed => |failure| return failure,
+    };
+    emitGenerationActivationStatus(ctx, gen_num, result.etc_copied, result.etc_skipped, result.etc_differing, result.boot_artifacts_staged);
+    return types.CommandResult{ .success = true };
+}
+
+/// Activate a system generation, with its host integration; the caller has
+/// loaded the configuration and holds the store lock.
+pub fn activateSystemLocked(ctx: *mere.Context, gen_num: u32, verify_store: bool) MereError!union(enum) { done: activation.SystemActivationResult, failed: types.CommandResult } {
     const profile_dir = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "profiles", "system" }) catch {
         return MereError.OutOfMemory;
     };
@@ -577,9 +598,9 @@ pub fn handleActivate(ctx: *mere.Context, args: *const types.ParsedArgs) MereErr
     std.Io.Dir.accessAbsolute(path.currentIo(), gen_path, .{}) catch |err| {
         ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(gen_path));
         if (err == error.FileNotFound) {
-            return try command.errorResult(ctx, activation.ActivationError.GenerationNotFound, "generation not found");
+            return .{ .failed = try command.errorResult(ctx, activation.ActivationError.GenerationNotFound, "generation not found") };
         }
-        return try command.errorResult(ctx, err, "failed to inspect generation");
+        return .{ .failed = try command.errorResult(ctx, err, "failed to inspect generation") };
     };
 
     const result = activation.activateSystemGeneration(
@@ -595,7 +616,7 @@ pub fn handleActivate(ctx: *mere.Context, args: *const types.ParsedArgs) MereErr
             activation.ActivationError.FileSystem => "activation did not commit",
             else => "activation did not commit",
         };
-        return try command.errorResult(ctx, failure, msg);
+        return .{ .failed = try command.errorResult(ctx, failure, msg) };
     }
 
     if (result.outcome == .committed_needs_repair) {
@@ -604,11 +625,9 @@ pub fn handleActivate(ctx: *mere.Context, args: *const types.ParsedArgs) MereErr
         if (diagnostic.details == null) {
             ctx.setDiagnosticContext(profile_dir, "generation committed; post-commit maintenance is incomplete; rerun activation to repair");
         }
-        return try command.errorResult(ctx, failure, "generation committed but needs post-commit repair");
+        return .{ .failed = try command.errorResult(ctx, failure, "generation committed but needs post-commit repair") };
     }
-
-    emitGenerationActivationStatus(ctx, gen_num, result.etc_copied, result.etc_skipped, result.etc_differing, result.boot_artifacts_staged);
-    return types.CommandResult{ .success = true };
+    return .{ .done = result };
 }
 
 /// Create the generation command with its subcommands

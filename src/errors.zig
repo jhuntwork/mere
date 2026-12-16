@@ -178,7 +178,7 @@ pub const Code = enum {
 
             error.NoRepositories => .no_repositories,
             error.ProfileNotFound, error.ProfilesNotFound => .profile_not_found,
-            error.NoActiveGeneration, error.NoCurrentGeneration => .no_generation,
+            error.NoActiveGeneration, error.NoCurrentGeneration, error.NoEarlierGeneration => .no_generation,
             error.SigningKeyNotFound, error.MissingSigningKey => .signing_key_missing,
             error.UserNamespacesDisabled, error.OverlayFsUnavailable => .namespaces_unavailable,
 
@@ -315,6 +315,7 @@ pub fn getUserFriendlyMessage(err: anyerror) []const u8 {
         error.ProfileNotFound => "profile not found",
         error.GenerationNotFound => "generation not found",
         error.CannotDeleteActive => "cannot delete the active generation",
+        error.NoEarlierGeneration => "no earlier generation to roll back to",
         error.WorkspaceNotFound => "build workspace not found",
         error.MountPrivateError => "failed to make mounts private in the namespace",
         error.MountTmpfsError => "failed to mount a tmpfs in the namespace",

@@ -18,6 +18,7 @@ const service_cmd = @import("commands/service.zig");
 const why_cmd = @import("commands/why.zig");
 const info_cmd = @import("commands/info.zig");
 const history_cmd = @import("commands/history.zig");
+const rollback_cmd = @import("commands/rollback.zig");
 const verify_cmd = @import("commands/verify.zig");
 const search_cmd = @import("commands/search.zig");
 const payload = @import("payload.zig");
@@ -3225,6 +3226,265 @@ test "generation activate -p switches only the named profile's current" {
     const len = try tmp.dir.readLink(io, "mere/profiles/system/" ++ mere.generation.CURRENT_SYMLINK, &link_buf);
     try testing.expectEqualStrings("gen-2", link_buf[0..len]);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, "mere/gc-roots", .{}));
+}
+
+fn expectCurrent(dir: std.Io.Dir, link: []const u8, want: []const u8) !void {
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try dir.readLink(mere.path.currentIo(), link, &link_buf);
+    try std.testing.expectEqualStrings(want, link_buf[0..len]);
+}
+
+test "rollback returns to the generation the active one was made from" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..root_len];
+    var ctx = mere.Context.init(testing.allocator, root);
+    defer ctx.deinit();
+    var quiet = CaptureEmitter.init(testing.allocator);
+    defer quiet.deinit();
+    ctx.setEmitter(&quiet.emitter);
+    try tmp.dir.createDirPath(io, "mere/store");
+
+    // gen-2 was made from gen-1; then gen-1 was activated again and gen-3
+    // made from it. Undoing gen-3 returns to gen-1, not to gen-2.
+    const profile_dir = try std.fs.path.join(testing.allocator, &.{ root, "mere", "profiles", "dev" });
+    defer testing.allocator.free(profile_dir);
+    try writeHistoryGeneration(&ctx, profile_dir, 1, 1700000000, null, &.{
+        .{ .name = "zlib", .version = "1.3.1", .release = 1 },
+        .{ .name = "busybox", .version = "1.36", .release = 1 },
+    });
+    try writeHistoryGeneration(&ctx, profile_dir, 2, 1700003600, 1, &.{
+        .{ .name = "zlib", .version = "1.3.1", .release = 2 },
+        .{ .name = "busybox", .version = "1.36", .release = 1 },
+        .{ .name = "jq", .version = "1.7", .release = 1 },
+    });
+    try writeHistoryGeneration(&ctx, profile_dir, 3, 1700090000, 1, &.{
+        .{ .name = "zlib", .version = "1.3.1", .release = 1, .hash = 'b' },
+    });
+    const current_link = "mere/profiles/dev/" ++ mere.generation.CURRENT_SYMLINK;
+    try tmp.dir.symLink(io, "gen-3", current_link, .{});
+
+    var args = try makeArgs(&.{});
+    defer args.deinit();
+    try args.flags.put("profile", .{ .string = "dev" });
+
+    // A preview names the target and the changes, and switches nothing,
+    // though gen-1's objects are not in the store.
+    {
+        try args.flags.put("dry-run", .{ .bool = true });
+        defer _ = args.flags.remove("dry-run");
+        var result = try rollback_cmd.handleRollback(&ctx, &args);
+        defer result.payload.?.deinit(testing.allocator);
+        try testing.expect(result.success);
+        const plan = result.payload.?.rollback;
+        try testing.expect(plan.dry_run);
+        try testing.expectEqual(@as(u32, 3), plan.from);
+        try testing.expectEqual(@as(u32, 1), plan.to);
+        try expectCurrent(tmp.dir, current_link, "gen-3");
+
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        defer ctx.setEmitter(&quiet.emitter);
+        payload.renderHuman(&ctx, .generation, &result.payload.?);
+        const expected = [_][]const u8{
+            "Would roll back profile 'dev' from gen-3 to gen-1:",
+            "  +busybox 1.36-1",
+            "  ~zlib 1.3.1-1 (rebuilt)",
+        };
+        try testing.expectEqual(expected.len, capture.result_lines);
+        for (expected, capture.lines.items[0..expected.len]) |want, got| try testing.expectEqualStrings(want, got);
+    }
+
+    // gen-1's objects are missing: refused, nothing switched.
+    {
+        const result = try rollback_cmd.handleRollback(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(!result.success);
+        try testing.expect(result.payload == null);
+        try expectCurrent(tmp.dir, current_link, "gen-3");
+    }
+
+    try tmp.dir.createDirPath(io, "mere/store/" ++ repeat("a", 64) ++ "-zlib-1.3.1");
+    try tmp.dir.createDirPath(io, "mere/store/" ++ repeat("a", 64) ++ "-busybox-1.36");
+    {
+        var result = try rollback_cmd.handleRollback(&ctx, &args);
+        defer result.payload.?.deinit(testing.allocator);
+        try testing.expect(result.success);
+        const plan = result.payload.?.rollback;
+        try testing.expect(!plan.dry_run);
+        try testing.expectEqual(@as(?mere.rollback.Plan.System, null), plan.system);
+        try testing.expectEqual(@as(usize, 2), plan.changes.?.len);
+        try expectCurrent(tmp.dir, current_link, "gen-1");
+    }
+
+    // gen-1 was made from nothing: there is nothing earlier to return to.
+    {
+        const result = try rollback_cmd.handleRollback(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(!result.success);
+        try testing.expectEqual(@as(u8, 6), result.exit_code);
+        try expectCurrent(tmp.dir, current_link, "gen-1");
+    }
+
+    // A generation that does not exist is refused; so are one whose
+    // manifest cannot be read and one that is not a number.
+    try tmp.dir.createDirPath(io, "mere/profiles/dev/gen-4");
+    try tmp.dir.writeFile(io, .{ .sub_path = "mere/profiles/dev/gen-4/" ++ mere.generation.MANIFEST_FILENAME, .data = "not a manifest {" });
+    for ([_][]const u8{ "9", "4", "gen-2" }) |requested| {
+        var named = try makeArgs(&.{requested});
+        defer named.deinit();
+        try named.flags.put("profile", .{ .string = "dev" });
+        const result = try rollback_cmd.handleRollback(&ctx, &named);
+        defer freeResult(result);
+        try testing.expect(!result.success);
+        try testing.expectEqual(@as(u8, 2), result.exit_code);
+        try expectCurrent(tmp.dir, current_link, "gen-1");
+    }
+
+    // Naming the active generation changes nothing.
+    {
+        var named = try makeArgs(&.{"1"});
+        defer named.deinit();
+        try named.flags.put("profile", .{ .string = "dev" });
+        var result = try rollback_cmd.handleRollback(&ctx, &named);
+        defer result.payload.?.deinit(testing.allocator);
+        try testing.expect(result.success);
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        defer ctx.setEmitter(&quiet.emitter);
+        payload.renderHuman(&ctx, .generation, &result.payload.?);
+        try testing.expectEqualStrings("Profile 'dev' is already at gen-1", capture.lines.items[0]);
+    }
+
+    // A named generation, through the CLI with --json.
+    try tmp.dir.createDirPath(io, "mere/store/" ++ repeat("a", 64) ++ "-jq-1.7");
+    var run = try runJsonAt(root, &.{ "mere", "--json", "rollback", "-p", "dev", "2" }, rollback_cmd.meta, rollback_cmd.handleRollback);
+    defer run.deinit();
+    try testing.expectEqual(@as(u8, 0), run.exit);
+    try expectCurrent(tmp.dir, current_link, "gen-2");
+    const view = run.get("result").object;
+    try testing.expectEqualStrings("dev", view.get("profile").?.string);
+    try testing.expectEqual(@as(i64, 1), view.get("from").?.integer);
+    try testing.expectEqual(@as(i64, 2), view.get("to").?.integer);
+    try testing.expect(!view.get("dry_run").?.bool);
+    try testing.expect(view.get("system").? == .null);
+    const changes = view.get("changes").?.array.items;
+    try testing.expectEqual(@as(usize, 2), changes.len);
+    try testing.expectEqualStrings("jq", changes[0].object.get("package").?.string);
+    try testing.expectEqualStrings("added", changes[0].object.get("kind").?.string);
+    try testing.expectEqualStrings("zlib", changes[1].object.get("package").?.string);
+    try testing.expectEqualStrings("changed", changes[1].object.get("kind").?.string);
+}
+
+test "rollback leaves an active generation whose manifest cannot be read" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    const root = path_buf[0..root_len];
+    var ctx = mere.Context.init(testing.allocator, root);
+    defer ctx.deinit();
+    var quiet = CaptureEmitter.init(testing.allocator);
+    defer quiet.deinit();
+    ctx.setEmitter(&quiet.emitter);
+    try tmp.dir.createDirPath(io, "mere/store/" ++ repeat("a", 64) ++ "-zlib-1.3.1");
+
+    const profile_dir = try std.fs.path.join(testing.allocator, &.{ root, "mere", "profiles", "dev" });
+    defer testing.allocator.free(profile_dir);
+    try writeHistoryGeneration(&ctx, profile_dir, 1, 1700000000, null, &.{.{ .name = "zlib", .version = "1.3.1", .release = 1 }});
+    try writeHistoryGeneration(&ctx, profile_dir, 2, 1700003600, 1, &.{.{ .name = "zlib", .version = "1.3.1", .release = 1 }});
+    try tmp.dir.createDirPath(io, "mere/profiles/dev/gen-3");
+    try tmp.dir.writeFile(io, .{ .sub_path = "mere/profiles/dev/gen-3/" ++ mere.generation.MANIFEST_FILENAME, .data = "not a manifest {" });
+    const current_link = "mere/profiles/dev/" ++ mere.generation.CURRENT_SYMLINK;
+    try tmp.dir.symLink(io, "gen-3", current_link, .{});
+
+    var args = try makeArgs(&.{});
+    defer args.deinit();
+    try args.flags.put("profile", .{ .string = "dev" });
+    try args.flags.put("dry-run", .{ .bool = true });
+    {
+        var result = try rollback_cmd.handleRollback(&ctx, &args);
+        defer result.payload.?.deinit(testing.allocator);
+        try testing.expect(result.success);
+        const plan = result.payload.?.rollback;
+        try testing.expectEqual(@as(u32, 3), plan.from);
+        try testing.expectEqual(@as(u32, 2), plan.to);
+        try testing.expect(plan.changes == null);
+
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        defer ctx.setEmitter(&quiet.emitter);
+        payload.renderHuman(&ctx, .generation, &result.payload.?);
+        try testing.expectEqual(@as(usize, 1), capture.result_lines);
+        try testing.expectEqualStrings("Would roll back profile 'dev' from gen-3 to gen-2 (gen-3's manifest could not be read, so its changes are unknown)", capture.lines.items[0]);
+    }
+
+    var run = try runJsonAt(root, &.{ "mere", "--json", "rollback", "-p", "dev" }, rollback_cmd.meta, rollback_cmd.handleRollback);
+    defer run.deinit();
+    try testing.expectEqual(@as(u8, 0), run.exit);
+    try expectCurrent(tmp.dir, current_link, "gen-2");
+    const view = run.get("result").object;
+    try testing.expectEqual(@as(i64, 2), view.get("to").?.integer);
+    try testing.expect(view.get("changes").? == .null);
+
+    // Already at gen-2: nothing to do, and not reported as a dry run.
+    var again = try runJsonAt(root, &.{ "mere", "--json", "rollback", "-p", "dev", "2" }, rollback_cmd.meta, rollback_cmd.handleRollback);
+    defer again.deinit();
+    try testing.expectEqual(@as(u8, 0), again.exit);
+    const same = again.get("result").object;
+    try testing.expectEqual(@as(i64, 2), same.get("from").?.integer);
+    try testing.expect(!same.get("dry_run").?.bool);
+}
+
+test "rollback of a profile with no active generation is refused" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    try tmp.dir.createDirPath(io, "mere/store");
+
+    var args = try makeArgs(&.{});
+    defer args.deinit();
+    try args.flags.put("dry-run", .{ .bool = true });
+
+    // No system profile yet.
+    {
+        const result = try rollback_cmd.handleRollback(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(!result.success);
+        try testing.expectEqual(@as(u8, 6), result.exit_code);
+    }
+    // Generations, but none active.
+    const profile_dir = try std.fs.path.join(testing.allocator, &.{ ctx.root_path, "mere", "profiles", "system" });
+    defer testing.allocator.free(profile_dir);
+    try writeHistoryGeneration(&ctx, profile_dir, 1, 1700000000, null, &.{});
+    try writeHistoryGeneration(&ctx, profile_dir, 2, 1700003600, 1, &.{});
+    {
+        const result = try rollback_cmd.handleRollback(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(!result.success);
+        try testing.expectEqual(@as(u8, 6), result.exit_code);
+    }
+    // A named profile that does not exist.
+    try args.flags.put("profile", .{ .string = "absent" });
+    const result = try rollback_cmd.handleRollback(&ctx, &args);
+    defer freeResult(result);
+    try testing.expect(!result.success);
+    try testing.expectEqual(@as(u8, 6), result.exit_code);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "mere/profiles/absent", .{}));
 }
 
 test "search returns matching packages as a payload and renders one line each" {
