@@ -1401,51 +1401,167 @@ test "profile list returns every profile, sorted, as a payload and renders it" {
         result.payload.?.deinit(testing.allocator);
     }
 
-    // Created out of order: "work" published, "scratch" empty, and the
-    // system profile with no generations yet.
+    // Created out of order: "work" in the single-root layout, "scratch"
+    // empty, "dev" generational with a change from an older release
+    // awaiting adoption beside `current`, "lost" broken (generations but
+    // no `current`), and the system profile with no generations yet.
     try tmp.dir.createDirPath(io, "mere/profiles/work/root");
     try tmp.dir.createDirPath(io, "mere/profiles/scratch");
+    try tmp.dir.createDirPath(io, "mere/profiles/dev/gen-1");
+    try tmp.dir.createDirPath(io, "mere/profiles/dev/gen-2");
+    try tmp.dir.createDirPath(io, "mere/profiles/dev/root");
+    try tmp.dir.symLink(io, "gen-2", "mere/profiles/dev/current", .{});
+    try tmp.dir.createDirPath(io, "mere/profiles/lost/gen-1");
+    try tmp.dir.createDirPath(io, "mere/profiles/lost/gen-2");
     try tmp.dir.createDirPath(io, "mere/profiles/system");
     try tmp.dir.createDirPath(io, "mere/store");
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+
+    const result = try profile_cmd.handleList(&ctx, &args);
+    try testing.expect(result.message == null);
+    var data = result.payload.?;
+    defer data.deinit(testing.allocator);
+    // A broken profile is listed, not a failure of the whole listing.
+    const profiles = data.profiles.?;
+    try testing.expectEqual(@as(usize, 5), profiles.len);
+    try testing.expectEqualStrings("dev", profiles[0].name);
+    const dev = profiles[0].state.published;
+    try testing.expectEqual(@as(?u32, 2), dev.current);
+    try testing.expectEqual(@as(usize, 2), dev.generations);
+    try testing.expect(dev.awaiting_adoption);
+    try testing.expectEqualStrings("lost", profiles[1].name);
+    try testing.expectEqualStrings("it has generations but no 'current'", profiles[1].state.broken.reason);
+    try testing.expectEqual(@as(usize, 2), profiles[1].state.broken.generations);
+    try testing.expectEqualStrings("scratch", profiles[2].name);
+    try testing.expect(profiles[2].state == .empty);
+    try testing.expectEqualStrings("system", profiles[3].name);
+    try testing.expect(profiles[3].state.system.current == null);
+    try testing.expectEqual(@as(usize, 0), profiles[3].state.system.generations);
+    try testing.expectEqualStrings("work", profiles[4].name);
+    const work = profiles[4].state.published;
+    try testing.expect(work.current == null);
+    try testing.expect(!work.awaiting_adoption);
+
+    // The adoption is warned about once, for "dev" only.
+    try testing.expectEqual(@as(usize, 0), capture.result_lines);
+    try testing.expectEqual(@as(usize, 1), capture.lines.items.len);
+    try testing.expect(capture.contains("profile 'dev' holds a change from an older release"));
+
+    capture.clear();
+    payload.renderHuman(&ctx, .profile, &data);
+    try testing.expectEqual(@as(usize, 6), capture.result_lines);
+    try testing.expectEqualStrings("Profiles:", capture.lines.items[0]);
+    try testing.expectEqualStrings("dev: gen-2 (2 generations)", capture.lines.items[1]);
+    try testing.expectEqualStrings("lost: broken, it has generations but no 'current' (2 generations)", capture.lines.items[2]);
+    try testing.expectEqualStrings("scratch: (empty)", capture.lines.items[3]);
+    try testing.expectEqualStrings("system [system]: (no current generation, 0 generations)", capture.lines.items[4]);
+    try testing.expectEqualStrings("work: root (single-root layout, 0 generations)", capture.lines.items[5]);
+
+    var view = try viewOf(&data);
+    defer view.deinit();
+    const listed = view.value.object.get("profiles").?.array.items;
+    try testing.expectEqual(@as(usize, 5), listed.len);
+    const dev_view = listed[0].object;
+    try testing.expectEqualStrings("published", dev_view.get("state").?.string);
+    try testing.expectEqual(@as(i64, 2), dev_view.get("current_generation").?.integer);
+    try testing.expectEqual(@as(i64, 2), dev_view.get("generations").?.integer);
+    try testing.expect(dev_view.get("awaiting_adoption").?.bool);
+    try testing.expect(dev_view.get("problem").? == .null);
+    const lost_view = listed[1].object;
+    try testing.expectEqualStrings("broken", lost_view.get("state").?.string);
+    try testing.expect(lost_view.get("current_generation").? == .null);
+    try testing.expectEqualStrings("it has generations but no 'current'", lost_view.get("problem").?.string);
+    const scratch = listed[2].object;
+    try testing.expectEqualStrings("named", scratch.get("kind").?.string);
+    try testing.expectEqualStrings("empty", scratch.get("state").?.string);
+    try testing.expectEqual(@as(i64, 0), scratch.get("generations").?.integer);
+    const system = listed[3].object;
+    try testing.expectEqualStrings("system", system.get("kind").?.string);
+    try testing.expect(system.get("state").? == .null);
+    try testing.expect(system.get("current_generation").? == .null);
+    try testing.expectEqual(@as(i64, 0), system.get("generations").?.integer);
+    try testing.expect(!system.get("awaiting_adoption").?.bool);
+    const work_view = listed[4].object;
+    try testing.expectEqualStrings("published", work_view.get("state").?.string);
+    try testing.expect(work_view.get("current_generation").? == .null);
+}
+
+test "the shell warns about a change awaiting adoption, not about the single-root layout" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+
+    try tmp.dir.createDirPath(io, "mere/store");
+    try tmp.dir.createDirPath(io, "mere/profiles/dev/gen-1");
+    try tmp.dir.createDirPath(io, "mere/profiles/dev/root");
+    try tmp.dir.symLink(io, "gen-1", "mere/profiles/dev/current", .{});
+    try tmp.dir.createDirPath(io, "mere/profiles/old/root");
+
+    // The shell enters `current`, and says the root/ beside it is not in it.
+    const dev = try shell_cmd.resolveProfileRoot(&ctx, "dev");
+    defer testing.allocator.free(dev);
+    try testing.expect(std.mem.endsWith(u8, dev, "/mere/profiles/dev/gen-1"));
+    try testing.expectEqual(@as(usize, 1), capture.lines.items.len);
+    try testing.expect(capture.contains("profile 'dev' holds a change from an older release"));
+
+    capture.clear();
+    const old = try shell_cmd.resolveProfileRoot(&ctx, "old");
+    defer testing.allocator.free(old);
+    try testing.expect(std.mem.endsWith(u8, old, "/mere/profiles/old/root"));
+    try testing.expectEqual(@as(usize, 0), capture.lines.items.len);
+}
+
+test "profile list reports a named profile it cannot read" {
+    const testing = std.testing;
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+
+    var args = types.ParsedArgs.init(testing.allocator);
+    defer args.deinit();
+
+    try tmp.dir.createDirPath(io, "mere/profiles/private/gen-1");
+    try tmp.dir.createDirPath(io, "mere/profiles/open/gen-1");
+    try tmp.dir.createDirPath(io, "mere/store");
+    // Another user's private profile: no access at all.
+    var private_dir = try tmp.dir.openDir(io, "mere/profiles/private", .{});
+    defer private_dir.close(io);
+    try private_dir.setPermissions(io, .fromMode(0o000));
+    defer private_dir.setPermissions(io, .fromMode(0o755)) catch {};
 
     const result = try profile_cmd.handleList(&ctx, &args);
     try testing.expect(result.message == null);
     var data = result.payload.?;
     defer data.deinit(testing.allocator);
     const profiles = data.profiles.?;
-    try testing.expectEqual(@as(usize, 3), profiles.len);
-    try testing.expectEqualStrings("scratch", profiles[0].name);
-    try testing.expect(profiles[0].state == .empty);
-    try testing.expectEqualStrings("system", profiles[1].name);
-    try testing.expect(profiles[1].state.system.current == null);
-    try testing.expectEqual(@as(usize, 0), profiles[1].state.system.generations);
-    try testing.expectEqualStrings("work", profiles[2].name);
-    try testing.expect(profiles[2].state == .published);
-
-    var capture = CaptureEmitter.init(testing.allocator);
-    defer capture.deinit();
-    ctx.setEmitter(&capture.emitter);
-    payload.renderHuman(&ctx, .profile, &data);
-    try testing.expectEqual(@as(usize, 4), capture.result_lines);
-    try testing.expectEqualStrings("Profiles:", capture.lines.items[0]);
-    try testing.expectEqualStrings("scratch: (empty)", capture.lines.items[1]);
-    try testing.expectEqualStrings("system [system]: (no current generation, 0 generations)", capture.lines.items[2]);
-    try testing.expectEqualStrings("work: root", capture.lines.items[3]);
+    try testing.expectEqual(@as(usize, 2), profiles.len);
+    try testing.expectEqualStrings("open", profiles[0].name);
+    try testing.expectEqual(@as(?u32, 1), profiles[0].state.published.current);
+    try testing.expectEqualStrings("private", profiles[1].name);
+    try testing.expectEqualStrings("permission denied", profiles[1].state.unreadable);
 
     var view = try viewOf(&data);
     defer view.deinit();
-    const listed = view.value.object.get("profiles").?.array.items;
-    try testing.expectEqual(@as(usize, 3), listed.len);
-    const scratch = listed[0].object;
-    try testing.expectEqualStrings("named", scratch.get("kind").?.string);
-    try testing.expectEqualStrings("empty", scratch.get("state").?.string);
-    try testing.expect(scratch.get("generations").? == .null);
-    const system = listed[1].object;
-    try testing.expectEqualStrings("system", system.get("kind").?.string);
-    try testing.expect(system.get("state").? == .null);
-    try testing.expect(system.get("current_generation").? == .null);
-    try testing.expectEqual(@as(i64, 0), system.get("generations").?.integer);
-    try testing.expectEqualStrings("published", listed[2].object.get("state").?.string);
+    const private = view.value.object.get("profiles").?.array.items[1].object;
+    try testing.expectEqualStrings("unreadable", private.get("state").?.string);
+    try testing.expect(private.get("generations").? == .null);
+    try testing.expectEqualStrings("permission denied", private.get("problem").?.string);
 }
 
 test "store verify returns its report as a payload, with a failure when it finds issues" {
@@ -2836,20 +2952,11 @@ test "profile list frees the profiles it collected when a later one fails" {
         try tmp.dir.createDirPath(io, try std.mem.print(&buf, "mere/profiles/{s}/root", .{name}));
     }
 
-    // Break the profile the listing reaches last, so the others have been
-    // collected when it fails: its `current` names no generation.
-    var profiles_dir = try tmp.dir.openDir(io, "mere/profiles", .{ .iterate = true });
-    defer profiles_dir.close(io);
-    var last_buf: [64]u8 = undefined;
-    var last: []const u8 = "";
-    var it = profiles_dir.iterate();
-    while (try it.next(io)) |entry| {
-        @memcpy(last_buf[0..entry.name.len], entry.name);
-        last = last_buf[0..entry.name.len];
-    }
-    var broken = try profiles_dir.openDir(io, last, .{});
-    defer broken.close(io);
-    try broken.symLink(io, "elsewhere", "current", .{});
+    // A broken named profile is listed, so break the system profile: its
+    // `current` names no generation. Profiles are read in name order, so
+    // the named ones have been collected when it fails.
+    try tmp.dir.createDirPath(io, "mere/profiles/system");
+    try tmp.dir.symLink(io, "elsewhere", "mere/profiles/system/current", .{});
 
     const result = try profile_cmd.handleList(&ctx, &args);
     defer freeResult(result);

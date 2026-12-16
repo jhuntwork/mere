@@ -1947,7 +1947,7 @@ Retention applies to the generation history of **every profile**, each profile s
 
 #### 15.8 Profile Lifecycle Commands
 
-**`mere profile list`**: Lists all profiles, each with its current generation, or none.
+**`mere profile list`**: Lists all profiles, each with its current generation, or none, and how many generations it has. A named profile that is broken (§15.3.1) or that the user cannot read is listed as such, with the reason, rather than failing the listing. A named profile holding a change from an older release awaiting adoption is listed with a warning (§15.3.1).
 
 **`mere profile create <name> [--from <base>]`**:
 - Without `--from`: Creates empty profile directory (no generations, no `current`)

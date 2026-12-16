@@ -141,6 +141,70 @@ pub fn activeDir(ctx: *Context, store_root: []const u8, profile_dir: []const u8)
     return try realization.dirPath(ctx.allocator, profile_dir);
 }
 
+/// A named profile as `mere profile list` reports it.
+pub const Summary = struct {
+    /// A broken profile is reported, not failed.
+    active: Active,
+    /// How many generation directories it has.
+    generations: usize,
+    /// It holds a change from an older release that takes effect only when
+    /// a change or `mere store clean` adopts it (§15.3.1).
+    awaiting_adoption: bool,
+};
+
+/// Summarize the named profile at `profile_dir`. A broken result is read
+/// again under the store lock when the lock can be taken, as in resolve.
+pub fn summarize(ctx: *Context, store_root: []const u8, profile_dir: []const u8) Error!Summary {
+    const first = try summarizeUnlocked(ctx.allocator, store_root, profile_dir);
+    if (first.active != .broken or ctx.store_lock_depth > 0) return first;
+    ctx.acquireStoreLock() catch return first;
+    defer ctx.releaseStoreLock();
+    return summarizeUnlocked(ctx.allocator, store_root, profile_dir);
+}
+
+fn summarizeUnlocked(allocator: std.mem.Allocator, store_root: []const u8, profile_dir: []const u8) Error!Summary {
+    const io = path.currentIo();
+    var dir = openProfile(profile_dir) catch |err| return switch (err) {
+        error.FileNotFound => .{ .active = .none, .generations = 0, .awaiting_adoption = false },
+        error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+        else => error.FileSystem,
+    };
+    defer dir.close(io);
+    const active = try resolveIn(allocator, store_root, dir);
+    const all = try listGenerationsIn(allocator, dir);
+    defer allocator.free(all);
+    return .{ .active = active, .generations = all.len, .awaiting_adoption = try awaitingAdoptionIn(dir) };
+}
+
+/// Whether the named profile at `profile_dir` holds a change from an older
+/// release awaiting adoption; false when it does not exist.
+pub fn awaitingAdoption(profile_dir: []const u8) Error!bool {
+    const io = path.currentIo();
+    var dir = openProfile(profile_dir) catch |err| return switch (err) {
+        error.FileNotFound => false,
+        error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+        else => error.FileSystem,
+    };
+    defer dir.close(io);
+    return awaitingAdoptionIn(dir);
+}
+
+/// Whether the profile open as `dir` holds a change from an older release
+/// that readers do not see yet: a real `root/` beside `current`, or an
+/// adoption an interruption left recorded in `.adopting` whose generation
+/// `current` does not name yet. Adoption happens only beside `current`:
+/// without one, readers select `root/` or a generation by the other rules,
+/// so nothing is held back from them.
+pub fn awaitingAdoptionIn(dir: std.Io.Dir) Error!bool {
+    if (try entryKind(dir, generation.CURRENT_SYMLINK) == null) return false;
+    if (try entryKind(dir, ROOT_NAME) == .directory) return true;
+    if (try entryKind(dir, ADOPTING_NAME) != .sym_link) return false;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = dir.readLink(path.currentIo(), ADOPTING_NAME, &buf) catch |err| return mapFsError(err);
+    const number = parseGenerationName(buf[0..len]) orelse return false;
+    return try entryKind(dir, buf[0..len]) == .directory and !currentNames(dir, number);
+}
+
 /// Open a named profile directory for reading and changing it: a link
 /// there is not followed, so it fails as NotDir or SymLinkLoop.
 pub fn openProfile(profile_dir: []const u8) std.Io.Dir.OpenError!std.Io.Dir {
@@ -1545,4 +1609,85 @@ test "rule 5: generations no rule selects are broken" {
     try f.realization("gen-1", 1);
     try f.realization("gen-2", 2);
     try testing.expectEqual(Active{ .broken = .lost_current }, try f.resolve());
+}
+
+test "a root/ is awaiting adoption only beside current" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // The single-root layout: root/ is the realization.
+    try f.realization(ROOT_NAME, null);
+    try testing.expect(!try awaitingAdoption(f.profile_dir));
+
+    try f.realization("gen-1", 1);
+    try f.link(generation.CURRENT_SYMLINK, "gen-1");
+    try testing.expect(try awaitingAdoption(f.profile_dir));
+}
+
+test "the compatibility link is not awaiting adoption" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.realization("gen-1", 1);
+    try f.link(generation.CURRENT_SYMLINK, "gen-1");
+    try f.link(ROOT_NAME, COMPAT_TARGET);
+    try testing.expect(!try awaitingAdoption(f.profile_dir));
+    // A profile that does not exist holds nothing.
+    const missing = try std.fs.path.join(testing.allocator, &.{ f.profile_dir, "missing" });
+    defer testing.allocator.free(missing);
+    try testing.expect(!try awaitingAdoption(missing));
+}
+
+test "an interrupted adoption awaits until current names its generation" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.realization("gen-1", 1);
+    try f.realization("gen-2", null);
+    try f.link(generation.CURRENT_SYMLINK, "gen-1");
+    try f.link(ADOPTING_NAME, "gen-2");
+    try testing.expect(try awaitingAdoption(f.profile_dir));
+
+    // Switched, and only the record is left.
+    var dir = try openProfile(f.profile_dir);
+    defer dir.close(path.currentIo());
+    try dir.deleteFile(path.currentIo(), generation.CURRENT_SYMLINK);
+    try f.link(generation.CURRENT_SYMLINK, "gen-2");
+    try testing.expect(!try awaitingAdoptionIn(dir));
+
+    // A record naming a generation that is not there, with no root/ left.
+    try dir.deleteFile(path.currentIo(), ADOPTING_NAME);
+    try f.link(ADOPTING_NAME, "gen-3");
+    try testing.expect(!try awaitingAdoptionIn(dir));
+}
+
+test "an adoption record without current holds nothing back" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    // Readers already use gen-1, the only generation (rule 4).
+    try f.realization("gen-1", null);
+    try f.link(ADOPTING_NAME, "gen-1");
+    try testing.expect(!try awaitingAdoption(f.profile_dir));
+}
+
+test "summarize fails as PermissionDenied on a profile it can open but not search" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.realization("gen-1", 1);
+    try f.link(generation.CURRENT_SYMLINK, "gen-1");
+    const io = path.currentIo();
+    var dir = try std.Io.Dir.openDirAbsolute(io, f.profile_dir, .{});
+    defer dir.close(io);
+    try dir.setPermissions(io, .fromMode(0o444));
+    defer dir.setPermissions(io, .fromMode(0o755)) catch {};
+    try testing.expectError(error.PermissionDenied, summarize(&f.env.ctx, f.store_root, f.profile_dir));
+}
+
+test "summarize reports a broken profile with its generations" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.realization("gen-1", 1);
+    try f.realization("gen-2", 2);
+    const summary = try summarize(&f.env.ctx, f.store_root, f.profile_dir);
+    try testing.expectEqual(Active{ .broken = .lost_current }, summary.active);
+    try testing.expectEqual(@as(usize, 2), summary.generations);
+    try testing.expect(!summary.awaiting_adoption);
 }
