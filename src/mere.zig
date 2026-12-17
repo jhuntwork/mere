@@ -37,6 +37,7 @@ pub const services = @import("services.zig");
 pub const dependents = @import("dependents.zig");
 pub const package_info = @import("package_info.zig");
 pub const history = @import("history.zig");
+pub const doctor = @import("doctor.zig");
 pub const rollback = @import("rollback.zig");
 pub const runtime_verify = @import("runtime_verify.zig");
 pub const sign = @import("sign.zig");

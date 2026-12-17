@@ -240,6 +240,8 @@ pub const Payload = union(enum) {
     change: *Change,
     /// `mere explain`.
     explanation: Explanation,
+    /// `mere doctor`: every check, in the order it ran.
+    doctor: *mere.doctor.Report,
     /// `mere describe`: the description of the command surface, which the
     /// CLI writes from the registered command tree.
     surface,
@@ -296,6 +298,7 @@ pub const Payload = union(enum) {
                 for (explanation.entries) |entry| if (entry.fix) |fix| allocator.free(fix);
                 allocator.free(explanation.entries);
             },
+            .doctor => |report| report.destroy(),
             .surface => {},
         }
         self.* = undefined;
@@ -337,6 +340,7 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
         .rollback => |plan| renderRollback(ctx, phase, plan),
         .change => |change| renderChange(ctx, phase, change),
         .explanation => |*explanation| renderExplanation(ctx, phase, explanation),
+        .doctor => |report| renderDoctor(ctx, phase, report),
         .surface => unreachable,
     }
 }
@@ -379,6 +383,7 @@ pub fn View(comptime tag: Tag) type {
         .rollback => RollbackView,
         .change => ChangeView,
         .explanation => ExplanationView,
+        .doctor => DoctorView,
         .surface => void,
     };
 }
@@ -431,6 +436,14 @@ pub const GenerationsView = struct {
     profile: []const u8,
     /// Oldest first; empty when the profile has none.
     generations: []const GenerationSummary,
+};
+
+pub const DoctorView = struct {
+    /// In the order they ran. A root that is not initialized has only the
+    /// root check and those about the machine.
+    checks: []const mere.doctor.Check,
+    problems: usize,
+    warnings: usize,
 };
 
 pub const HistoryView = struct {
@@ -906,6 +919,11 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
                 },
             });
         },
+        .doctor => |report| try jw.write(DoctorView{
+            .checks = report.checks,
+            .problems = report.count(.problem),
+            .warnings = report.count(.warning),
+        }),
         .explanation => |explanation| {
             const codes = try arena.alloc(ExplanationView.Code, explanation.entries.len);
             for (explanation.entries, codes) |entry, *view| view.* = .{
@@ -1026,6 +1044,31 @@ fn writeHistoryEntry(w: *std.Io.Writer, entry: mere.history.Entry, previous: ?u3
     // one it was made from after a rollback, or an older one when the
     // generation before it cannot be read.
     if (previous != base) try w.print(" (from gen-{d})", .{base});
+}
+
+/// One line per check, `status  check subject: summary`, a fix under it
+/// where there is one, and a count at the end.
+fn renderDoctor(ctx: *mere.Context, phase: ?ui.Phase, report: *const mere.doctor.Report) void {
+    for (report.checks) |check| {
+        if (check.subject) |subject| {
+            emit.resultFmt(ctx, phase, "{s:<8} {s} {s}: {s}", .{ @tagName(check.status), @tagName(check.kind), subject, check.summary });
+        } else {
+            emit.resultFmt(ctx, phase, "{s:<8} {s}: {s}", .{ @tagName(check.status), @tagName(check.kind), check.summary });
+        }
+        if (check.fix) |fix| emit.resultFmt(ctx, phase, "         fix: {s}", .{fix});
+    }
+    const problems = report.count(.problem);
+    const warnings = report.count(.warning);
+    if (problems == 0 and warnings == 0) {
+        emit.resultLine(ctx, phase, "No problems found");
+    } else {
+        emit.resultFmt(ctx, phase, "{d} {s}, {d} {s}", .{
+            problems,
+            if (problems == 1) "problem" else "problems",
+            warnings,
+            if (warnings == 1) "warning" else "warnings",
+        });
+    }
 }
 
 /// Every code, one per line with its exit status and meaning; or one code

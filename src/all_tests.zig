@@ -18,6 +18,7 @@ test {
     _ = @import("dependents.zig");
     _ = @import("package_info.zig");
     _ = @import("history.zig");
+    _ = @import("doctor.zig");
     _ = @import("rollback.zig");
     _ = @import("dev_cleanup.zig");
     _ = @import("elf.zig");
