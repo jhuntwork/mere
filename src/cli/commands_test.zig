@@ -20,6 +20,7 @@ const info_cmd = @import("commands/info.zig");
 const history_cmd = @import("commands/history.zig");
 const rollback_cmd = @import("commands/rollback.zig");
 const explain_cmd = @import("commands/explain.zig");
+const doctor_cmd = @import("commands/doctor.zig");
 const verify_cmd = @import("commands/verify.zig");
 const search_cmd = @import("commands/search.zig");
 const payload = @import("payload.zig");
@@ -3926,4 +3927,77 @@ test "explain refuses more than one code" {
     defer args.deinit();
     try testing.expectError(error.InvalidInput, explain_cmd.handleExplain(&ctx, &args));
     try mere.errors.expectExplained(&ctx, error.InvalidInput, .{ .subject = "integrity" });
+}
+
+test "doctor on an uninitialized root fails with its report as the result" {
+    const testing = std.testing;
+    const root = "/nonexistent-mere-doctor-root";
+    var run = try runJsonAt(root, &.{ "mere", "--json", "doctor" }, doctor_cmd.meta, doctor_cmd.handleDoctor);
+    defer run.deinit();
+    try testing.expectEqual(@as(u8, 1), run.exit);
+    try testing.expect(run.error_line);
+    try testing.expectEqualStrings("failed", run.get("error").object.get("code").?.string);
+    const view = run.get("result").object;
+    try testing.expectEqual(@as(i64, 1), view.get("problems").?.integer);
+    const checks = view.get("checks").?.array.items;
+    const first = checks[0].object;
+    try testing.expectEqualStrings("root", first.get("kind").?.string);
+    try testing.expectEqualStrings("problem", first.get("status").?.string);
+    try testing.expect(first.get("subject").? == .null);
+    try testing.expectEqualStrings("mere --root " ++ root ++ " store init", first.get("fix").?.string);
+    try testing.expectEqualStrings("namespaces", checks[checks.len - 1].object.get("kind").?.string);
+}
+
+test "doctor writes one line per check, fixes under them, and a count" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/test");
+    defer ctx.deinit();
+    const report = try testing.allocator.create(mere.doctor.Report);
+    report.* = .{ .arena = .init(testing.allocator), .checks = &.{
+        .{ .kind = .root, .status = .ok, .summary = "/test is initialized" },
+        .{ .kind = .repository, .subject = "main", .status = .problem, .summary = "it has no record of a sync and no metadata that verifies", .fix = "mere --root /test sync" },
+        .{ .kind = .namespaces, .status = .warning, .summary = "overlayfs is not available" },
+    } };
+    // Made by hand, so freed by hand: the arena holds nothing.
+    defer {
+        report.arena.deinit();
+        testing.allocator.destroy(report);
+    }
+    const data: payload.Payload = .{ .doctor = report };
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    payload.renderHuman(&ctx, null, &data);
+    const expected = [_][]const u8{
+        "ok       root: /test is initialized",
+        "problem  repository main: it has no record of a sync and no metadata that verifies",
+        "         fix: mere --root /test sync",
+        "warning  namespaces: overlayfs is not available",
+        "1 problem, 1 warning",
+    };
+    try testing.expectEqual(expected.len, capture.result_lines);
+    for (expected, capture.lines.items[0..expected.len]) |want, got| try testing.expectEqualStrings(want, got);
+
+    const result = doctor_cmd.finish(report);
+    try testing.expect(!result.success);
+    try testing.expectEqual(@as(u8, 1), result.exit_code);
+}
+
+test "doctor with warnings and no problems succeeds, its report the result" {
+    const testing = std.testing;
+    const report = try testing.allocator.create(mere.doctor.Report);
+    report.* = .{ .arena = .init(testing.allocator), .checks = &.{
+        .{ .kind = .root, .status = .ok, .summary = "/test is initialized" },
+        .{ .kind = .namespaces, .status = .warning, .summary = "overlayfs is not available" },
+    } };
+    defer {
+        report.arena.deinit();
+        testing.allocator.destroy(report);
+    }
+    const result = doctor_cmd.finish(report);
+    try testing.expect(result.success);
+    try testing.expectEqual(@as(u8, 0), result.exit_code);
+    try testing.expect(result.failure == null);
+    try testing.expect(result.payload.?.doctor == report);
 }

@@ -520,29 +520,41 @@ fn validateInputs(opts: EnvOptions, mode: EnvMode) EnvError!void {
 }
 
 fn checkCapabilities(mode: EnvMode, no_etc_overlay: bool) EnvError!void {
+    const found = probeCapabilities();
+    if (found.user_namespaces == false) return EnvError.UserNamespacesDisabled;
+    if (mode == .shell and !no_etc_overlay and found.overlayfs == false) return EnvError.OverlayFsUnavailable;
+}
+
+/// What the kernel says about what `mere shell` and builds need. Null where
+/// it could not be read, which is not treated as missing: the namespace
+/// setup itself reports what really fails.
+pub const Capabilities = struct {
+    /// False when `max_user_namespaces` is 0.
+    user_namespaces: ?bool,
+    /// False when /proc/filesystems does not list overlay.
+    overlayfs: ?bool,
+};
+
+pub fn probeCapabilities() Capabilities {
     const io = path_mod.currentIo();
+    var found: Capabilities = .{ .user_namespaces = null, .overlayfs = null };
     if (std.Io.Dir.openFileAbsolute(io, "/proc/sys/user/max_user_namespaces", .{})) |file| {
         defer file.close(io);
         var buf: [32]u8 = undefined;
         if (file.readPositionalAll(io, &buf, 0)) |bytes_read| {
             const content = std.mem.trim(u8, buf[0..bytes_read], " \n\t");
-            if (std.mem.eql(u8, content, "0")) {
-                return EnvError.UserNamespacesDisabled;
-            }
+            found.user_namespaces = !std.mem.eql(u8, content, "0");
         } else |_| {}
     } else |_| {}
 
-    if (mode == .shell and !no_etc_overlay) {
-        if (std.Io.Dir.openFileAbsolute(io, "/proc/filesystems", .{})) |file| {
-            defer file.close(io);
-            var buf: [4096]u8 = undefined;
-            if (file.readPositionalAll(io, &buf, 0)) |bytes_read| {
-                if (std.mem.indexOf(u8, buf[0..bytes_read], "overlay") == null) {
-                    return EnvError.OverlayFsUnavailable;
-                }
-            } else |_| {}
+    if (std.Io.Dir.openFileAbsolute(io, "/proc/filesystems", .{})) |file| {
+        defer file.close(io);
+        var buf: [4096]u8 = undefined;
+        if (file.readPositionalAll(io, &buf, 0)) |bytes_read| {
+            found.overlayfs = std.mem.indexOf(u8, buf[0..bytes_read], "overlay") != null;
         } else |_| {}
-    }
+    } else |_| {}
+    return found;
 }
 
 /// Hint appended when the kernel refuses a namespace operation for permission

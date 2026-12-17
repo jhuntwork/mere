@@ -1919,6 +1919,25 @@ active generation with no base, and a generation that does not exist or
 whose manifest cannot be read are refused, and naming the active generation
 changes nothing.
 
+**Checking a root**: `mere doctor` reports, one check at a time, whether the
+root is ready to use. It reads what is on disk, never the network, and changes
+nothing. The checks are: the root has a store, which is what marks it
+initialized (`store init --no-defaults` writes no configuration); the
+configuration loads, a missing one loading as the defaults; at least one
+repository is configured or discovered, a `warning` otherwise, since a root
+may be meant only for local builds; each repository has a key it trusts installed, and
+metadata that verifies, with how long ago it was synced; the store, profiles
+and GC roots pass `mere store verify` without recomputing content hashes;
+/etc matches the active system generation's defaults; and the kernel offers
+the user namespaces and overlayfs that `mere shell` and builds need. Each check
+is `ok`, `info`, `warning` or `problem`, with a summary and, where one exists,
+the command to run next. A root that is not initialized is reported alone with
+the machine's own checks, since nothing else can be looked at. /etc that
+differs from its defaults is `info`, since editing it is normal, and missing
+kernel features are a `warning`, since only some commands need them. Any
+`problem` makes the command fail, with exit status 1 and the report still its
+result.
+
 **Project-local discovery**: A `profile.kdl` placed in any directory serves as
 a declarative environment specification for `mere shell` (see §15.12).
 

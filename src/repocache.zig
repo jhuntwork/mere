@@ -232,6 +232,14 @@ pub const RepoCache = struct {
         };
     }
 
+    /// When the copy in use was last synced, in seconds since the epoch:
+    /// after `ensureRepository`, the copy it opened. Null for a local
+    /// repository, which is read in place, and for a copy with no record.
+    pub fn syncedAt(self: *RepoCache) RepoCacheError!?u64 {
+        if (self.is_local) return null;
+        return readLastSync(self, self.ctx.allocator);
+    }
+
     fn openRepository(self: *RepoCache, loaded_keys: []const sign.LoadedKey) !void {
         {
             var verify_result = try self.verifyCachedDb(loaded_keys);
