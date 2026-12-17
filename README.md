@@ -132,7 +132,32 @@ ls /mere/store/
 # store maintenance
 mere store clean --dry-run
 mere store verify
+
+# check that the system profile's executables find every symbol they need
+mere store verify --runtime -p system
 ```
+
+`--runtime` verifies profiles and also reads each dynamic executable in a
+generation's `bin`, `sbin`, `usr/bin` and `usr/sbin`, following the
+libraries it loads at startup as the loader would, to find symbols it needs
+that none of them export, including data an executable copies from a
+library at startup. A library upgrade that keeps its SONAME but drops a
+symbol shows up this way. A symbol required at a GNU symbol version the
+library does not export it at is reported too; musl binds by name alone,
+so that does not stop a start, but it says the program was built against
+another release of the library. For the system profile it checks every retained
+generation, and for a named profile its active one. Nothing is run. The
+findings are advisory and listed apart from the issues: they do not change
+the exit status, and with `--json` they are in the report's `runtime`.
+
+It is a static approximation of musl's loader for an ordinary exec. Plugins,
+`LD_LIBRARY_PATH` and the loader's path file are not modelled, nor is the
+loader's reuse of an already loaded library by name, and finding every
+symbol says nothing about ABI compatibility. With `--root`, links into
+`/mere` are followed under that root, but other absolute links are not.
+Entries on a filesystem that does not report file types are not listed. It reads little-endian
+ELF64 with section headers; it has been tried on x86-64, and also accepts
+AArch64. A file it cannot read is reported as not checked.
 
 ## Project environments
 

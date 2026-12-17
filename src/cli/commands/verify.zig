@@ -34,6 +34,11 @@ const verify_meta = command.CommandMeta{
             .flag_type = .string,
         },
         .{
+            .name = "runtime",
+            .description = "Verify profiles, and check that their dynamic executables find every symbol they need (advisory)",
+            .flag_type = .bool,
+        },
+        .{
             .name = "full",
             .description = "Recompute content hashes (slow)",
             .flag_type = .bool,
@@ -43,18 +48,20 @@ const verify_meta = command.CommandMeta{
     .examples = &[_]types.Example{
         .{ .command = "mere store verify", .description = "Check the store, the profiles and the GC roots" },
         .{ .command = "mere store verify --full", .description = "Also recompute every store object's content hash (slow)" },
+        .{ .command = "mere store verify --runtime -p system", .description = "Check the system profile's generations, and whether their executables would find every symbol they need" },
     },
 };
 
 pub fn handleVerify(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {
     const verify_store = args.getBool("store");
-    const verify_profiles = args.getBool("profiles");
+    const verify_profiles = args.getBool("profiles") or args.getBool("runtime");
     const verify_gc_roots = args.getBool("gc-roots");
 
     var opts = verify_mod.VerifyOptions{
         .verify_store = verify_store,
         .verify_profiles = verify_profiles,
         .verify_gc_roots = verify_gc_roots,
+        .runtime = args.getBool("runtime"),
         .full_hash = args.getBool("full"),
         .profile = args.getString("profile"),
     };
