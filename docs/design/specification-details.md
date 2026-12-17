@@ -60,6 +60,8 @@ Requirements on the output:
 - Hidden commands MUST be omitted, matching `--help`.
 - `describe` MUST describe itself. It is an ordinary registered command rather than a specially intercepted one, so it appears in `--help` and in its own output; a self-description facility that cannot be discovered is of little use.
 
+`mere help <topic>` gives what no single command's help can: a short guide to roots, profiles, trust or recipes, each ending with the commands that act on it. `help` where a command would be is itself a command: `mere help` alone shows the list of commands, `mere help <command>` shows that command's help as `--help` does, and a name that is neither a topic nor a command is a usage error that suggests the nearest of either. `help` after a command still asks for that command's help. Every command a topic names is checked to parse as an invocation, as examples are.
+
 The description covers the command surface only. Schemas for on-disk artifacts — manifests, profile state, repository databases — are specified in this document and are not yet emitted in machine-readable form.
 
 ### Output streams
@@ -80,7 +82,7 @@ The global flag `--json` replaces a command's result on stdout with one JSON doc
 - Every document has `schema_version`, `ok`, and `command`: the command path joined with spaces, or null when the invocation failed before a command was identified.
 - On success, `result` holds the command's result. It is always an object, never a bare array, so fields can be added beside a list.
 - On failure, `exit` is the process's exit status and `error` holds the failure: `code` (an `errors.Code` tag), `class` (its exit class), `message`, and `subject`, `detail`, `frames` and `hint` as the human error line and notes show them. Absent parts are null, and `frames` is `[]`. A failure Mere has no code for is `failed`, with the class its exit status names. When the failure is the command's answer, such as `store verify` finding issues, the document also carries `result`, the report the command was asked for.
-- A command without a machine-readable result refuses `--json` before doing anything, with code `json_unsupported` and exit status 2. So do `--help` and `--version`, which are text for people.
+- A command without a machine-readable result refuses `--json` before doing anything, with code `json_unsupported` and exit status 2. So do `--help`, `--version` and `mere help <command>`, which are text for people. `mere help <topic>` supports `--json`, and `mere --json help` gives every topic.
 
 `mere describe` is the reference for what each document holds. Each command that supports `--json` carries a `result`, naming an entry in the top-level `results`, which gives that result's fields and types. They are derived from the types Mere writes, so they cannot drift from the output. The top-level `errors` gives a failure's fields, every code with its class, and every class with its exit status. `describe` itself supports `--json`: its result is its own document.
 

@@ -21,6 +21,7 @@ const history_cmd = @import("commands/history.zig");
 const rollback_cmd = @import("commands/rollback.zig");
 const explain_cmd = @import("commands/explain.zig");
 const doctor_cmd = @import("commands/doctor.zig");
+const help_cmd = @import("commands/help.zig");
 const sync_cmd = @import("commands/sync.zig");
 const store_cmd = @import("commands/store.zig");
 const service_cmd = @import("commands/service.zig");
@@ -248,6 +249,10 @@ pub fn registerCommands(allocator: std.mem.Allocator, cli_system: *cli.CLI, root
     const explain_command = try explain_cmd.createCommand(allocator);
     try cli_system.registerCommand(explain_command);
     try root_command.addSubcommand(explain_command);
+
+    const help_command = try help_cmd.createCommand(allocator);
+    try cli_system.registerCommand(help_command);
+    try root_command.addSubcommand(help_command);
 
     const describe_command = try describe.createCommand(allocator);
     try cli_system.registerCommand(describe_command);
