@@ -40,6 +40,10 @@ const verify_meta = command.CommandMeta{
         },
     },
     .result = .verification,
+    .examples = &[_]types.Example{
+        .{ .command = "mere store verify", .description = "Check the store, the profiles and the GC roots" },
+        .{ .command = "mere store verify --full", .description = "Also recompute every store object's content hash (slow)" },
+    },
 };
 
 pub fn handleVerify(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {

@@ -25,6 +25,10 @@ const why_meta = command.CommandMeta{
             .flag_type = .string,
         },
     },
+    .examples = &[_]types.Example{
+        .{ .command = "mere why zlib-ng", .description = "Show which requested packages need zlib-ng in the system profile" },
+        .{ .command = "mere why -p dev zlib-ng", .description = "The same for the profile named dev" },
+    },
 };
 
 pub fn handleWhy(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {

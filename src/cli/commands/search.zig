@@ -30,6 +30,11 @@ const search_meta = command.CommandMeta{
             .flag_type = .bool,
         },
     },
+    .examples = &[_]types.Example{
+        .{ .command = "mere search python", .description = "Find packages whose name contains python" },
+        .{ .command = "mere search --no-sync python", .description = "The same, from cached repository metadata without refreshing it" },
+        .{ .command = "mere --json search python", .description = "The same, as a JSON document" },
+    },
 };
 
 pub fn handleSearch(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {

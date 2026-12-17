@@ -29,6 +29,10 @@ const shell_meta = command.CommandMeta{
             .flag_type = .bool,
         },
     },
+    .examples = &[_]types.Example{
+        .{ .command = "mere shell -p dev", .description = "Enter a shell with the packages of the profile named dev" },
+        .{ .command = "mere shell -p dev -- make check", .description = "Run one command with them" },
+    },
 };
 
 fn handleShell(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {

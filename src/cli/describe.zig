@@ -25,18 +25,19 @@ const mere = @import("mere");
 /// consumer parsing it. Additive fields do not require a bump.
 pub const SCHEMA_VERSION: u32 = 1;
 
-// This file writes fields one at a time, so a field added to Flag, Arg, or
-// CommandMeta would be silently left out of the document - the one way describe
+// This file writes fields one at a time, so a field added to Flag, Arg,
+// Example or CommandMeta would be silently left out of the document - the one way describe
 // can drift from the real interface, since commands and flags themselves are
 // read straight from the registered tree.
 //
-// These lists close that gap: adding a field to any of the three breaks the
+// These lists close that gap: adding a field to any of them breaks the
 // build here until someone either emits it or records that it is internal.
 const emitted_flag_fields = [_][]const u8{
     "name", "short", "description", "flag_type", "value_name", "value_optional", "required", "default_value",
 };
 const emitted_arg_fields = [_][]const u8{ "name", "description", "required" };
-const emitted_command_fields = [_][]const u8{ "name", "description", "args", "flags", "group", "result" };
+const emitted_example_fields = [_][]const u8{ "command", "description" };
+const emitted_command_fields = [_][]const u8{ "name", "description", "args", "flags", "group", "result", "examples" };
 // Read by describe but deliberately absent from the output: `hidden` selects
 // what to emit, and `order` only affects how help lays commands out.
 const internal_command_fields = [_][]const u8{ "hidden", "order" };
@@ -44,6 +45,7 @@ const internal_command_fields = [_][]const u8{ "hidden", "order" };
 comptime {
     assertAllFieldsAccountedFor(types.Flag, &emitted_flag_fields, &.{});
     assertAllFieldsAccountedFor(types.Arg, &emitted_arg_fields, &.{});
+    assertAllFieldsAccountedFor(types.Example, &emitted_example_fields, &.{});
     assertAllFieldsAccountedFor(command.CommandMeta, &emitted_command_fields, &internal_command_fields);
 }
 
@@ -96,6 +98,9 @@ const describe_meta = command.CommandMeta{
     .name = "describe",
     .description = "Print a machine-readable description of the command surface",
     .result = .surface,
+    .examples = &[_]types.Example{
+        .{ .command = "mere describe", .description = "Write the description of every command, result and error code" },
+    },
 };
 
 fn handleDescribe(ctx: *mere.Context, args: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
@@ -195,6 +200,17 @@ fn writeCommand(
     try writeArgs(jw, cmd.meta.args);
     try jw.objectField("flags");
     try writeFlags(jw, cmd.meta.flags);
+    try jw.objectField("examples");
+    try jw.beginArray();
+    for (cmd.meta.examples) |example| {
+        try jw.beginObject();
+        try jw.objectField("command");
+        try jw.write(example.command);
+        try jw.objectField("description");
+        try jw.write(example.description);
+        try jw.endObject();
+    }
+    try jw.endArray();
 
     if (cmd.subcommands.count() > 0) {
         try jw.objectField("commands");
@@ -406,6 +422,7 @@ test "describe emits parseable JSON carrying the declared surface" {
             .flag_type = .bool,
         }},
         .result = .change,
+        .examples = &.{.{ .command = "mere install -r jq", .description = "Reinstall jq" }},
     }, noopHandler);
     defer child.deinit();
     try root.addSubcommand(&child);
@@ -445,6 +462,9 @@ test "describe emits parseable JSON carrying the declared surface" {
     try testing.expectEqualStrings("change", install.get("result").?.string);
     try testing.expectEqualStrings("package", install.get("args").?.array.items[0].object.get("name").?.string);
     try testing.expectEqualStrings("bool", install.get("flags").?.array.items[0].object.get("type").?.string);
+    const example = install.get("examples").?.array.items[0].object;
+    try testing.expectEqualStrings("mere install -r jq", example.get("command").?.string);
+    try testing.expectEqualStrings("Reinstall jq", example.get("description").?.string);
 }
 
 test "describe names every result's fields and every error code's class" {

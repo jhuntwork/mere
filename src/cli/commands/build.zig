@@ -28,6 +28,10 @@ const build_meta = command.CommandMeta{
             .flag_type = .bool,
         },
     },
+    .examples = &[_]types.Example{
+        .{ .command = "mere dev build recipe.kdl", .description = "Build the package recipe.kdl describes" },
+        .{ .command = "mere dev build --no-network recipe.kdl", .description = "Build it without network access, unless the recipe needs it" },
+    },
 };
 
 /// Build command handler - delegate orchestration to src/recipe.zig

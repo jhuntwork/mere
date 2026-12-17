@@ -77,6 +77,7 @@ pub const HelpFormatter = struct {
         subcommands: []const []const u8,
         subcommand_descriptions: []const []const u8,
         subcommand_groups: ?[]const ?[]const u8,
+        examples: []const types.Example,
     ) ![]u8 {
         var help = std.ArrayList(u8).empty;
         defer help.deinit(self.allocator);
@@ -188,6 +189,13 @@ pub const HelpFormatter = struct {
                 try out.writeAll(part);
             }
             try out.writeAll(" <subcommand> --help' for more information about a subcommand.\n");
+        }
+
+        if (examples.len > 0) {
+            try out.writeAll("\nExamples:\n");
+            for (examples) |example| {
+                try out.print("  {s}:\n    {s}\n", .{ example.description, example.command });
+            }
         }
         help = out_buf.toArrayList();
 

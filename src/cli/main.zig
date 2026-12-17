@@ -25,7 +25,7 @@ const service_cmd = @import("commands/service.zig");
 const describe = @import("describe.zig");
 
 /// Global flags available to all commands
-const global_flags = [_]types.Flag{
+pub const global_flags = [_]types.Flag{
     .{
         .name = "verbose",
         .short = 'v',

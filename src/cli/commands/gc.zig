@@ -21,6 +21,10 @@ const gc_meta = command.CommandMeta{
             .flag_type = .bool,
         },
     },
+    .examples = &[_]types.Example{
+        .{ .command = "mere store clean -n", .description = "List the store objects that nothing references" },
+        .{ .command = "mere store clean", .description = "Remove them" },
+    },
 };
 
 fn emitGCPathLine(ctx: *mere.Context, path: []const u8) void {

@@ -50,6 +50,11 @@ const install_meta = command.CommandMeta{
             .flag_type = .bool,
         },
     },
+    .examples = &[_]types.Example{
+        .{ .command = "mere install -n jq", .description = "Preview installing jq and its dependencies" },
+        .{ .command = "mere install jq", .description = "Install jq into the system profile" },
+        .{ .command = "mere install -p dev busybox curl", .description = "Install busybox and curl into the profile named dev" },
+    },
 };
 
 /// Install command handler

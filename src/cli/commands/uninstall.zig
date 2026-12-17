@@ -54,6 +54,11 @@ const uninstall_meta = command.CommandMeta{
             .flag_type = .bool,
         },
     },
+    .examples = &[_]types.Example{
+        .{ .command = "mere uninstall -n curl", .description = "Preview removing curl from the system profile" },
+        .{ .command = "mere uninstall curl", .description = "Remove it" },
+        .{ .command = "mere uninstall -n -p dev --cascade zlib-ng", .description = "Preview removing zlib-ng and the packages that depend on it from the profile named dev" },
+    },
 };
 
 pub fn handleUninstall(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {

@@ -49,7 +49,7 @@ Repository-dependent operations use an availability-first automatic refresh poli
 
 ### Self-description
 
-`mere describe` writes a machine-readable description of the command surface to stdout, so a consumer can learn the interface at runtime instead of being told about it out of band. It reports the program name, the running version, global flags, and the command tree with each command's group, positional arguments, and flags — including each flag's type, short form, value name, default, and whether it is required. It also describes what `--json` writes: each command's result, the fields of every result, and the error codes and classes (see "Machine-readable results").
+`mere describe` writes a machine-readable description of the command surface to stdout, so a consumer can learn the interface at runtime instead of being told about it out of band. It reports the program name, the running version, global flags, and the command tree with each command's group, positional arguments, flags — including each flag's type, short form, value name, default, and whether it is required — and examples. Each example is a complete invocation with what it does, the same examples `--help` shows; a preview comes before the change it previews, and every example is checked to parse as an invocation of its own command, so none can outlive a renamed command or flag. It also describes what `--json` writes: each command's result, the fields of every result, and the error codes and classes (see "Machine-readable results").
 
 The output is JSON. Mere reads KDL but has no KDL writer, and this document exists to be parsed by other tools rather than edited by hand.
 

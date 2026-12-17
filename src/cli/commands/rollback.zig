@@ -39,6 +39,11 @@ pub const meta = command.CommandMeta{
             .flag_type = .bool,
         },
     },
+    .examples = &[_]types.Example{
+        .{ .command = "mere rollback -n", .description = "Preview undoing the last change to the system profile" },
+        .{ .command = "mere rollback", .description = "Undo it" },
+        .{ .command = "mere rollback -p dev 3", .description = "Return the profile named dev to generation 3" },
+    },
 };
 
 pub fn handleRollback(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {

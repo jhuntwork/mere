@@ -22,6 +22,10 @@ pub const meta = command.CommandMeta{
         .description = "Profile whose history to show (default: system)",
         .flag_type = .string,
     }},
+    .examples = &[_]types.Example{
+        .{ .command = "mere history", .description = "List the system profile's generations and what each changed" },
+        .{ .command = "mere history -p dev", .description = "The same for the profile named dev" },
+    },
 };
 
 pub fn handleHistory(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {

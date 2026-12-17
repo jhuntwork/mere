@@ -35,6 +35,11 @@ const info_meta = command.CommandMeta{
             .flag_type = .bool,
         },
     },
+    .examples = &[_]types.Example{
+        .{ .command = "mere info curl", .description = "Describe curl and whether the system profile has it" },
+        .{ .command = "mere info -p dev curl", .description = "The same for the profile named dev" },
+        .{ .command = "mere --json info curl", .description = "The same, as a JSON document" },
+    },
 };
 
 pub fn handleInfo(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {

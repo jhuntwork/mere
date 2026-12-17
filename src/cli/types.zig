@@ -60,6 +60,17 @@ pub const Arg = struct {
     required: bool = true,
 };
 
+/// A complete invocation that help and `describe` show for a command. A test
+/// parses every one against the registered commands, so an example cannot
+/// outlive a renamed command or flag.
+pub const Example = struct {
+    /// The words of the invocation, starting with `mere` and separated by
+    /// single spaces, with no quoting, so it can be pasted as it is.
+    command: []const u8,
+    /// What it does, as a sentence fragment.
+    description: []const u8,
+};
+
 /// Parsed flag value
 pub const FlagValue = union(FlagType) {
     bool: bool,

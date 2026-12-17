@@ -20,6 +20,9 @@ pub const CommandMeta = struct {
     /// The payload a successful run returns. A command with one supports
     /// `--json`; one without refuses it.
     result: ?payload.Tag = null,
+    /// Invocations to show in help and `describe`, safest first: a preview
+    /// before the change it previews.
+    examples: []const types.Example = &.{},
 };
 
 /// Command handler function type
