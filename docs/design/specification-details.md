@@ -103,7 +103,7 @@ A consumer branches on exit status before it reads anything, so the codes are pa
 | 13 | Permission was denied. |
 | 130 | Interrupted. |
 
-The two-digit codes are the `errno` values they correspond to, `ENOMEM` and `EACCES`; 130 is the shell's 128 + `SIGINT`. Each failure has a code (`errors.Code`) that decides its class; a call site that knows more than the error name records the code with `Context.failWith`, and any other error is classified by name in one table, so an error's identity does not depend on which command surfaced it. `mere sync` exits with the class every failed source shares, and 1 when they differ. A failure that has a next step prints it on a `fix:` line.
+The two-digit codes are the `errno` values they correspond to, `ENOMEM` and `EACCES`; 130 is the shell's 128 + `SIGINT`. Each failure has a code (`errors.Code`) that decides its class; a call site that knows more than the error name records the code with `Context.failWith`, and any other error is classified by name in one table, so an error's identity does not depend on which command surfaced it. `mere sync` exits with the class every failed source shares, and 1 when they differ. A failure that has a next step prints it on a `fix:` line. A failure whose code is not `failed` names that code on a `see: mere explain <code>` line, with the command's `--root` so that the explanation's fix names the same root (usage errors found before the command runs have no such line): `mere explain <code>` says what the code means, its class and exit status, what usually causes it and what to do, and `mere explain` lists every code. Every code has an explanation, so adding one without it fails the build.
 
 Requirements:
 

@@ -71,6 +71,21 @@ pub const ExitClass = enum(u8) {
     pub fn exitCode(class: ExitClass) u8 {
         return @backingInt(class);
     }
+
+    /// What the exit status tells a caller, for `mere explain`.
+    pub fn meaning(class: ExitClass) []const u8 {
+        return switch (class) {
+            .failed => "failed, and nothing more specific applies",
+            .usage => "the invocation was wrong; retrying the same command cannot help",
+            .refused => "understood, but it cannot be carried out as asked",
+            .trust => "something did not verify; never retry blindly",
+            .transient => "worth retrying once the cause has passed",
+            .not_ready => "a precondition is missing; the fix says how to provide it",
+            .resources => "memory, disk space or file descriptors ran out",
+            .permission => "permission was denied",
+            .interrupted => "interrupted before it finished",
+        };
+    }
 };
 
 /// A failure's stable identity. It decides the exit status and the default
@@ -221,6 +236,84 @@ pub const Code = enum {
             .store_locked => "another mere command holds this root's store lock; retry when it finishes",
             .namespaces_unavailable => "enable unprivileged user namespaces, or run as root",
             else => null,
+        };
+    }
+
+    /// One line saying what a failure with this code means, for
+    /// `mere explain`. Every code has one, so a new code fails the build
+    /// until it is explained.
+    pub fn meaning(code: Code) []const u8 {
+        return switch (code) {
+            .failed => "the command failed, and no more specific code applies",
+            .internal => "mere reached a state it should never reach: a bug",
+            .invalid_input => "the invocation, or a file or name it gave, is not valid",
+            .json_unsupported => "--json was given to a command that has no machine-readable result",
+            .package_not_found => "the package is not offered, or not installed where the command looked",
+            .root_not_initialized => "the root has no mere store or repository configuration yet",
+            .no_repositories => "the configuration names no enabled repository",
+            .no_metadata => "repository metadata is not available",
+            .profile_not_found => "the profile does not exist",
+            .no_generation => "the profile has no generation the command can use",
+            .signing_key_missing => "no secret key was found to sign with",
+            .namespaces_unavailable => "user namespaces or overlayfs are not available",
+            .unsatisfiable => "the requested packages' dependencies cannot all be met",
+            .required_by_dependents => "removing the package would break installed packages that need it",
+            .integrity => "a signature, hash or piece of data did not verify",
+            .network => "a network operation failed",
+            .store_locked => "another mere command holds this root's store lock",
+            .resources => "memory, disk space or file descriptors ran out",
+            .permission_denied => "the system denied access to a file or operation",
+            .interrupted => "the command was interrupted before it finished",
+        };
+    }
+
+    /// What usually causes a failure with this code and what to do about
+    /// it, for `mere explain <code>`.
+    pub fn detail(code: Code) []const u8 {
+        return switch (code) {
+            .failed => "The error line says what failed, and the lines after it say what mere was doing. " ++
+                "Nothing has classified the failure further, so its exit status does not say whether retrying can help.",
+            .internal => "Nothing about the invocation or the system is known to be wrong. " ++
+                "Please report it at https://github.com/jhuntwork/mere/issues with the command, its full error output and the output of mere --version.",
+            .invalid_input => "A command, flag or argument was wrong or missing; a file mere read, such as a configuration, recipe or profile file, could not be parsed; " ++
+                "or a name it was given, such as a generation number or repository, does not exist. " ++
+                "The error line names what was rejected. mere <command> --help shows what a command accepts, and mere describe lists every command.",
+            .json_unsupported => "Only a command that declares a result can write it as JSON. " ++
+                "mere describe gives each command's result; run this one without --json.",
+            .package_not_found => "No configured repository offers a package by that name, or, for a command that looks in a profile such as mere why, it is not installed there. " ++
+                "mere search finds packages by name. If the package was published recently, mere sync fetches the repositories' current metadata.",
+            .root_not_initialized => "mere keeps its store, profiles and configuration under <root>/mere, and this root has none yet. " ++
+                "mere store init creates them and adds the official repository. Give it the same --root as the command that failed.",
+            .no_repositories => "Commands that find or fetch packages need at least one repository. " ++
+                "The error line names the configuration file: add a repository to it, or enable one it already has.",
+            .no_metadata => "The command needs the repositories' package metadata and has no usable copy of it: " ++
+                "it was never fetched, it could not be read, or it no longer offers what is installed. mere sync fetches it again.",
+            .profile_not_found => "No profile by that name exists in this root. " ++
+                "mere profile list shows the profiles it has; check the name, and the --root the command was given.",
+            .no_generation => "Nothing has been installed into the profile, its current generation cannot be found, or a rollback found no earlier generation to return to. " ++
+                "mere history shows a profile's generations and which one is active.",
+            .signing_key_missing => "A command that signs what it produces needs a secret key, and none was found. " ++
+                "mere dev key generate creates one; mere key list shows the public keys mere trusts.",
+            .namespaces_unavailable => "mere shell and builds run in Linux user namespaces, and mere shell overlays /etc with overlayfs. " ++
+                "The kernel, or its settings, does not allow that for this user. " ++
+                "Enable unprivileged user namespaces (on kernels that have it, sysctl -w kernel.unprivileged_userns_clone=1), run as root, " ++
+                "or for an overlayfs failure in mere shell, add --no-etc-overlay.",
+            .unsatisfiable => "Resolving the request found a dependency that no repository offers, or two packages that provide the same thing. " ++
+                "The error line names the package or the conflict. mere info shows what a package needs; mere sync refreshes metadata that may be out of date.",
+            .required_by_dependents => "The error line lists the installed packages that depend on it. " ++
+                "Add --cascade to remove them as well, or keep the package. mere why <package> shows why a package is installed.",
+            .integrity => "What mere downloaded or read is not what its signature or hash says it should be: it was damaged, or changed by someone who could not sign it. " ++
+                "Do not work around it. mere store verify checks the store. If the data came from a repository, mere sync fetches its metadata again; " ++
+                "if the failure repeats, tell the repository's maintainer.",
+            .network => "A connection could not be made or was cut off, or a repository did not answer. " ++
+                "Retrying may help. Check the network connection, any proxy settings, and the repository URLs in the configuration.",
+            .store_locked => "Commands that change the store or a profile hold a lock, so that two cannot change it at once. " ++
+                "The lock is released when the command holding it exits; retry after it finishes.",
+            .resources => "Free some and retry. mere store clean removes what no profile or kept generation still uses, which frees disk space in the store.",
+            .permission_denied => "The error line names what was refused. Changing the system profile, or files in a root you do not own, needs root. " ++
+                "A named profile can be changed only by the user who owns its directory, and not by root on that user's behalf.",
+            .interrupted => "The command stopped before it finished, usually because of Ctrl-C. " ++
+                "Rerun it to finish what it started; mere store verify checks the store and profiles if in doubt.",
         };
     }
 };
