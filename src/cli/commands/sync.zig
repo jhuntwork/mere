@@ -16,6 +16,9 @@ const sync_meta = command.CommandMeta{
             .required = false,
         },
     },
+    .examples = &[_]types.Example{
+        .{ .command = "mere sync", .description = "Refresh and verify every enabled repository's metadata" },
+    },
 };
 
 fn handleSync(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {

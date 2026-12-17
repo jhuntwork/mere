@@ -52,6 +52,9 @@ const list_meta = command.CommandMeta{
     .name = "list",
     .description = "List all profiles",
     .result = .profiles,
+    .examples = &[_]types.Example{
+        .{ .command = "mere profile list", .description = "List every profile and its active generation" },
+    },
 };
 
 /// Packages subcommand metadata
@@ -66,6 +69,9 @@ const packages_meta = command.CommandMeta{
             .flag_type = .string,
             .value_name = "name",
         },
+    },
+    .examples = &[_]types.Example{
+        .{ .command = "mere profile packages -p dev", .description = "List the packages active in the profile named dev" },
     },
 };
 
@@ -123,6 +129,9 @@ const apply_meta = command.CommandMeta{
             .value_name = "name",
         },
     },
+    .examples = &[_]types.Example{
+        .{ .command = "mere profile apply -p dev profile.kdl", .description = "Make the profile named dev match profile.kdl" },
+    },
 };
 
 /// Lock subcommand metadata
@@ -142,6 +151,10 @@ const lock_meta = command.CommandMeta{
             .description = "Resolve every requested package again from its intent, ignoring the file's locked state",
             .flag_type = .bool,
         },
+    },
+    .examples = &[_]types.Example{
+        .{ .command = "mere profile lock", .description = "Write the exact packages ./profile.kdl resolves to into it" },
+        .{ .command = "mere profile lock --update", .description = "Move a locked ./profile.kdl to the newest packages its entries allow" },
     },
 };
 

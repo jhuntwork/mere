@@ -100,6 +100,27 @@ pub const CLI = struct {
         return self.writeJsonFailure(ctx, null, .{ .code = code, .summary = summary }, if (exit_code == 0) 1 else exit_code, null);
     }
 
+    /// The command `args` (an argv, starting with the program name) would
+    /// run, checked as `execute` checks it before running anything: global
+    /// flags, the command path, its flags, its required arguments and
+    /// options, and `--json` only where the command has a result. Nothing
+    /// runs. `error.InvalidInput` for an invocation `execute` refuses.
+    pub fn check(self: *CLI, args: []const []const u8) MereError!*const command.Command {
+        if (args.len < 2) return MereError.InvalidInput;
+        var prescan = try prescanGlobalFlags(self.allocator, args[1..], self.global_flags);
+        defer prescan.deinit(self.allocator);
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(self.allocator);
+        try argv.append(self.allocator, args[0]);
+        try argv.appendSlice(self.allocator, prescan.filtered_args);
+
+        var parsed = try self.parseArgs(argv.items);
+        defer parsed.deinit();
+        const cmd = self.registry.findCommand(parsed.command_path) orelse return MereError.InvalidInput;
+        if (refusal(cmd, &parsed, prescan.json) != null) return MereError.InvalidInput;
+        return cmd;
+    }
+
     /// Report a failure in setting up, before `execute` can run. Under
     /// `--json` stdout must still carry a document, so it gets one naming
     /// no command. The error line goes to stderr either way. Returns the
@@ -417,29 +438,44 @@ pub const CLI = struct {
         return parsed;
     }
 
+    /// Why an invocation is refused before its handler runs, if it is.
+    const Refusal = union(enum) {
+        /// A group named without one of its subcommands.
+        missing_subcommand,
+        /// `--json` on a command without a result, refused before anything
+        /// runs, so such a command never does its work and then has
+        /// nothing to write.
+        json_unsupported,
+        missing_arg: types.Arg,
+        missing_flag: types.Flag,
+    };
+
+    /// The checks `executeCommand` makes before running a handler, shared
+    /// with `check`.
+    fn refusal(cmd: *const command.Command, args: *const types.ParsedArgs, json: bool) ?Refusal {
+        if (cmd.subcommands.count() > 0 and args.positional.len == 0 and cmd.meta.args.len == 0) return .missing_subcommand;
+        if (json and cmd.meta.result == null) return .json_unsupported;
+        if (cmd.firstMissingArg(args)) |arg| return .{ .missing_arg = arg };
+        if (cmd.firstMissingFlag(args)) |flag| return .{ .missing_flag = flag };
+        return null;
+    }
+
     /// Execute a specific command
     fn executeCommand(self: *CLI, cmd: *const command.Command, args: *const types.ParsedArgs, ctx: *mere.Context) u8 {
-        // Check if this command has subcommands but no positional arguments were provided
-        if (cmd.subcommands.count() > 0 and args.positional.len == 0 and cmd.meta.args.len == 0) {
-            if (self.json.enabled) return self.usageError(ctx, args.command_path, null, "missing subcommand", .{});
-            // This command has subcommands but none was specified - show help and return usage error
-            self.showCommandHelp(cmd, args.command_path) catch {};
-            return 2; // Usage error
-        }
-
-        // Refused before anything runs, so a command without a result never
-        // does its work and then has nothing to write.
-        if (self.json.enabled and cmd.meta.result == null) {
-            var name_buf: [128]u8 = undefined;
-            return self.refuseJson(ctx, commandPhase(args.command_path), joinCommandPath(&name_buf, args.command_path));
-        }
-
-        if (cmd.firstMissingArg(args)) |arg| {
-            return self.usageError(ctx, args.command_path, null, "missing required argument <{s}>", .{arg.name});
-        }
-        if (cmd.firstMissingFlag(args)) |flag| {
-            return self.usageError(ctx, args.command_path, null, "missing required option --{s}", .{flag.name});
-        }
+        if (refusal(cmd, args, self.json.enabled)) |refused| switch (refused) {
+            .missing_subcommand => {
+                if (self.json.enabled) return self.usageError(ctx, args.command_path, null, "missing subcommand", .{});
+                // Show the group's help, as a usage error.
+                self.showCommandHelp(cmd, args.command_path) catch {};
+                return 2;
+            },
+            .json_unsupported => {
+                var name_buf: [128]u8 = undefined;
+                return self.refuseJson(ctx, commandPhase(args.command_path), joinCommandPath(&name_buf, args.command_path));
+            },
+            .missing_arg => |arg| return self.usageError(ctx, args.command_path, null, "missing required argument <{s}>", .{arg.name}),
+            .missing_flag => |flag| return self.usageError(ctx, args.command_path, null, "missing required option --{s}", .{flag.name}),
+        };
 
         // Execute the command. This is the final error boundary: handlers may
         // return a CommandResult themselves, but any propagated MereError still
@@ -865,6 +901,7 @@ pub const CLI = struct {
             commands.names,
             commands.descriptions,
             commands.groups,
+            &.{},
         );
         defer self.allocator.free(help_text);
 
@@ -893,6 +930,7 @@ pub const CLI = struct {
             subcommands.names,
             subcommands.descriptions,
             subcommands.groups,
+            cmd.meta.examples,
         );
         defer self.allocator.free(help_text);
 

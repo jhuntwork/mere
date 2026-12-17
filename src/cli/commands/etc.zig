@@ -81,6 +81,9 @@ const status_meta = command.CommandMeta{
     .name = "status",
     .description = "Show /etc drift relative to the active system generation",
     .result = .etc_status,
+    .examples = &[_]types.Example{
+        .{ .command = "mere etc status", .description = "List the /etc files the system generation provides defaults for, and which differ" },
+    },
 };
 
 /// Diff subcommand metadata
@@ -95,6 +98,9 @@ const diff_meta = command.CommandMeta{
             .required = true,
         },
     },
+    .examples = &[_]types.Example{
+        .{ .command = "mere etc diff /etc/hosts", .description = "Show how /etc/hosts differs from its default" },
+    },
 };
 
 /// Apply subcommand metadata
@@ -107,6 +113,9 @@ const apply_meta = command.CommandMeta{
             .description = "Path under /etc managed by the active system generation",
             .required = true,
         },
+    },
+    .examples = &[_]types.Example{
+        .{ .command = "mere etc apply /etc/hosts", .description = "Replace /etc/hosts with its default, keeping the old file as /etc/hosts.old; 'mere etc diff /etc/hosts' shows the difference first" },
     },
 };
 

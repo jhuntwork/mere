@@ -49,6 +49,11 @@ const upgrade_meta = command.CommandMeta{
             .flag_type = .bool,
         },
     },
+    .examples = &[_]types.Example{
+        .{ .command = "mere upgrade -n", .description = "Preview upgrading every package the system profile asks for" },
+        .{ .command = "mere upgrade", .description = "Upgrade them" },
+        .{ .command = "mere upgrade -p dev curl", .description = "Upgrade curl in the profile named dev" },
+    },
 };
 
 pub fn handleUpgrade(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types.CommandResult {

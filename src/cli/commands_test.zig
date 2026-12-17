@@ -627,6 +627,106 @@ test "every --json result is one some command returns" {
     }
 }
 
+/// Check each example of `cmd` and its subcommands against `cli`; count them.
+fn checkExamples(cli: *cli_mod.CLI, cmd: *const command.Command, count: *usize) !void {
+    const testing = std.testing;
+    for (cmd.meta.examples) |example| {
+        count.* += 1;
+        errdefer std.debug.print("example of '{s}': {s}\n", .{ cmd.meta.name, example.command });
+        try testing.expect(example.description.len > 0);
+        // Pasteable as it is: plain words, no quoting or shell syntax.
+        try testing.expect(std.mem.indexOfAny(u8, example.command, "'\"\\$`|;&<>*\t\n") == null);
+        try testing.expect(std.mem.indexOf(u8, example.command, "  ") == null);
+        var words: std.ArrayList([]const u8) = .empty;
+        defer words.deinit(testing.allocator);
+        var it = std.mem.splitScalar(u8, example.command, ' ');
+        while (it.next()) |word| try words.append(testing.allocator, word);
+        try testing.expectEqualStrings("mere", words.items[0]);
+        // It names this command, and `execute` would accept it as written.
+        try testing.expectEqual(cmd, try cli.check(words.items));
+    }
+    // A command that can preview a change shows the preview first.
+    const previews = for (cmd.meta.flags) |flag| {
+        if (std.mem.eql(u8, flag.name, "dry-run")) break true;
+    } else false;
+    if (previews and cmd.meta.examples.len > 0) {
+        const first = cmd.meta.examples[0].command;
+        errdefer std.debug.print("the first example of '{s}' is not a preview: {s}\n", .{ cmd.meta.name, first });
+        var words = std.mem.splitScalar(u8, first, ' ');
+        const preview = while (words.next()) |word| {
+            if (std.mem.eql(u8, word, "--")) break false;
+            if (std.mem.eql(u8, word, "-n") or std.mem.eql(u8, word, "--dry-run")) break true;
+        } else false;
+        try testing.expect(preview);
+    }
+    var children = cmd.subcommands.valueIterator();
+    while (children.next()) |child| try checkExamples(cli, child.*, count);
+}
+
+test "every example in help and describe is an invocation of its own command" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cli = cli_mod.CLI.init(a, "mere", &main_mod.global_flags);
+    var root = command.Command.init(a, .{ .name = "mere", .description = "root" }, unreachableHandler);
+    try main_mod.registerCommands(a, &cli, &root);
+    cli.setRootCommand(&root);
+
+    var count: usize = 0;
+    try checkExamples(&cli, &root, &count);
+    try std.testing.expect(count > 0);
+
+    // What check refuses: an unknown flag, a missing argument, --json on a
+    // command without a result, and a group without its subcommand.
+    for ([_][]const []const u8{
+        &.{ "mere", "install", "--frobnicate", "jq" },
+        &.{ "mere", "install" },
+        &.{ "mere", "--json", "sync" },
+        &.{ "mere", "store" },
+        &.{ "mere", "nonesuch" },
+    }) |argv| try std.testing.expectError(error.InvalidInput, cli.check(argv));
+}
+
+test "help lists a command's examples after its options" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/test");
+    defer ctx.deinit();
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    var cli = cli_mod.CLI.init(testing.allocator, "mere", &.{});
+    defer cli.deinit();
+    var help_buf: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer help_buf.deinit();
+    cli.help_out = &help_buf.writer;
+    var probe = command.Command.init(testing.allocator, .{
+        .name = "probe",
+        .description = "Probe things",
+        .flags = &.{.{ .name = "dry-run", .short = 'n', .description = "Preview", .flag_type = .bool }},
+        .examples = &.{
+            .{ .command = "mere probe -n", .description = "Preview probing" },
+            .{ .command = "mere probe", .description = "Probe" },
+        },
+    }, unreachableHandler);
+    defer probe.deinit();
+    try cli.registerCommand(&probe);
+
+    var plain = command.Command.init(testing.allocator, .{ .name = "plain", .description = "No examples" }, unreachableHandler);
+    defer plain.deinit();
+    try cli.registerCommand(&plain);
+
+    // Examples are the last section.
+    try testing.expectEqual(@as(u8, 0), cli.execute(&.{ "mere", "probe", "--help" }, &ctx));
+    const help = help_buf.written();
+    try testing.expect(std.mem.endsWith(u8, help, "\nExamples:\n  Preview probing:\n    mere probe -n\n  Probe:\n    mere probe\n"));
+    try testing.expect(std.mem.indexOf(u8, help, "Options:") != null);
+
+    // A command without examples has no such section.
+    help_buf.clearRetainingCapacity();
+    try testing.expectEqual(@as(u8, 0), cli.execute(&.{ "mere", "plain", "--help" }, &ctx));
+    try testing.expect(std.mem.indexOf(u8, help_buf.written(), "Examples:") == null);
+}
+
 /// `data` as its `--json` view, parsed back.
 fn viewOf(data: *const payload.Payload) !std.json.Parsed(std.json.Value) {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
