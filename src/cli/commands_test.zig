@@ -19,6 +19,7 @@ const why_cmd = @import("commands/why.zig");
 const info_cmd = @import("commands/info.zig");
 const history_cmd = @import("commands/history.zig");
 const rollback_cmd = @import("commands/rollback.zig");
+const explain_cmd = @import("commands/explain.zig");
 const verify_cmd = @import("commands/verify.zig");
 const search_cmd = @import("commands/search.zig");
 const payload = @import("payload.zig");
@@ -3831,4 +3832,98 @@ test "a real install reports whether system activation was deferred" {
     const new = added.get("new").?.object;
     try testing.expectEqualStrings("1.0.0", new.get("version").?.string);
     try testing.expectEqualStrings(entry.new.?.content_hash, new.get("content_hash").?.string);
+}
+
+test "explain gives one code in full, with a fix naming the root" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/r");
+    defer ctx.deinit();
+    var args = try makeArgs(&.{"root_not_initialized"});
+    defer args.deinit();
+    const result = try explain_cmd.handleExplain(&ctx, &args);
+    try testing.expect(result.success);
+    var data = result.payload.?;
+    defer data.deinit(testing.allocator);
+    try testing.expect(!data.explanation.all);
+    try testing.expectEqual(@as(usize, 1), data.explanation.entries.len);
+    try testing.expectEqual(mere.errors.Code.root_not_initialized, data.explanation.entries[0].code);
+    try testing.expectEqualStrings("mere --root /r store init", data.explanation.entries[0].fix.?);
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    payload.renderHuman(&ctx, null, &data);
+    const code = mere.errors.Code.root_not_initialized;
+    const expected = [_][]const u8{
+        "root_not_initialized: " ++ comptime code.meaning(),
+        "  exit status 6 (not_ready): " ++ comptime mere.errors.ExitClass.not_ready.meaning(),
+        "  " ++ comptime code.detail(),
+        "  fix: mere --root /r store init",
+    };
+    try testing.expectEqual(expected.len, capture.result_lines);
+    for (expected, capture.lines.items[0..expected.len]) |want, got| try testing.expectEqualStrings(want, got);
+}
+
+test "explain with no code lists every code, and --json gives each in full" {
+    const testing = std.testing;
+    const codes = std.enums.values(mere.errors.Code);
+    {
+        var ctx = mere.Context.init(testing.allocator, "/");
+        defer ctx.deinit();
+        var args = types.ParsedArgs.init(testing.allocator);
+        defer args.deinit();
+        const result = try explain_cmd.handleExplain(&ctx, &args);
+        var data = result.payload.?;
+        defer data.deinit(testing.allocator);
+        try testing.expect(data.explanation.all);
+        try testing.expectEqual(codes.len, data.explanation.entries.len);
+        for (codes, data.explanation.entries) |code, entry| try testing.expectEqual(code, entry.code);
+
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        payload.renderHuman(&ctx, null, &data);
+        try testing.expectEqual(codes.len, capture.result_lines);
+        try testing.expectEqualStrings("store_locked              5  " ++ comptime mere.errors.Code.store_locked.meaning(), capture.lines.items[@backingInt(mere.errors.Code.store_locked)]);
+    }
+
+    var run = try runJsonAt("/", &.{ "mere", "--json", "explain" }, explain_cmd.meta, explain_cmd.handleExplain);
+    defer run.deinit();
+    try testing.expectEqual(@as(u8, 0), run.exit);
+    const listed = run.get("result").object.get("codes").?.array.items;
+    try testing.expectEqual(codes.len, listed.len);
+    const locked = listed[@backingInt(mere.errors.Code.store_locked)].object;
+    try testing.expectEqualStrings("store_locked", locked.get("code").?.string);
+    try testing.expectEqualStrings("transient", locked.get("class").?.string);
+    try testing.expectEqual(@as(i64, 5), locked.get("exit_status").?.integer);
+    try testing.expectEqualStrings(mere.errors.Code.store_locked.detail(), locked.get("detail").?.string);
+    try testing.expect(locked.get("fix").? != .null);
+    try testing.expect(listed[@backingInt(mere.errors.Code.failed)].object.get("fix").? == .null);
+}
+
+test "explain refuses an unknown code and suggests the nearest, naming the root" {
+    const testing = std.testing;
+    for ([_]struct { root: []const u8, code: []const u8, hint: []const u8 }{
+        .{ .root = "/", .code = "store_lock", .hint = "mere explain store_locked" },
+        .{ .root = "/r", .code = "store_lock", .hint = "mere --root /r explain store_locked" },
+        .{ .root = "/r", .code = "zzzzzzzzzzzz", .hint = "mere --root /r explain (lists every code)" },
+    }) |case| {
+        var ctx = mere.Context.init(testing.allocator, case.root);
+        defer ctx.deinit();
+        var args = try makeArgs(&.{case.code});
+        defer args.deinit();
+        try testing.expectError(error.InvalidInput, explain_cmd.handleExplain(&ctx, &args));
+        try mere.errors.expectExplained(&ctx, error.InvalidInput, .{ .subject = case.code });
+        try testing.expectEqualStrings(case.hint, ctx.getDiagnosticContext().hint.?);
+    }
+}
+
+test "explain refuses more than one code" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/");
+    defer ctx.deinit();
+    var args = try makeArgs(&.{ "network", "integrity" });
+    defer args.deinit();
+    try testing.expectError(error.InvalidInput, explain_cmd.handleExplain(&ctx, &args));
+    try mere.errors.expectExplained(&ctx, error.InvalidInput, .{ .subject = "integrity" });
 }

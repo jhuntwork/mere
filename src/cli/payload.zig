@@ -146,6 +146,21 @@ pub const Why = struct {
     }
 };
 
+/// What `mere explain` explains: one error code, or every code.
+pub const Explanation = struct {
+    /// In the order `mere.errors.Code` declares them. Allocated, like each
+    /// `fix`, with the allocator the payload is freed with.
+    entries: []Entry,
+    /// Every code was asked for, not one.
+    all: bool,
+
+    pub const Entry = struct {
+        code: mere.errors.Code,
+        /// The code's default fix, naming the root the command was given.
+        fix: ?[]const u8,
+    };
+};
+
 /// What an install, upgrade, uninstall or profile apply changed, or with
 /// `--dry-run` would change.
 pub const Change = struct {
@@ -223,6 +238,8 @@ pub const Payload = union(enum) {
     rollback: *mere.rollback.Plan,
     /// `mere install`, `upgrade`, `uninstall` and `profile apply`.
     change: *Change,
+    /// `mere explain`.
+    explanation: Explanation,
     /// `mere describe`: the description of the command surface, which the
     /// CLI writes from the registered command tree.
     surface,
@@ -275,6 +292,10 @@ pub const Payload = union(enum) {
             .history => |history| history.destroy(allocator),
             .rollback => |plan| plan.destroy(allocator),
             .change => |change| Change.destroy(change, allocator),
+            .explanation => |explanation| {
+                for (explanation.entries) |entry| if (entry.fix) |fix| allocator.free(fix);
+                allocator.free(explanation.entries);
+            },
             .surface => {},
         }
         self.* = undefined;
@@ -315,6 +336,7 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
         .history => |history| renderHistory(ctx, phase, history),
         .rollback => |plan| renderRollback(ctx, phase, plan),
         .change => |change| renderChange(ctx, phase, change),
+        .explanation => |*explanation| renderExplanation(ctx, phase, explanation),
         .surface => unreachable,
     }
 }
@@ -356,6 +378,7 @@ pub fn View(comptime tag: Tag) type {
         .history => HistoryView,
         .rollback => RollbackView,
         .change => ChangeView,
+        .explanation => ExplanationView,
         .surface => void,
     };
 }
@@ -674,6 +697,23 @@ pub const ChangeView = struct {
     };
 };
 
+pub const ExplanationView = struct {
+    /// One code, or every code in a stable order.
+    codes: []const Code,
+
+    pub const Code = struct {
+        code: mere.errors.Code,
+        class: mere.errors.ExitClass,
+        exit_status: u8,
+        /// One line.
+        meaning: []const u8,
+        /// What usually causes it and what to do.
+        detail: []const u8,
+        /// The command to run next, when the code alone says what it is.
+        fix: ?[]const u8,
+    };
+};
+
 /// A failure under `--json`, written as the document's `error`.
 pub const ErrorView = struct {
     code: mere.errors.Code,
@@ -866,6 +906,18 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
                 },
             });
         },
+        .explanation => |explanation| {
+            const codes = try arena.alloc(ExplanationView.Code, explanation.entries.len);
+            for (explanation.entries, codes) |entry, *view| view.* = .{
+                .code = entry.code,
+                .class = entry.code.class(),
+                .exit_status = entry.code.class().exitCode(),
+                .meaning = entry.code.meaning(),
+                .detail = entry.code.detail(),
+                .fix = entry.fix,
+            };
+            try jw.write(ExplanationView{ .codes = codes });
+        },
         .change => |change| {
             const recorded = change.plans.plans.items;
             const plans = try arena.alloc(ChangeView.Plan, recorded.len);
@@ -974,6 +1026,24 @@ fn writeHistoryEntry(w: *std.Io.Writer, entry: mere.history.Entry, previous: ?u3
     // one it was made from after a rollback, or an older one when the
     // generation before it cannot be read.
     if (previous != base) try w.print(" (from gen-{d})", .{base});
+}
+
+/// Every code, one per line with its exit status and meaning; or one code
+/// in full.
+fn renderExplanation(ctx: *mere.Context, phase: ?ui.Phase, explanation: *const Explanation) void {
+    if (explanation.all) {
+        for (explanation.entries) |entry| {
+            emit.resultFmt(ctx, phase, "{s:<24}{d:>3}  {s}", .{ @tagName(entry.code), entry.code.class().exitCode(), entry.code.meaning() });
+        }
+        return;
+    }
+    for (explanation.entries) |entry| {
+        const class = entry.code.class();
+        emit.resultFmt(ctx, phase, "{s}: {s}", .{ @tagName(entry.code), entry.code.meaning() });
+        emit.resultFmt(ctx, phase, "  exit status {d} ({s}): {s}", .{ class.exitCode(), @tagName(class), class.meaning() });
+        emit.resultFmt(ctx, phase, "  {s}", .{entry.code.detail()});
+        if (entry.fix) |fix| emit.resultFmt(ctx, phase, "  fix: {s}", .{fix});
+    }
 }
 
 /// `Rolled back profile 'system' from gen-5 to gen-3:`, then one change per

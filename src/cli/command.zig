@@ -299,10 +299,14 @@ pub fn errorResult(ctx: *mere.Context, err: anyerror, message_override: ?[]const
     }
     var hint_buf: [std.fs.max_path_bytes + 64]u8 = undefined;
     var root_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
-    const hint_text = record.hint orelse code.hint(&hint_buf, mere.errors.rootFlag(&root_buf, ctx.root_path));
+    const root_flag = mere.errors.rootFlag(&root_buf, ctx.root_path);
+    const hint_text = record.hint orelse code.hint(&hint_buf, root_flag);
     // The default hint is written into `hint_buf`, so it is copied out.
     const hint = if (hint_text) |text| try arena.dupe(u8, text) else null;
     if (hint) |text| try notes.append(arena, try arena.print("fix: {s}", .{text}));
+    // The catch-all code says nothing the error line does not. The root is
+    // named so that the explanation's fix names it too.
+    if (code != .failed) try notes.append(arena, try arena.print("see: mere {s}explain {s}", .{ root_flag, @tagName(code) }));
 
     return types.CommandResult{
         .success = false,
@@ -362,8 +366,9 @@ test "errorResult takes the exit status from a recorded code over the error's ow
     const result = try errorResult(&ctx, err, null);
     defer ctx.allocator.free(result.message.?);
     try testing.expectEqual(@as(u8, 6), result.exit_code);
-    try testing.expectEqual(@as(usize, 1), result.notes.len);
+    try testing.expectEqual(@as(usize, 2), result.notes.len);
     try testing.expectEqualStrings("fix: mere --root /r profile list", result.notes[0]);
+    try testing.expectEqualStrings("see: mere --root /r explain profile_not_found", result.notes[1]);
 }
 
 test "errorResult keeps the failure's parts beside the message built from them" {
@@ -395,9 +400,10 @@ test "errorResult keeps the failure's parts beside the message built from them" 
     const expected = try std.fmt.allocPrint(testing.allocator, "{s}: \"work\" - no profile directory", .{failure.summary});
     defer testing.allocator.free(expected);
     try testing.expectEqualStrings(expected, result.message.?);
-    try testing.expectEqual(@as(usize, 3), result.notes.len);
+    try testing.expectEqual(@as(usize, 4), result.notes.len);
     try testing.expectEqualStrings("while listing packages of work", result.notes[0]);
     try testing.expectEqualStrings("fix: mere --root /r profile list", result.notes[2]);
+    try testing.expectEqualStrings("see: mere --root /r explain profile_not_found", result.notes[3]);
 }
 
 test "errorResult without a record still names the failure's code and summary" {
@@ -413,8 +419,21 @@ test "errorResult without a record still names the failure's code and summary" {
     try testing.expect(failure.subject == null);
     try testing.expect(failure.detail == null);
     try testing.expectEqual(@as(usize, 0), failure.frames.len);
-    // `resources` has no default hint, so there is none, and no notes.
+    // `resources` has no default hint, so there is none; the only note
+    // points at its explanation.
     try testing.expect(failure.hint == null);
+    try testing.expectEqual(@as(usize, 1), result.notes.len);
+    try testing.expectEqualStrings("see: mere --root /test explain resources", result.notes[0]);
+}
+
+test "errorResult points at no explanation for the catch-all code" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/test");
+    defer ctx.deinit();
+
+    const result = try errorResult(&ctx, error.FileNotFound, null);
+    defer ctx.allocator.free(result.message.?);
+    try testing.expectEqual(mere.errors.Code.failed, result.failure.?.code);
     try testing.expectEqual(@as(usize, 0), result.notes.len);
 }
 
