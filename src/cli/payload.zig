@@ -449,8 +449,20 @@ pub const VerificationView = struct {
     store: ?Check,
     profiles: ?Check,
     gc_roots: ?Check,
+    /// With `--runtime`: advisory findings about each profile's dynamic
+    /// executables, which are not issues and do not fail the verification.
+    /// Null otherwise.
+    runtime: ?Runtime,
     /// Every issue found, in the order found.
     issues: []const Issue,
+
+    pub const Runtime = struct {
+        /// Dynamic executables inspected, counted once per generation.
+        checked: usize,
+        diagnostics: []const Diagnostic,
+
+        pub const Diagnostic = mere.runtime_verify.Diagnostic;
+    };
 
     pub const Check = struct {
         /// Store objects, profile realizations or GC roots checked.
@@ -751,6 +763,7 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
             const issues = try arena.alloc(VerificationView.Issue, report.issues.items.len);
             for (report.issues.items, issues) |issue, *view| view.* = .{ .kind = issue.kind, .path = issue.path, .message = issue.message };
             try jw.write(VerificationView{
+                .runtime = if (report.runtime) |r| .{ .checked = r.checked, .diagnostics = r.diagnostics.items } else null,
                 .store = if (verification.store) .{ .checked = report.store_checked, .issues = report.store_issues } else null,
                 .profiles = if (verification.profiles) .{ .checked = report.profile_realizations_checked, .issues = report.profile_issues } else null,
                 .gc_roots = if (verification.gc_roots) .{ .checked = report.gc_roots_checked, .issues = report.gc_roots_issues } else null,
@@ -1044,6 +1057,9 @@ fn renderVerification(ctx: *mere.Context, phase: ?ui.Phase, verification: *const
     if (verification.profiles) renderVerifyCheck(ctx, phase, "profiles", report.profile_realizations_checked, " realizations", report.profile_issues);
     if (verification.gc_roots) renderVerifyCheck(ctx, phase, "gc-roots", report.gc_roots_checked, "", report.gc_roots_issues);
 
+    if (report.runtime) |runtime| emit.resultFmt(ctx, phase, "  runtime: checked {d} dynamic executables, findings {d} (advisory)", .{ runtime.checked, runtime.diagnostics.items.len });
+    defer if (report.runtime) |runtime| renderRuntimeFindings(ctx, phase, runtime.diagnostics.items);
+
     if (report.issues.items.len == 0) {
         emit.resultLine(ctx, phase, "no issues found.");
         return;
@@ -1060,6 +1076,21 @@ fn renderVerification(ctx: *mere.Context, phase: ?ui.Phase, verification: *const
         };
         emit.resultSegments(ctx, phase, &segments);
     }
+}
+
+/// One line per finding, after the issues: they are not issues, and do not
+/// change the exit status.
+fn renderRuntimeFindings(ctx: *mere.Context, phase: ?ui.Phase, findings: []const mere.runtime_verify.Diagnostic) void {
+    if (findings.len == 0) return;
+    emit.resultLine(ctx, phase, "runtime findings (advisory):");
+    for (findings) |finding| switch (finding.kind) {
+        .missing_symbol => emit.resultFmt(ctx, phase, "  {s}: {s} needs {s}, which nothing it loads at startup exports", .{ finding.entry, finding.object.?, finding.symbol.? }),
+        .version_not_found => emit.resultFmt(ctx, phase, "  {s}: {s} needs {s} at version {s}, which is exported only at other versions", .{ finding.entry, finding.object.?, finding.symbol.?, finding.version.? }),
+        .incomplete => if (finding.library) |library|
+            emit.resultFmt(ctx, phase, "  {s}: not checked: {s} needs {s}, which no search path holds", .{ finding.entry, finding.object.?, library })
+        else
+            emit.resultFmt(ctx, phase, "  {s}: not checked ({s})", .{ finding.entry, finding.reason orelse "unknown" }),
+    };
 }
 
 fn renderVerifyCheck(ctx: *mere.Context, phase: ?ui.Phase, subject: []const u8, checked: usize, checked_unit: []const u8, issues: usize) void {

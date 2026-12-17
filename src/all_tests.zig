@@ -69,6 +69,8 @@ test {
     _ = @import("strip.zig");
     _ = @import("path_safety.zig");
     _ = @import("scratch.zig");
+    _ = @import("runtime_elf.zig");
+    _ = @import("runtime_verify.zig");
     _ = @import("verify.zig");
     _ = @import("version.zig");
     _ = @import("workspace_manager.zig");

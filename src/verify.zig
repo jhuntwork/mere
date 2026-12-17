@@ -19,6 +19,8 @@ const sign = @import("sign.zig");
 const store = @import("store.zig");
 const Context = @import("mere.zig").Context;
 
+const runtime = @import("runtime_verify.zig");
+
 const Std = errors.StandardErrors;
 pub const VerifyError = Std.OutOfMemory || Std.FileSystem || Std.PermissionDenied || Std.InvalidInput;
 
@@ -27,6 +29,9 @@ pub const VerifyOptions = struct {
     verify_profiles: bool,
     verify_gc_roots: bool,
     full_hash: bool,
+    /// Also check each profile's dynamic executables for missing symbols
+    /// (advisory; see runtime_verify.zig). Implies `verify_profiles`.
+    runtime: bool = false,
     profile: ?[]const u8 = null,
 };
 
@@ -45,6 +50,8 @@ pub const Issue = struct {
 
 pub const VerifyResult = struct {
     issues: std.ArrayList(Issue) = .empty,
+    /// Set when `runtime` was asked for. Its findings are not issues.
+    runtime: ?runtime.Report = null,
     store_checked: usize = 0,
     store_issues: usize = 0,
     profile_realizations_checked: usize = 0,
@@ -57,6 +64,7 @@ pub const VerifyResult = struct {
             allocator.free(issue.path);
             allocator.free(issue.message);
         }
+        if (self.runtime) |*report| report.deinit();
         self.issues.deinit(allocator);
     }
 };
@@ -74,7 +82,8 @@ pub fn verifyAll(ctx: *Context, opts: VerifyOptions) VerifyError!VerifyResult {
         try verifyStore(ctx, opts.full_hash, trusted_fps.items, &result);
     }
 
-    if (opts.verify_profiles) {
+    if (opts.verify_profiles or opts.runtime) {
+        if (opts.runtime) result.runtime = .init(ctx.allocator);
         try verifyProfiles(ctx, opts.profile, opts.full_hash, &result);
     }
 
@@ -407,6 +416,7 @@ fn verifyProfiles(
                 defer gen_manifest.deinit();
 
                 try verifyProfileManifestPackages(ctx, result, store_root, entry.name, pentry.name, require_root_owned, full_hash, &gen_manifest);
+                if (result.runtime) |*report| try runtime.inspectGeneration(ctx.allocator, ctx.root_path, gen_path, report);
             }
         } else {
             // A named profile is checked through its active realization
@@ -443,6 +453,7 @@ fn verifyProfiles(
             defer active_manifest.deinit();
 
             try verifyProfileManifestPackages(ctx, result, store_root, entry.name, realization_name, require_root_owned, full_hash, &active_manifest);
+            if (result.runtime) |*report| try runtime.inspectGeneration(ctx.allocator, ctx.root_path, realization_path, report);
         }
     }
 }
@@ -832,6 +843,16 @@ test "verify profiles accepts valid named profile root manifest" {
     try verifyProfiles(ctx, null, false, &result);
     try std.testing.expectEqual(@as(usize, 1), result.profile_realizations_checked);
     try std.testing.expectEqual(@as(usize, 0), result.profile_issues);
+
+    // An unreadable ELF analysis is advisory, independent of integrity.
+    try test_env.tmp.dir.createDirPath(path_mod.currentIo(), "mere/profiles/user/root/usr/bin");
+    try test_env.tmp.dir.writeFile(path_mod.currentIo(), .{ .sub_path = "mere/profiles/user/root/usr/bin/bad", .data = "\x7fELF" });
+    var advisory = try verifyAll(ctx, .{ .verify_store = false, .verify_profiles = true, .verify_gc_roots = false, .full_hash = false, .runtime = true });
+    defer advisory.deinit(ctx.allocator);
+    try std.testing.expectEqual(@as(usize, 0), advisory.issues.items.len);
+    try std.testing.expectEqual(@as(usize, 1), advisory.runtime.?.diagnostics.items.len);
+    try std.testing.expectEqual(runtime.Diagnostic.Kind.incomplete, advisory.runtime.?.diagnostics.items[0].kind);
+    try std.testing.expectEqualStrings("UnsupportedElf", advisory.runtime.?.diagnostics.items[0].reason.?);
 }
 
 test "verify profiles checks a generational named profile through current" {

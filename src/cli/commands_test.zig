@@ -1735,6 +1735,50 @@ test "store verify returns its report as a payload, with a failure when it finds
     try testing.expect(std.mem.endsWith(u8, issues[0].object.get("path").?.string, "stray"));
 }
 
+test "store verify lists runtime findings after the issues, apart from them" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/test");
+    defer ctx.deinit();
+    var report: mere.verify.VerifyResult = .{ .runtime = .init(testing.allocator) };
+    const runtime = &report.runtime.?;
+    runtime.checked = 3;
+    try runtime.add(.{ .kind = .missing_symbol, .entry = "/g/usr/bin/dbus-daemon", .object = "/s/dbus-daemon", .symbol = "_dbus_reply" });
+    try runtime.add(.{ .kind = .version_not_found, .entry = "/g/usr/bin/a", .object = "/s/a", .symbol = "f", .version = "V2" });
+    try runtime.add(.{ .kind = .incomplete, .entry = "/g/usr/bin/b", .object = "/s/b", .library = "libleaf.so.1" });
+    try runtime.add(.{ .kind = .incomplete, .entry = "/g/usr/bin/c", .reason = "UnsupportedElf" });
+    var data: payload.Payload = .{ .verification = .{ .report = report, .store = false, .profiles = true, .gc_roots = false } };
+    defer data.deinit(testing.allocator);
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    payload.renderHuman(&ctx, .verify, &data);
+    const expected = [_][]const u8{
+        "verify summary:",
+        "  profiles: checked 0 realizations, issues 0",
+        "  runtime: checked 3 dynamic executables, findings 4 (advisory)",
+        "no issues found.",
+        "runtime findings (advisory):",
+        "  /g/usr/bin/dbus-daemon: /s/dbus-daemon needs _dbus_reply, which nothing it loads at startup exports",
+        "  /g/usr/bin/a: /s/a needs f at version V2, which is exported only at other versions",
+        "  /g/usr/bin/b: not checked: /s/b needs libleaf.so.1, which no search path holds",
+        "  /g/usr/bin/c: not checked (UnsupportedElf)",
+    };
+    try testing.expectEqual(expected.len, capture.result_lines);
+    for (expected, capture.lines.items[0..expected.len]) |want, got| try testing.expectEqualStrings(want, got);
+
+    var view = try viewOf(&data);
+    defer view.deinit();
+    const findings = view.value.object.get("runtime").?.object.get("diagnostics").?.array.items;
+    try testing.expectEqual(@as(usize, 4), findings.len);
+    try testing.expectEqualStrings("missing_symbol", findings[0].object.get("kind").?.string);
+    try testing.expectEqualStrings("_dbus_reply", findings[0].object.get("symbol").?.string);
+    try testing.expect(findings[0].object.get("library").? == .null);
+    try testing.expectEqualStrings("version_not_found", findings[1].object.get("kind").?.string);
+    try testing.expectEqualStrings("libleaf.so.1", findings[2].object.get("library").?.string);
+    try testing.expect(findings[3].object.get("object").? == .null);
+}
+
 test "--json store verify writes its report, beside the failure when it finds issues" {
     const testing = std.testing;
     const io = mere.path.currentIo();
@@ -1749,6 +1793,19 @@ test "--json store verify writes its report, beside the failure when it finds is
     defer {
         verify.deinit();
         testing.allocator.destroy(verify);
+    }
+    {
+        const runtime_args = [_][]const u8{ "mere", "--json", "verify", "--runtime" };
+        var run = try runJsonAt(root, &runtime_args, verify.meta, verify.handler);
+        defer run.deinit();
+        try testing.expectEqual(@as(u8, 0), run.exit);
+        const result = run.get("result").object;
+        try testing.expect(result.get("profiles").? == .object);
+        try testing.expect(result.get("store").? == .null);
+        try testing.expect(result.get("gc_roots").? == .null);
+        const runtime = result.get("runtime").?.object;
+        try testing.expectEqual(@as(i64, 0), runtime.get("checked").?.integer);
+        try testing.expectEqual(@as(usize, 0), runtime.get("diagnostics").?.array.items.len);
     }
     // The store check needs trusted keys, which a test root has none of.
     const argv = [_][]const u8{ "mere", "--json", "verify", "--profiles", "--gc-roots" };
