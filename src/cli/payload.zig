@@ -6,6 +6,7 @@ const std = @import("std");
 const mere = @import("mere");
 const ui = mere.ui;
 const emit = ui.emit;
+const topics_mod = @import("topics.zig");
 
 pub const SearchHit = mere.search.SearchResult;
 
@@ -161,6 +162,14 @@ pub const Explanation = struct {
     };
 };
 
+/// What `mere help` shows: one topic, or the list of every topic.
+pub const HelpTopics = struct {
+    /// Static: the topics are compiled in.
+    topics: []const topics_mod.Topic,
+    /// Every topic was asked for, not one.
+    all: bool,
+};
+
 /// What an install, upgrade, uninstall or profile apply changed, or with
 /// `--dry-run` would change.
 pub const Change = struct {
@@ -240,6 +249,8 @@ pub const Payload = union(enum) {
     change: *Change,
     /// `mere explain`.
     explanation: Explanation,
+    /// `mere help` with a topic, or with none under `--json`.
+    help_topics: HelpTopics,
     /// `mere doctor`: every check, in the order it ran.
     doctor: *mere.doctor.Report,
     /// `mere describe`: the description of the command surface, which the
@@ -298,6 +309,7 @@ pub const Payload = union(enum) {
                 for (explanation.entries) |entry| if (entry.fix) |fix| allocator.free(fix);
                 allocator.free(explanation.entries);
             },
+            .help_topics => {},
             .doctor => |report| report.destroy(),
             .surface => {},
         }
@@ -340,6 +352,10 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
         .rollback => |plan| renderRollback(ctx, phase, plan),
         .change => |change| renderChange(ctx, phase, change),
         .explanation => |*explanation| renderExplanation(ctx, phase, explanation),
+        // One topic is written as it is, by `rawHuman`.
+        .help_topics => |list| for (list.topics) |topic| {
+            emit.resultFmt(ctx, phase, "{s:<10}  {s}", .{ topic.name, topic.summary });
+        },
         .doctor => |report| renderDoctor(ctx, phase, report),
         .surface => unreachable,
     }
@@ -351,6 +367,7 @@ pub fn renderHuman(ctx: *mere.Context, phase: ?ui.Phase, payload: *const Payload
 pub fn rawHuman(payload: *const Payload) ?[]const u8 {
     return switch (payload.*) {
         .etc_diff => |etc_diff| etc_diff.diff,
+        .help_topics => |list| if (list.all or list.topics.len != 1) null else list.topics[0].text,
         else => null,
     };
 }
@@ -383,6 +400,7 @@ pub fn View(comptime tag: Tag) type {
         .rollback => RollbackView,
         .change => ChangeView,
         .explanation => ExplanationView,
+        .help_topics => HelpTopicsView,
         .doctor => DoctorView,
         .surface => void,
     };
@@ -727,6 +745,20 @@ pub const ExplanationView = struct {
     };
 };
 
+pub const HelpTopicsView = struct {
+    /// One topic, or every topic in the order `mere help` lists them.
+    topics: []const Topic,
+
+    pub const Topic = struct {
+        name: []const u8,
+        /// One line.
+        summary: []const u8,
+        /// The guide, as `mere help <topic>` writes it: plain text with
+        /// line breaks.
+        text: []const u8,
+    };
+};
+
 /// A failure under `--json`, written as the document's `error`.
 pub const ErrorView = struct {
     code: mere.errors.Code,
@@ -935,6 +967,11 @@ pub fn writeJson(arena: std.mem.Allocator, payload: *const Payload, jw: *std.jso
                 .fix = entry.fix,
             };
             try jw.write(ExplanationView{ .codes = codes });
+        },
+        .help_topics => |list| {
+            const views = try arena.alloc(HelpTopicsView.Topic, list.topics.len);
+            for (list.topics, views) |topic, *view| view.* = .{ .name = topic.name, .summary = topic.summary, .text = topic.text };
+            try jw.write(HelpTopicsView{ .topics = views });
         },
         .change => |change| {
             const recorded = change.plans.plans.items;

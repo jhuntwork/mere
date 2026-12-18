@@ -8,6 +8,7 @@ const command = @import("command.zig");
 const describe = @import("describe.zig");
 const suggest = @import("suggest.zig");
 const pager = @import("pager.zig");
+const topics = @import("topics.zig");
 const MereError = mere.errors.MereError;
 const path = mere.path;
 const emit = mere.ui.emit;
@@ -176,19 +177,41 @@ pub const CLI = struct {
             return 2; // Usage error
         }
 
-        // Help and version are text for people.
-        if (self.json.enabled and (self.isVersionRequest(args) or self.isHelpRequest(args))) {
-            return self.refuseJson(ctx, null, "help and --version");
-        }
+        if (self.helpWord(args)) |word| switch (word) {
+            // `mere help` alone is the list of commands; under --json the
+            // `help` command lists the topics.
+            .alone => if (!self.json.enabled) return self.showHelpFor(&.{}),
+            .command => |command_path| {
+                var owned = command_path;
+                defer owned.deinit(self.allocator);
+                if (self.json.enabled) return self.refuseJson(ctx, null, "a command's help");
+                // A mistyped subcommand, such as `mere help store verfy`.
+                if (self.registry.findCommand(owned.items) == null) return self.reportUnknownCommand(ctx, owned.items);
+                return self.showHelpFor(owned.items);
+            },
+            .unknown => |name| {
+                const closest = self.closestHelpName(name);
+                ctx.ignore(closest, "suggesting a topic or command for a mistyped one, which then has no suggestion");
+                const suggestion: ?[]const u8 = if (closest) |found| found else |_| null;
+                return self.usageError(ctx, &.{"help"}, suggestion, "no help topic or command is named '{s}'; the topics are {s}", .{ name, topics.name_list });
+            },
+            // The `help` command's handler shows it.
+            .topic => {},
+        } else {
+            // Help and version are text for people.
+            if (self.json.enabled and (self.isVersionRequest(args) or self.isHelpRequest(args))) {
+                return self.refuseJson(ctx, null, "help and --version");
+            }
 
-        // Check for version request before parsing
-        if (self.isVersionRequest(args)) {
-            return self.handleVersionRequest();
-        }
+            // Check for version request before parsing
+            if (self.isVersionRequest(args)) {
+                return self.handleVersionRequest();
+            }
 
-        // First, check for help requests before parsing
-        if (self.isHelpRequest(args)) {
-            return self.handleHelpRequest(args);
+            // First, check for help requests before parsing
+            if (self.isHelpRequest(args)) {
+                return self.handleHelpRequest(args);
+            }
         }
 
         // Pre-scan to extract global flags and handle -- sentinel
@@ -906,6 +929,7 @@ pub const CLI = struct {
         defer self.allocator.free(help_text);
 
         try stdout.writeAll(help_text);
+        try stdout.print("Use '{s} help <topic>' for a guide to {s}.\n", .{ self.program_name, topics.name_list });
         try stdout.flush();
     }
 
@@ -981,26 +1005,75 @@ pub const CLI = struct {
 
     /// Handle help requests by determining the correct context
     fn handleHelpRequest(self: *CLI, args: []const []const u8) u8 {
-        var command_path = self.inferHelpCommandPath(args) catch {
-            self.showRootHelp() catch {};
-            return 0;
-        };
+        var command_path = self.inferHelpCommandPath(args) catch return self.showHelpFor(&.{});
         defer command_path.deinit(self.allocator);
+        return self.showHelpFor(command_path.items);
+    }
 
-        if (command_path.items.len == 0) {
-            // Root help
-            self.showRootHelp() catch {};
-            return 0;
-        }
-
-        // Find the command and show its help
-        const cmd = self.registry.findCommand(command_path.items);
-        if (cmd) |c| {
-            self.showCommandHelp(c, command_path.items) catch {};
-        } else {
-            self.showRootHelp() catch {};
-        }
+    /// Show the help of the command `command_path` names, or the root help
+    /// when it names none. Help that was asked for exits 0.
+    fn showHelpFor(self: *CLI, command_path: []const []const u8) u8 {
+        const cmd = if (command_path.len == 0) null else self.registry.findCommand(command_path);
+        const shown = if (cmd) |found| self.showCommandHelp(found, command_path) else self.showRootHelp();
+        shown catch {};
         return 0;
+    }
+
+    /// The top-level command or help topic closest to `name`, if one is close.
+    fn closestHelpName(self: *CLI, name: []const u8) !?[]const u8 {
+        var names = try self.visibleSubcommandNames(null, true);
+        defer names.deinit(self.allocator);
+        try names.appendSlice(self.allocator, &topics.names);
+        return suggest.closest(name, names.items);
+    }
+
+    /// What `help` asks for when it stands where a command would.
+    const HelpWord = union(enum) {
+        /// Nothing follows it: the list of commands.
+        alone,
+        /// A command follows it: that command's help. The path is owned.
+        command: CommandPath,
+        /// A topic follows it, for the `help` command to show.
+        topic,
+        /// Neither a topic nor a command follows it.
+        unknown: []const u8,
+    };
+
+    /// Whether `args` is `help` in place of a command, and what it names.
+    /// Null for any other invocation, including `help` after a command,
+    /// which asks for that command's help as `--help` does.
+    fn helpWord(self: *CLI, args: []const []const u8) ?HelpWord {
+        var prescan = prescanGlobalFlags(self.allocator, args[1..], self.global_flags) catch return null;
+        defer prescan.deinit(self.allocator);
+        const words = prescan.filtered_args;
+        if (words.len == 0 or !std.mem.eql(u8, words[0], "help")) return null;
+        const rest = words[1..];
+        // `--version` means the version wherever it is.
+        if (self.isVersionRequest(args)) return null;
+        if (rest.len == 0) return .alone;
+
+        // `mere help <anything> --help` asks about `help` itself.
+        for (rest) |word| {
+            if (std.mem.eql(u8, word, "--")) break;
+            if (std.mem.eql(u8, word, "--help") or std.mem.eql(u8, word, "-h")) {
+                const own = self.allocator.dupe([]const u8, words[0..1]) catch return null;
+                return .{ .command = .{ .items = own } };
+            }
+        }
+        if (topics.find(rest[0]) != null) return .topic;
+        if (self.registry.findCommand(rest[0..1]) == null) {
+            // An option such as `-p` is the handler's to refuse; `--`
+            // names nothing.
+            if (std.mem.startsWith(u8, rest[0], "-") and !std.mem.eql(u8, rest[0], "--")) return .topic;
+            return .{ .unknown = rest[0] };
+        }
+
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(self.allocator);
+        argv.append(self.allocator, args[0]) catch return null;
+        argv.appendSlice(self.allocator, rest) catch return null;
+        const command_path = self.inferCommandPath(argv.items) catch return null;
+        return .{ .command = command_path };
     }
 
     /// Resolve help with the same global flag and command rules as execution.

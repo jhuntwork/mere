@@ -21,6 +21,8 @@ const history_cmd = @import("commands/history.zig");
 const rollback_cmd = @import("commands/rollback.zig");
 const explain_cmd = @import("commands/explain.zig");
 const doctor_cmd = @import("commands/doctor.zig");
+const help_cmd = @import("commands/help.zig");
+const topics = @import("topics.zig");
 const verify_cmd = @import("commands/verify.zig");
 const search_cmd = @import("commands/search.zig");
 const payload = @import("payload.zig");
@@ -4000,4 +4002,227 @@ test "doctor with warnings and no problems succeeds, its report the result" {
     try testing.expectEqual(@as(u8, 0), result.exit_code);
     try testing.expect(result.failure == null);
     try testing.expect(result.payload.?.doctor == report);
+}
+
+test {
+    _ = topics;
+}
+
+/// The real command tree, with help, results and log lines captured.
+const HelpHarness = struct {
+    arena: std.heap.ArenaAllocator,
+    cli: cli_mod.CLI,
+    root: command.Command,
+    ctx: mere.Context,
+    capture: CaptureEmitter,
+    help: std.Io.Writer.Allocating,
+    out: std.Io.Writer.Allocating,
+
+    /// Set up in place: the CLI and the context keep pointers into it.
+    fn init(self: *HelpHarness) !void {
+        const testing = std.testing;
+        self.arena = .init(testing.allocator);
+        const a = self.arena.allocator();
+        self.cli = cli_mod.CLI.init(a, "mere", &main_mod.global_flags);
+        self.root = command.Command.init(a, .{ .name = "mere", .description = "root" }, unreachableHandler);
+        try main_mod.registerCommands(a, &self.cli, &self.root);
+        self.cli.setRootCommand(&self.root);
+        self.ctx = mere.Context.init(testing.allocator, "/test");
+        self.capture = CaptureEmitter.init(testing.allocator);
+        self.ctx.setEmitter(&self.capture.emitter);
+        self.help = .init(testing.allocator);
+        self.out = .init(testing.allocator);
+        self.cli.help_out = &self.help.writer;
+        self.cli.result_out = &self.out.writer;
+    }
+
+    fn deinit(self: *HelpHarness) void {
+        self.out.deinit();
+        self.help.deinit();
+        self.capture.deinit();
+        self.ctx.deinit();
+        self.arena.deinit();
+    }
+
+    fn run(self: *HelpHarness, argv: []const []const u8) u8 {
+        self.help.clearRetainingCapacity();
+        self.out.clearRetainingCapacity();
+        self.capture.clear();
+        return self.cli.execute(argv, &self.ctx);
+    }
+};
+
+test "every command a help topic names is one execute accepts" {
+    const testing = std.testing;
+    var h: HelpHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    var count: usize = 0;
+    for (topics.all) |topic| {
+        var commands = topics.commandsIn(topic.text);
+        while (commands.next()) |text| {
+            count += 1;
+            errdefer std.debug.print("in help topic '{s}': {s}\n", .{ topic.name, text });
+            var words: std.ArrayList([]const u8) = .empty;
+            defer words.deinit(testing.allocator);
+            var it = std.mem.tokenizeScalar(u8, text, ' ');
+            while (it.next()) |word| try words.append(testing.allocator, word);
+            _ = try h.cli.check(words.items);
+        }
+    }
+    try testing.expect(count >= 20);
+}
+
+test "the recipe in the recipes topic is a valid recipe" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/test");
+    defer ctx.deinit();
+    var recipe = try mere.recipe.parse(&ctx, topics.minimal_recipe);
+    defer recipe.deinit();
+    try testing.expectEqualStrings("hello", recipe.name);
+    try testing.expect(std.mem.indexOf(u8, topics.find("recipes").?.text, "    package \"hello\" {\n") != null);
+}
+
+test "mere help shows a topic, a command's help, or the list of commands" {
+    const testing = std.testing;
+    var h: HelpHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    // A topic is the result, written as it is.
+    try testing.expectEqual(@as(u8, 0), h.run(&.{ "mere", "help", "roots" }));
+    try testing.expectEqualStrings(topics.find("roots").?.text, h.out.written());
+    try testing.expectEqual(@as(usize, 0), h.help.written().len);
+    try testing.expectEqual(@as(u8, 0), h.run(&.{ "mere", "--root", "/r", "help", "trust" }));
+    try testing.expectEqualStrings(topics.find("trust").?.text, h.out.written());
+
+    // A command: its help, as --help gives it.
+    try testing.expectEqual(@as(u8, 0), h.run(&.{ "mere", "help", "store", "generation", "list" }));
+    const via_help = try testing.allocator.dupe(u8, h.help.written());
+    defer testing.allocator.free(via_help);
+    try testing.expect(std.mem.startsWith(u8, via_help, "Usage: mere store generation list"));
+    try testing.expectEqual(@as(u8, 0), h.run(&.{ "mere", "store", "generation", "list", "--help" }));
+    try testing.expectEqualStrings(h.help.written(), via_help);
+
+    // Alone: the list of commands, which names the topics.
+    try testing.expectEqual(@as(u8, 0), h.run(&.{ "mere", "help" }));
+    try testing.expect(std.mem.startsWith(u8, h.help.written(), "Usage: mere <subcommand>"));
+    try testing.expect(std.mem.endsWith(u8, h.help.written(), "Use 'mere help <topic>' for a guide to roots, profiles, trust or recipes.\n"));
+    try testing.expect(std.mem.indexOf(u8, h.help.written(), "\n  help ") != null);
+
+    // `help` itself, and `help` after a command, as before.
+    try testing.expectEqual(@as(u8, 0), h.run(&.{ "mere", "help", "help" }));
+    try testing.expect(std.mem.startsWith(u8, h.help.written(), "Usage: mere help [topic]"));
+    try testing.expectEqual(@as(u8, 0), h.run(&.{ "mere", "help", "roots", "--help" }));
+    try testing.expect(std.mem.startsWith(u8, h.help.written(), "Usage: mere help [topic]"));
+    try testing.expectEqual(@as(u8, 0), h.run(&.{ "mere", "install", "help" }));
+    try testing.expect(std.mem.startsWith(u8, h.help.written(), "Usage: mere install"));
+    try testing.expectEqual(@as(usize, 0), h.out.written().len);
+}
+
+test "mere help refuses a name that is neither a topic nor a command" {
+    const testing = std.testing;
+    var h: HelpHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try testing.expectEqual(@as(u8, 2), h.run(&.{ "mere", "help", "trsut" }));
+    try testing.expectEqual(@as(usize, 0), h.out.written().len);
+    try testing.expectEqual(@as(usize, 0), h.help.written().len);
+    try testing.expect(h.capture.contains("no help topic or command is named 'trsut'; the topics are roots, profiles, trust or recipes"));
+    try testing.expect(h.capture.contains("did you mean 'trust'?"));
+
+    // Commands are suggested too.
+    try testing.expectEqual(@as(u8, 2), h.run(&.{ "mere", "help", "instal" }));
+    try testing.expect(h.capture.contains("did you mean 'install'?"));
+
+    // A second word is not a topic.
+    try testing.expectEqual(@as(u8, 2), h.run(&.{ "mere", "help", "roots", "trust" }));
+    try testing.expect(h.capture.contains("help takes one topic"));
+    try testing.expectEqual(@as(usize, 0), h.out.written().len);
+
+    // A mistyped subcommand gets a suggestion at its level.
+    try testing.expectEqual(@as(u8, 2), h.run(&.{ "mere", "help", "store", "verfy" }));
+    try testing.expect(h.capture.contains("unknown command 'verfy' for 'mere store'"));
+    try testing.expect(h.capture.contains("did you mean 'verify'?"));
+    try testing.expectEqual(@as(usize, 0), h.help.written().len);
+
+    // An option is the help command's to refuse.
+    try testing.expectEqual(@as(u8, 2), h.run(&.{ "mere", "help", "-p" }));
+    try testing.expect(h.capture.contains("unknown option '-p'"));
+    try testing.expectEqual(@as(usize, 0), h.out.written().len);
+
+    // `--` is neither a topic nor a command.
+    try testing.expectEqual(@as(u8, 2), h.run(&.{ "mere", "help", "--", "roots" }));
+    try testing.expect(h.capture.contains("no help topic or command is named '--'"));
+    try testing.expectEqual(@as(usize, 0), h.out.written().len);
+}
+
+test "mere help under --json: a topic, every topic, and never a command's help" {
+    const testing = std.testing;
+    var h: HelpHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try testing.expectEqual(@as(u8, 0), h.run(&.{ "mere", "--json", "help", "profiles" }));
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, h.out.written(), .{});
+        defer parsed.deinit();
+        const doc = parsed.value.object;
+        try testing.expect(doc.get("ok").?.bool);
+        try testing.expectEqualStrings("help", doc.get("command").?.string);
+        const listed = doc.get("result").?.object.get("topics").?.array.items;
+        try testing.expectEqual(@as(usize, 1), listed.len);
+        const topic = topics.find("profiles").?;
+        try testing.expectEqualStrings(topic.name, listed[0].object.get("name").?.string);
+        try testing.expectEqualStrings(topic.summary, listed[0].object.get("summary").?.string);
+        try testing.expectEqualStrings(topic.text, listed[0].object.get("text").?.string);
+    }
+
+    try testing.expectEqual(@as(u8, 0), h.run(&.{ "mere", "--json", "help" }));
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, h.out.written(), .{});
+        defer parsed.deinit();
+        const listed = parsed.value.object.get("result").?.object.get("topics").?.array.items;
+        try testing.expectEqual(topics.all.len, listed.len);
+        for (topics.all, listed) |topic, item| try testing.expectEqualStrings(topic.name, item.object.get("name").?.string);
+    }
+    try testing.expectEqual(@as(usize, 0), h.help.written().len);
+
+    for ([_][]const []const u8{
+        &.{ "mere", "--json", "help", "install" },
+        &.{ "mere", "--json", "install", "--help" },
+    }) |argv| {
+        try testing.expectEqual(@as(u8, 2), h.run(argv));
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, h.out.written(), .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("json_unsupported", parsed.value.object.get("error").?.object.get("code").?.string);
+        try testing.expectEqual(@as(usize, 0), h.help.written().len);
+    }
+
+    try testing.expectEqual(@as(u8, 2), h.run(&.{ "mere", "--json", "help", "nonesuch" }));
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, h.out.written(), .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("invalid_input", parsed.value.object.get("error").?.object.get("code").?.string);
+}
+
+test "help lists every topic with its summary when asked for none" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/test");
+    defer ctx.deinit();
+    var args = types.ParsedArgs.init(testing.allocator);
+    defer args.deinit();
+    const result = try help_cmd.handleHelp(&ctx, &args);
+    var data = result.payload.?;
+    defer data.deinit(testing.allocator);
+    try testing.expect(data.help_topics.all);
+    try testing.expect(payload.rawHuman(&data) == null);
+
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    payload.renderHuman(&ctx, null, &data);
+    try testing.expectEqual(topics.all.len, capture.result_lines);
+    try testing.expectEqualStrings("roots       " ++ topics.all[0].summary, capture.lines.items[0]);
 }
