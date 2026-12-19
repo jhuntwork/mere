@@ -9,6 +9,7 @@ const describe = @import("describe.zig");
 const suggest = @import("suggest.zig");
 const pager = @import("pager.zig");
 const topics = @import("topics.zig");
+const orientation_view = @import("orientation.zig");
 const MereError = mere.errors.MereError;
 const path = mere.path;
 const emit = mere.ui.emit;
@@ -171,11 +172,7 @@ pub const CLI = struct {
     }
 
     fn run(self: *CLI, args: []const []const u8, ctx: *mere.Context) u8 {
-        // Handle the case where no arguments are provided - this is a usage error
-        if (args.len < 2) {
-            self.showRootHelp() catch {};
-            return 2; // Usage error
-        }
+        if (args.len < 2) return self.showOrientation(ctx);
 
         if (self.helpWord(args)) |word| switch (word) {
             // `mere help` alone is the list of commands; under --json the
@@ -272,11 +269,11 @@ pub const CLI = struct {
             };
         }
 
-        // Handle case where no command was specified - this is a usage error
+        // Only global flags, such as `mere --root /srv/test`. Orientation is
+        // text for people; a script names the command it wants.
         if (parsed_args.command_path.len == 0) {
             if (self.json.enabled) return self.usageError(ctx, &.{}, null, "missing command", .{});
-            self.showRootHelp() catch {};
-            return 2; // Usage error
+            return self.showOrientation(ctx);
         }
 
         // Find and execute the command
@@ -901,6 +898,31 @@ pub const CLI = struct {
         if (problem.short) |short| return std.mem.print(buf, "-{c}", .{short}) catch "-?";
         if (problem.flag) |flag| return std.mem.print(buf, "--{s}", .{flag}) catch flag;
         return "?";
+    }
+
+    /// Bare `mere`: the root, its profiles and repositories, and the commands
+    /// to run next, read from disk without the store lock or the network. What
+    /// cannot be read is shown as such, so it exits 0.
+    fn showOrientation(self: *CLI, ctx: *mere.Context) u8 {
+        const o = mere.orientation.collect(ctx, .{}) catch |err| {
+            emitFormattedCliError(ctx, null, err, null);
+            return command.exitCodeForError(err);
+        };
+        defer o.destroy();
+        orientation_view.write(self.allocator, self.out, o, ctx.root_path, command.build_zon.version) catch |err| switch (err) {
+            error.OutOfMemory => {
+                emitFormattedCliError(ctx, null, MereError.OutOfMemory, null);
+                return command.exitCodeForError(MereError.OutOfMemory);
+            },
+            error.WriteFailed => return writeFailed(ctx),
+        };
+        self.out.flush() catch return writeFailed(ctx);
+        return 0;
+    }
+
+    fn writeFailed(ctx: *mere.Context) u8 {
+        emit.logFmtSeverity(ctx, null, .err, "error: cannot write to stdout", .{});
+        return 1;
     }
 
     /// Show help for the root command

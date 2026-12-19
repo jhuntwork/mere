@@ -240,6 +240,21 @@ pub const RepoCache = struct {
         return readLastSync(self, self.ctx.allocator);
     }
 
+    /// When the copy a reader would use was last synced, without opening or
+    /// verifying it: for a user with a cache of their own, the newer usable
+    /// copy, as `ensureRepository` chooses. Null for a local repository and
+    /// when no copy is usable. It resolves the location, as every reader
+    /// does first, and leaves `cache_dir` as it was.
+    pub fn newestSyncedAt(self: *RepoCache) RepoCacheError!?u64 {
+        if (self.is_local) return null;
+        try self.resolveLocation();
+        const user_dir = self.user_dir orelse return candidateLastSync(self);
+        const previous = self.cache_dir;
+        defer self.cache_dir = previous;
+        if (!try self.selectNewest(user_dir)) return null;
+        return candidateLastSync(self);
+    }
+
     fn openRepository(self: *RepoCache, loaded_keys: []const sign.LoadedKey) !void {
         {
             var verify_result = try self.verifyCachedDb(loaded_keys);
@@ -1736,6 +1751,40 @@ test "a user who does not own the root refreshes into their own cache" {
     try expectMissing(cache.shared_dir);
     try cache.ensureRepository(&f.keys);
     try std.testing.expectEqualStrings(cache.user_dir.?, cache.cache_dir);
+}
+
+test "newestSyncedAt reads the copy a user would use, and moves nothing" {
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.serve();
+
+    var cache = try f.userCache(true);
+    defer cache.deinit();
+    // Nothing synced anywhere yet.
+    try std.testing.expectEqual(@as(?u64, null), try cache.newestSyncedAt());
+
+    // The owner's shared copy at 100, then the user's own at 200.
+    {
+        var owner = try f.ownerCache();
+        defer owner.deinit();
+        try owner.sync(f.client(), .{ .now = 100 }, &f.keys);
+    }
+    try std.testing.expectEqual(@as(?u64, 100), try cache.newestSyncedAt());
+    // A shared copy the root's owner does not hold is not read.
+    {
+        var untrusting = try f.userCache(false);
+        defer untrusting.deinit();
+        try std.testing.expectEqual(@as(?u64, null), try untrusting.newestSyncedAt());
+    }
+    try cache.sync(f.client(), .{ .now = 200, .interval_seconds = 0 }, &f.keys);
+    try std.testing.expectEqualStrings(cache.user_dir.?, cache.cache_dir);
+
+    var fresh = try f.userCache(true);
+    defer fresh.deinit();
+    const before = fresh.cache_dir;
+    try std.testing.expectEqual(@as(?u64, 200), try fresh.newestSyncedAt());
+    try std.testing.expectEqual(before.ptr, fresh.cache_dir.ptr);
 }
 
 test "a user reads a fresh shared cache without downloading" {

@@ -62,6 +62,8 @@ Requirements on the output:
 
 `mere help <topic>` gives what no single command's help can: a short guide to roots, profiles, trust or recipes, each ending with the commands that act on it. `help` where a command would be is itself a command: `mere help` alone shows the list of commands, `mere help <command>` shows that command's help as `--help` does, and a name that is neither a topic nor a command is a usage error that suggests the nearest of either. `help` after a command still asks for that command's help. Every command a topic names is checked to parse as an invocation, as examples are.
 
+`mere` with no command, alone or with only global flags, orients instead of listing every command. It shows the version and the root. On a root that is not initialized it shows how to start it. On one that is, it shows the system profile's current generation and package count, the named profiles, each repository with the age of its metadata, and a fixed list of common commands, all with `--root` when one was given. It reads only what is on disk, without the network or the store lock. A part it cannot read is shown with the reason, and it exits 0. It is text for people: `mere --json` with no command stays a usage error, since `mere profile list --json` and `mere doctor --json` already give the same facts.
+
 The description covers the command surface only. Schemas for on-disk artifacts — manifests, profile state, repository databases — are specified in this document and are not yet emitted in machine-readable form.
 
 ### Output streams

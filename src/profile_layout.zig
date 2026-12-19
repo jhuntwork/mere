@@ -162,7 +162,9 @@ pub fn summarize(ctx: *Context, store_root: []const u8, profile_dir: []const u8)
     return summarizeUnlocked(ctx.allocator, store_root, profile_dir);
 }
 
-fn summarizeUnlocked(allocator: std.mem.Allocator, store_root: []const u8, profile_dir: []const u8) Error!Summary {
+/// `summarize` without the store lock, for a reader that must not wait:
+/// a profile caught in the middle of a change may read as broken.
+pub fn summarizeUnlocked(allocator: std.mem.Allocator, store_root: []const u8, profile_dir: []const u8) Error!Summary {
     const io = path.currentIo();
     var dir = openProfile(profile_dir) catch |err| return switch (err) {
         error.FileNotFound => .{ .active = .none, .generations = 0, .awaiting_adoption = false },

@@ -9,7 +9,7 @@
 3 build_cache.zig
 20 build_orchestrator.zig
 3 build_orchestrator/packaging.zig
-7 cli/cli.zig
+5 cli/cli.zig
 1 cli/commands/gc.zig
 5 cli/commands/generation.zig
 1 cli/commands/install.zig

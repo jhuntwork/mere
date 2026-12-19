@@ -19,6 +19,7 @@ test {
     _ = @import("package_info.zig");
     _ = @import("history.zig");
     _ = @import("doctor.zig");
+    _ = @import("orientation.zig");
     _ = @import("rollback.zig");
     _ = @import("dev_cleanup.zig");
     _ = @import("elf.zig");
