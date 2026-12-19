@@ -23,6 +23,7 @@ const explain_cmd = @import("commands/explain.zig");
 const doctor_cmd = @import("commands/doctor.zig");
 const help_cmd = @import("commands/help.zig");
 const topics = @import("topics.zig");
+const orientation_view = @import("orientation.zig");
 const verify_cmd = @import("commands/verify.zig");
 const search_cmd = @import("commands/search.zig");
 const payload = @import("payload.zig");
@@ -4006,6 +4007,7 @@ test "doctor with warnings and no problems succeeds, its report the result" {
 
 test {
     _ = topics;
+    _ = orientation_view;
 }
 
 /// The real command tree, with help, results and log lines captured.
@@ -4072,6 +4074,50 @@ test "every command a help topic names is one execute accepts" {
         }
     }
     try testing.expect(count >= 20);
+}
+
+test "every command bare mere suggests is one execute accepts" {
+    const testing = std.testing;
+    var h: HelpHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    for ([_][]const orientation_view.Suggestion{ &orientation_view.suggestions, &orientation_view.init_suggestions }) |list| {
+        for (list) |suggestion| {
+            errdefer std.debug.print("bare mere suggests: {s}\n", .{suggestion.command});
+            var words: std.ArrayList([]const u8) = .empty;
+            defer words.deinit(testing.allocator);
+            try words.append(testing.allocator, "mere");
+            var it = std.mem.tokenizeScalar(u8, suggestion.command, ' ');
+            while (it.next()) |word| try words.append(testing.allocator, word);
+            _ = try h.cli.check(words.items);
+        }
+    }
+}
+
+test "bare mere orients and exits 0; with only --json it is still a usage error" {
+    const testing = std.testing;
+    var h: HelpHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(mere.path.currentIo(), &path_buf)];
+    try h.ctx.setRoot(root);
+
+    try testing.expectEqual(@as(u8, 0), h.run(&.{"mere"}));
+    const not_initialized = try std.fmt.allocPrint(testing.allocator, "{s} is not initialized.\n", .{root});
+    defer testing.allocator.free(not_initialized);
+    try testing.expect(std.mem.indexOf(u8, h.out.written(), not_initialized) != null);
+    try testing.expectEqual(@as(usize, 0), h.help.written().len);
+
+    try tmp.dir.createDirPath(mere.path.currentIo(), "mere/store");
+    try testing.expectEqual(@as(u8, 0), h.run(&.{ "mere", "-v" }));
+    try testing.expect(std.mem.indexOf(u8, h.out.written(), "Common commands:\n") != null);
+    try testing.expect(std.mem.indexOf(u8, h.out.written(), "System profile   nothing installed\n") != null);
+
+    try testing.expectEqual(@as(u8, 2), h.run(&.{ "mere", "--json" }));
 }
 
 test "the recipe in the recipes topic is a valid recipe" {

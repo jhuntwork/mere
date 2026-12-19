@@ -442,7 +442,7 @@ fn hasTrustedKey(fingerprints: []const []const u8, keys: []const sign.LoadedKey)
 /// How long before `now` the time `at` was, roughly: "just now",
 /// "5 minutes ago", "3 hours ago", "2 days ago"; "in the future" for a
 /// clock that has gone back.
-fn age(a: std.mem.Allocator, now: u64, at: u64) error{OutOfMemory}![]const u8 {
+pub fn age(a: std.mem.Allocator, now: u64, at: u64) error{OutOfMemory}![]const u8 {
     if (at > now) return "in the future";
     const seconds = now - at;
     const units = [_]struct { size: u64, name: []const u8 }{
