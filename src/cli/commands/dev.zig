@@ -412,8 +412,8 @@ fn handleRepoRemove(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
         return try command.errorResult(ctx, err, null);
     };
 
-    var release_buf: [32]u8 = undefined;
-    const release_text = std.mem.print(&release_buf, "{d}", .{release}) catch return MereError.OutOfMemory;
+    var release_buf: mere.ui.DecimalBuffer = undefined;
+    const release_text = mere.ui.decimal(&release_buf, release);
     const remove_segments = [_]mere.ui.Segment{
         .{ .text = "package ", .kind = .normal },
         .{ .text = "removed", .kind = .success },

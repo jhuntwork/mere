@@ -36,8 +36,8 @@ fn emitGCPathLine(ctx: *mere.Context, path: []const u8) void {
 }
 
 fn emitGCSummary(ctx: *mere.Context, action: []const u8, count: usize) void {
-    var count_buf: [32]u8 = undefined;
-    const count_text = std.mem.print(&count_buf, "{d}", .{count}) catch return;
+    var count_buf: ui.DecimalBuffer = undefined;
+    const count_text = ui.decimal(&count_buf, count);
     const segments = [_]ui.Segment{
         .{ .text = "summary: ", .kind = .normal },
         .{ .text = action, .kind = .label },

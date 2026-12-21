@@ -81,4 +81,5 @@ test {
     _ = @import("ui/emitter.zig");
     _ = @import("ui/render_default.zig");
     _ = @import("ui/render_progress.zig");
+    _ = @import("ui/number.zig");
 }

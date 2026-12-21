@@ -1244,11 +1244,11 @@ fn renderRuntimeFindings(ctx: *mere.Context, phase: ?ui.Phase, findings: []const
 }
 
 fn renderVerifyCheck(ctx: *mere.Context, phase: ?ui.Phase, subject: []const u8, checked: usize, checked_unit: []const u8, issues: usize) void {
-    var checked_buf: [32]u8 = undefined;
-    var issues_buf: [32]u8 = undefined;
+    var checked_buf: ui.DecimalBuffer = undefined;
+    var issues_buf: ui.DecimalBuffer = undefined;
     // A usize has at most 20 digits.
-    const checked_text = std.mem.print(&checked_buf, "{d}", .{checked}) catch unreachable;
-    const issues_text = std.mem.print(&issues_buf, "{d}", .{issues}) catch unreachable;
+    const checked_text = ui.decimal(&checked_buf, checked);
+    const issues_text = ui.decimal(&issues_buf, issues);
     const segments = [_]ui.Segment{
         .{ .text = "  ", .kind = .normal },
         .{ .text = subject, .kind = .label },
@@ -1472,9 +1472,9 @@ fn renderChange(ctx: *mere.Context, phase: ?ui.Phase, change: *const Change) voi
 }
 
 fn renderSearchHit(ctx: *mere.Context, phase: ?ui.Phase, hit: SearchHit) void {
-    var release_buf: [16]u8 = undefined;
+    var release_buf: ui.DecimalBuffer = undefined;
     // A u32 has at most 10 digits.
-    const release_text = std.mem.print(&release_buf, "{d}", .{hit.release}) catch unreachable;
+    const release_text = ui.decimal(&release_buf, hit.release);
     const local = [_]ui.Segment{
         .{ .text = hit.repo_name, .kind = .label },
         .{ .text = " ", .kind = .normal },

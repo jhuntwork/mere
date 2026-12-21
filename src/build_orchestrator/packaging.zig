@@ -294,11 +294,8 @@ fn prepareArtifactStaging(
             ctx.debug("stripped {d} files in {s}", .{ sr.files_stripped, staging_dir });
         }
         if (sr.files_failed > 0) {
-            var failed_buf: [32]u8 = undefined;
-            const failed_text = std.mem.print(&failed_buf, "{d}", .{sr.files_failed}) catch {
-                emit.logLineSeverity(ctx, .build, .warn, "strip skipped files; rerun with -v for file-level failures");
-                return;
-            };
+            var failed_buf: ui.DecimalBuffer = undefined;
+            const failed_text = ui.decimal(&failed_buf, sr.files_failed);
             const segments = [_]ui.Segment{
                 .{ .text = "strip ", .kind = .normal },
                 .{ .text = "skipped", .kind = .warn },
@@ -866,12 +863,12 @@ fn finalizePackageArchiveJob(
         .{ .text = result.archive_path, .kind = .detail },
     };
     emit.resultSegments(ctx, .build, &segments);
-    var files_buf: [32]u8 = undefined;
-    var groups_buf: [32]u8 = undefined;
-    var saved_buf: [32]u8 = undefined;
-    const files_text = std.mem.print(&files_buf, "{d}", .{result.deduplication.files_deduplicated}) catch return;
-    const groups_text = std.mem.print(&groups_buf, "{d}", .{result.deduplication.groups_deduplicated}) catch return;
-    const saved_text = std.mem.print(&saved_buf, "{d}", .{result.deduplication.bytes_saved}) catch return;
+    var files_buf: ui.DecimalBuffer = undefined;
+    var groups_buf: ui.DecimalBuffer = undefined;
+    var saved_buf: ui.DecimalBuffer = undefined;
+    const files_text = ui.decimal(&files_buf, result.deduplication.files_deduplicated);
+    const groups_text = ui.decimal(&groups_buf, result.deduplication.groups_deduplicated);
+    const saved_text = ui.decimal(&saved_buf, result.deduplication.bytes_saved);
     const dedup_segments = [_]ui.Segment{
         .{ .text = "  dedup: files=", .kind = .normal },
         .{ .text = files_text, .kind = .detail },

@@ -70,8 +70,8 @@ fn emitGenerationStatus(
     profile_name: ?[]const u8,
     phase: ui.Phase,
 ) void {
-    var gen_buf: [32]u8 = undefined;
-    const gen_text = std.mem.print(&gen_buf, "{d}", .{gen_num}) catch return;
+    var gen_buf: ui.DecimalBuffer = undefined;
+    const gen_text = ui.decimal(&gen_buf, gen_num);
     if (profile_name) |prof_name| {
         const segments = [_]mere.ui.Segment{
             .{ .text = "generation ", .kind = .normal },
@@ -2453,16 +2453,16 @@ fn applyProfileRealizationLocked(ctx: *Context, prof_name: []const u8, installed
             return mapActivationFailure(ctx, failure, profile_dir, "generation committed but needs post-commit repair");
         }
 
-        var gen_buf: [32]u8 = undefined;
-        var copied_buf: [32]u8 = undefined;
-        var unchanged_buf: [32]u8 = undefined;
-        var differing_buf: [32]u8 = undefined;
-        var boot_buf: [32]u8 = undefined;
-        const gen_text = std.mem.print(&gen_buf, "{d}", .{gen_num}) catch return error.OutOfMemory;
-        const copied_text = std.mem.print(&copied_buf, "{d}", .{result.etc_copied}) catch return error.OutOfMemory;
-        const unchanged_text = std.mem.print(&unchanged_buf, "{d}", .{result.etc_skipped}) catch return error.OutOfMemory;
-        const differing_text = std.mem.print(&differing_buf, "{d}", .{result.etc_differing}) catch return error.OutOfMemory;
-        const boot_text = std.mem.print(&boot_buf, "{d}", .{result.boot_artifacts_staged}) catch return error.OutOfMemory;
+        var gen_buf: ui.DecimalBuffer = undefined;
+        var copied_buf: ui.DecimalBuffer = undefined;
+        var unchanged_buf: ui.DecimalBuffer = undefined;
+        var differing_buf: ui.DecimalBuffer = undefined;
+        var boot_buf: ui.DecimalBuffer = undefined;
+        const gen_text = ui.decimal(&gen_buf, gen_num);
+        const copied_text = ui.decimal(&copied_buf, result.etc_copied);
+        const unchanged_text = ui.decimal(&unchanged_buf, result.etc_skipped);
+        const differing_text = ui.decimal(&differing_buf, result.etc_differing);
+        const boot_text = ui.decimal(&boot_buf, result.boot_artifacts_staged);
         const segments = [_]mere.ui.Segment{
             .{ .text = "generation ", .kind = .normal },
             .{ .text = "activated", .kind = .success },
@@ -2499,10 +2499,10 @@ fn applyProfileRealizationLocked(ctx: *Context, prof_name: []const u8, installed
                 else => error.FileSystem,
             };
         };
-        var gen_buf: [32]u8 = undefined;
-        var count_buf: [32]u8 = undefined;
-        const gen_text = std.mem.print(&gen_buf, "{d}", .{gen_num}) catch return error.OutOfMemory;
-        const count_text = std.mem.print(&count_buf, "{d}", .{installed_packages.len}) catch return error.OutOfMemory;
+        var gen_buf: ui.DecimalBuffer = undefined;
+        var count_buf: ui.DecimalBuffer = undefined;
+        const gen_text = ui.decimal(&gen_buf, gen_num);
+        const count_text = ui.decimal(&count_buf, installed_packages.len);
 
         const segments = [_]mere.ui.Segment{
             .{ .text = "generation ", .kind = .normal },

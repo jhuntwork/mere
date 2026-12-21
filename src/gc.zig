@@ -281,7 +281,7 @@ fn collectGarbageAtPathsWithPackagePool(
                 // Clear immutable flags before deletion (hardened store objects have chattr +i)
                 _ = store.clearImmutable(ctx, store_path);
                 // Make directory writable before deletion (store paths are read-only)
-                makeWritable(store_path);
+                store.makeTreeWritable(ctx, store_path);
                 // Actually delete
                 std.Io.Dir.cwd().deleteTree(io, store_path) catch |err| {
                     switch (err) {
@@ -922,39 +922,6 @@ fn readCurrentGeneration(ctx: *mere.Context, profile_dir: []const u8) GCError!?u
     };
 
     return generation.parseGenerationNumber(target_buf[0..target_len]);
-}
-
-/// Make a directory and its contents writable (to allow deletion).
-/// Best-effort: silently ignores failures since we'll try to delete anyway.
-fn makeWritable(dir_path: []const u8) void {
-    const io = path_mod.currentIo();
-    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch return;
-    defer dir.close(io);
-
-    var walker = dir.walk(std.heap.page_allocator) catch return;
-    defer walker.deinit();
-
-    while (walker.next(io) catch null) |entry| {
-        switch (entry.kind) {
-            .directory => {
-                var subdir = dir.openDir(io, entry.path, .{ .iterate = true }) catch continue;
-                defer subdir.close(io);
-                const stat = subdir.stat(io) catch continue;
-                subdir.setPermissions(io, .fromMode(stat.permissions.toMode() | 0o200)) catch {};
-            },
-            .file => {
-                var file = dir.openFile(io, entry.path, .{}) catch continue;
-                defer file.close(io);
-                const stat = file.stat(io) catch continue;
-                file.setPermissions(io, .fromMode(stat.permissions.toMode() | 0o200)) catch {};
-            },
-            else => {},
-        }
-    }
-
-    // Also chmod the directory itself
-    const stat = dir.stat(io) catch return;
-    dir.setPermissions(io, .fromMode(stat.permissions.toMode() | 0o200)) catch {};
 }
 
 /// Collect all reachable store paths from GC roots.

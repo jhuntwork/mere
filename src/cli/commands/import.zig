@@ -97,8 +97,8 @@ fn handleImport(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!typ
     };
 
     // Success case - no error logging needed
-    var count_buf: [32]u8 = undefined;
-    const count_text = std.mem.print(&count_buf, "{d}", .{package_paths.len}) catch return MereError.OutOfMemory;
+    var count_buf: mere.ui.DecimalBuffer = undefined;
+    const count_text = mere.ui.decimal(&count_buf, package_paths.len);
     const segments = [_]mere.ui.Segment{
         .{ .text = "packages ", .kind = .normal },
         .{ .text = "imported", .kind = .success },

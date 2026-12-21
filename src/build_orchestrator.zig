@@ -2046,8 +2046,8 @@ fn emitPackageMetadataReport(
     staging_dir: []const u8,
 ) void {
     var pkg_meta = meta.readFile(allocator, staging_dir) catch |err| {
-        var files_buf: [32]u8 = undefined;
-        const files_text = std.mem.print(&files_buf, "{d}", .{files_copied}) catch return;
+        var files_buf: ui.DecimalBuffer = undefined;
+        const files_text = ui.decimal(&files_buf, files_copied);
         const unavailable_segments = [_]ui.Segment{
             .{ .text = "report ", .kind = .normal },
             .{ .text = pkg_name, .kind = .detail },
@@ -2064,12 +2064,12 @@ fn emitPackageMetadataReport(
     };
     defer pkg_meta.deinit();
 
-    var files_buf: [32]u8 = undefined;
-    var deps_buf: [32]u8 = undefined;
-    var provs_buf: [32]u8 = undefined;
-    const files_text = std.mem.print(&files_buf, "{d}", .{files_copied}) catch return;
-    const deps_text = std.mem.print(&deps_buf, "{d}", .{pkg_meta.dependencies.items.len}) catch return;
-    const provs_text = std.mem.print(&provs_buf, "{d}", .{pkg_meta.provisions.items.len}) catch return;
+    var files_buf: ui.DecimalBuffer = undefined;
+    var deps_buf: ui.DecimalBuffer = undefined;
+    var provs_buf: ui.DecimalBuffer = undefined;
+    const files_text = ui.decimal(&files_buf, files_copied);
+    const deps_text = ui.decimal(&deps_buf, pkg_meta.dependencies.items.len);
+    const provs_text = ui.decimal(&provs_buf, pkg_meta.provisions.items.len);
     const report_segments = [_]ui.Segment{
         .{ .text = "report ", .kind = .normal },
         .{ .text = pkg_name, .kind = .detail },
@@ -2095,8 +2095,8 @@ fn emitPackageMetadataReport(
         emit.logSegmentsSeverity(ctx, .build, .info, &dep_segments);
     }
     if (pkg_meta.dependencies.items.len > dep_limit) {
-        var more_buf: [32]u8 = undefined;
-        const more_text = std.mem.print(&more_buf, "{d}", .{pkg_meta.dependencies.items.len - dep_limit}) catch return;
+        var more_buf: ui.DecimalBuffer = undefined;
+        const more_text = ui.decimal(&more_buf, pkg_meta.dependencies.items.len - dep_limit);
         const dep_more_segments = [_]ui.Segment{
             .{ .text = "  dep ... +", .kind = .normal },
             .{ .text = more_text, .kind = .detail },
@@ -2118,8 +2118,8 @@ fn emitPackageMetadataReport(
         emit.logSegmentsSeverity(ctx, .build, .info, &prov_segments);
     }
     if (pkg_meta.provisions.items.len > prov_limit) {
-        var more_buf: [32]u8 = undefined;
-        const more_text = std.mem.print(&more_buf, "{d}", .{pkg_meta.provisions.items.len - prov_limit}) catch return;
+        var more_buf: ui.DecimalBuffer = undefined;
+        const more_text = ui.decimal(&more_buf, pkg_meta.provisions.items.len - prov_limit);
         const prov_more_segments = [_]ui.Segment{
             .{ .text = "  provide ... +", .kind = .normal },
             .{ .text = more_text, .kind = .detail },

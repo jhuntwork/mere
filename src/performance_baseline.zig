@@ -114,34 +114,6 @@ fn createBenchmarkPackage(ctx: anytype, fixture_root: []const u8, package_index:
     return name;
 }
 
-fn makeWritable(target: []const u8) void {
-    const io = path.currentIo();
-    var dir = std.Io.Dir.openDirAbsolute(io, target, .{ .iterate = true }) catch return;
-    defer dir.close(io);
-
-    var walker = dir.walk(std.heap.page_allocator) catch return;
-    defer walker.deinit();
-    while (walker.next(io) catch null) |entry| {
-        switch (entry.kind) {
-            .directory => {
-                var child = dir.openDir(io, entry.path, .{ .iterate = true }) catch continue;
-                defer child.close(io);
-                const stat = child.stat(io) catch continue;
-                child.setPermissions(io, .fromMode(stat.permissions.toMode() | 0o200)) catch {};
-            },
-            .file => {
-                var file = dir.openFile(io, entry.path, .{}) catch continue;
-                defer file.close(io);
-                const stat = file.stat(io) catch continue;
-                file.setPermissions(io, .fromMode(stat.permissions.toMode() | 0o200)) catch {};
-            },
-            else => {},
-        }
-    }
-    const stat = dir.stat(io) catch return;
-    dir.setPermissions(io, .fromMode(stat.permissions.toMode() | 0o200)) catch {};
-}
-
 fn resetInstallState(ctx: anytype, fixture_root: []const u8) !void {
     try resetLeaves(ctx, fixture_root, &.{ "store", "profiles", "cache", "gc-roots" });
 }
@@ -159,7 +131,7 @@ fn resetLeaves(ctx: anytype, fixture_root: []const u8, leaves: []const []const u
         const target = try std.fs.path.join(allocator, &.{ fixture_root, "mere", leaf });
         defer allocator.free(target);
         _ = store.clearImmutable(ctx, target);
-        makeWritable(target);
+        store.makeTreeWritable(ctx, target);
         path.deleteTreeAbsolute(target) catch |err| {
             if (err != error.FileNotFound) return err;
         };
