@@ -183,6 +183,24 @@ fn switchProfileGenerationInternal(
     return .{ .outcome = .committed };
 }
 
+/// `fallback` for a failure to read a generation, except for running out of
+/// memory and permission denied, which keep their identity so the exit
+/// status says what happened.
+fn generationFailure(err: generation.GenerationError, fallback: ActivationError) ActivationError {
+    return switch (err) {
+        error.OutOfMemory => ActivationError.OutOfMemory,
+        error.PermissionDenied => ActivationError.PermissionDenied,
+        else => fallback,
+    };
+}
+
+test "a generation that cannot be read for want of permission or memory says so" {
+    try std.testing.expectEqual(ActivationError.PermissionDenied, generationFailure(error.PermissionDenied, ActivationError.CorruptData));
+    try std.testing.expectEqual(ActivationError.OutOfMemory, generationFailure(error.OutOfMemory, ActivationError.FileSystem));
+    try std.testing.expectEqual(ActivationError.CorruptData, generationFailure(error.InvalidManifest, ActivationError.CorruptData));
+    try std.testing.expectEqual(ActivationError.FileSystem, generationFailure(error.FileSystem, ActivationError.FileSystem));
+}
+
 /// Preserve the failure class of a service-tree error so callers and exit
 /// codes can tell a permission problem from a bad service definition.
 fn mapReconcileError(err: service_reconcile.ReconcileError) ActivationError {
@@ -236,13 +254,15 @@ fn activateSystemGenerationInternal(
     // provider. Skipping it elsewhere keeps rollback away from a damaged
     // generation, alternate-root activation and other providers working.
     if (service_policy.appliesTo(ctx)) {
-        const previous_num = generation.getCurrentGeneration(profile_dir) catch return ActivationError.FileSystem;
+        const previous_num = generation.getCurrentGeneration(profile_dir) catch |err|
+            return ctx.fail(generationFailure(err, ActivationError.FileSystem), profile_dir, "could not read the current generation");
         if (previous_num) |number| {
-            const previous_path = generation.getGenerationPath(ctx.allocator, profile_dir, number) catch return ActivationError.InvalidInput;
+            const previous_path = try generation.getGenerationPath(ctx.allocator, profile_dir, number);
             defer ctx.allocator.free(previous_path);
             const store_root = try std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store" });
             defer ctx.allocator.free(store_root);
-            var previous = generation.readManifest(ctx.allocator, store_root, previous_path) catch return ActivationError.CorruptData;
+            var previous = generation.readManifest(ctx.allocator, store_root, previous_path) catch |err|
+                return ctx.failFmt(generationFailure(err, ActivationError.CorruptData), previous_path, "could not read the current generation's manifest: {s}", .{@errorName(err)});
             defer previous.deinit();
             service_policy.checkTransition(ctx, previous.packages.items, manifest.packages.items) catch |err| {
                 return switch (err) {
@@ -266,9 +286,10 @@ fn activateSystemGenerationInternal(
     };
 
     if (provider == .dinit) {
-        const target_path = generation.getGenerationPath(ctx.allocator, profile_dir, gen_num) catch return ActivationError.InvalidInput;
+        const target_path = try generation.getGenerationPath(ctx.allocator, profile_dir, gen_num);
         defer ctx.allocator.free(target_path);
-        const current_num = generation.getCurrentGeneration(profile_dir) catch return ActivationError.FileSystem;
+        const current_num = generation.getCurrentGeneration(profile_dir) catch |err|
+            return ctx.fail(generationFailure(err, ActivationError.FileSystem), profile_dir, "could not read the current generation");
         if (current_num == gen_num) {
             service_reconcile.finalizeDinitBackup(ctx.allocator, target_path) catch |err| {
                 return ctx.failFmt(mapReconcileError(err), "dinit", "cannot repair the previous service-tree backup: {s}", .{@errorName(err)});
@@ -443,13 +464,7 @@ pub fn repairSystemGeneration(
         return ctx.failFmt(ActivationError.FileSystem, profile_dir, "failed to persist current pointer during repair: {s}", .{@errorName(err)});
     };
 
-    const current_generation_path = generation.getGenerationPath(ctx.allocator, profile_dir, gen_num) catch |err| {
-        return switch (err) {
-            generation.GenerationError.OutOfMemory => ActivationError.OutOfMemory,
-            generation.GenerationError.InvalidInput => ActivationError.InvalidInput,
-            else => ActivationError.FileSystem,
-        };
-    };
+    const current_generation_path = try generation.getGenerationPath(ctx.allocator, profile_dir, gen_num);
     defer ctx.allocator.free(current_generation_path);
 
     const gc_roots_dir = try getGCRootsDir(ctx.allocator, ctx.root_path);

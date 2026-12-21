@@ -64,23 +64,34 @@ pub fn setInstall(allocator: std.mem.Allocator) !void {
     try exec(allocator, &.{ "s6-rc-set-install", "-r", paths.repository, "-l", paths.live_dir, "current" });
 }
 
-/// Ensure the live database is up to date. Called lazily by start/stop.
+/// Bring the live database up to date with the service sources. Start and
+/// stop call it first. Committing and installing are tried even when
+/// updating the store list or syncing fails, since they can still bring in
+/// changes; installing follows only a commit that worked. The first failure
+/// is returned.
 pub fn ensureInstalled(allocator: std.mem.Allocator) !void {
-    ensureRepo(allocator) catch {};
-    repoSync(allocator) catch {};
+    const repo = ensureRepo(allocator);
+    const sync = repoSync(allocator);
+    const installed = commitAndInstall(allocator);
+    try repo;
+    try sync;
+    try installed;
+}
+
+fn commitAndInstall(allocator: std.mem.Allocator) !void {
     try setCommit(allocator);
     try setInstall(allocator);
 }
 
-/// Start a service now. Ensures live db is current first.
+/// Start a service now, from the live database as it is: call
+/// `ensureInstalled` first to bring it up to date.
 pub fn startService(allocator: std.mem.Allocator, name: []const u8) !void {
-    ensureInstalled(allocator) catch {};
     try exec(allocator, &.{ "s6-rc", "-l", paths.live_dir, "-u", "change", name });
 }
 
-/// Stop a service now. Ensures live db is current first.
+/// Stop a service now, from the live database as it is: call
+/// `ensureInstalled` first to bring it up to date.
 pub fn stopService(allocator: std.mem.Allocator, name: []const u8) !void {
-    ensureInstalled(allocator) catch {};
     try exec(allocator, &.{ "s6-rc", "-l", paths.live_dir, "-d", "change", name });
 }
 

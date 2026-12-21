@@ -822,10 +822,8 @@ pub fn getNextGenerationNumber(profile_dir: []const u8) GenerationError!u32 {
     return max_gen + 1;
 }
 
-pub fn getGenerationPath(allocator: std.mem.Allocator, profile_dir: []const u8, generation: u32) GenerationError![]const u8 {
-    return allocator.print("{s}/" ++ GENERATION_PREFIX ++ "{d}", .{ profile_dir, generation }) catch {
-        return GenerationError.OutOfMemory;
-    };
+pub fn getGenerationPath(allocator: std.mem.Allocator, profile_dir: []const u8, generation: u32) error{OutOfMemory}![]const u8 {
+    return allocator.print("{s}/" ++ GENERATION_PREFIX ++ "{d}", .{ profile_dir, generation });
 }
 
 pub fn getProfilePath(allocator: std.mem.Allocator, profiles_dir: []const u8, profile_name: []const u8) GenerationError![]const u8 {

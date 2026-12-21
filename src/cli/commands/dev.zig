@@ -456,8 +456,8 @@ fn performRepoRemove(ctx: *mere.Context, repo_name: []const u8, pkg_name: []cons
     staged.commit() catch |err| {
         return switch (err) {
             error.OutOfMemory => RepoError.OutOfMemory,
-            error.PermissionDenied => RepoError.PermissionDenied,
-            else => RepoError.SignatureInvalid,
+            error.PermissionDenied => ctx.remapOrFail(err, RepoError.PermissionDenied, repo_dir, "failed to sign and publish the repository database"),
+            else => ctx.remapOrFail(err, RepoError.SignatureInvalid, repo_dir, "failed to sign and publish the repository database"),
         };
     };
 }

@@ -50,59 +50,128 @@ fn currentDbPath(allocator: std.mem.Allocator, repo_dir: []const u8) []const u8 
 /// `live_db_path`/`live_sig_path` as a coherent pair. A crash between the two
 /// destination renames would otherwise leave a mismatched db/sig on disk;
 /// this backs up whatever is currently live first and rolls back to it on
-/// any partial failure, same pattern as repocache.zig's
-/// replaceCachedDbAndSigWithRollback.
+/// any partial failure.
 fn replaceLiveDbAndSigWithRollback(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     new_db: []const u8,
     new_sig: []const u8,
     live_db_path: []const u8,
     live_sig_path: []const u8,
 ) Error!void {
     const io = path_mod.currentIo();
+    const allocator = ctx.allocator;
 
     const db_backup = allocator.print("{s}.bak", .{live_db_path}) catch return Error.OutOfMemory;
     defer allocator.free(db_backup);
     const sig_backup = allocator.print("{s}.bak", .{live_sig_path}) catch return Error.OutOfMemory;
     defer allocator.free(sig_backup);
 
-    std.Io.Dir.deleteFileAbsolute(io, db_backup) catch {};
-    std.Io.Dir.deleteFileAbsolute(io, sig_backup) catch {};
+    // A backup left by an earlier publish is replaced by the rename below
+    // if it is still there.
+    ctx.ignore(std.Io.Dir.deleteFileAbsolute(io, db_backup), "removing an old database backup");
+    ctx.ignore(std.Io.Dir.deleteFileAbsolute(io, sig_backup), "removing an old signature backup");
 
     var moved_live_db = false;
     var moved_live_sig = false;
+    var restore: Restore = .{};
 
     std.Io.Dir.renameAbsolute(live_db_path, db_backup, io) catch |err| switch (err) {
         error.FileNotFound => {},
-        else => return mapFs(err),
+        else => return ctx.fail(mapFs(err), live_db_path, "could not move the live database aside"),
     };
     moved_live_db = path_mod.fileExists(db_backup);
 
     std.Io.Dir.renameAbsolute(live_sig_path, sig_backup, io) catch |err| switch (err) {
         error.FileNotFound => {},
         else => {
-            if (moved_live_db) std.Io.Dir.renameAbsolute(db_backup, live_db_path, io) catch {};
-            return mapFs(err);
+            if (moved_live_db) restore.moveBack(io, db_backup, live_db_path);
+            return restore.fail(ctx, err, live_sig_path, "could not move the live signature aside");
         },
     };
     moved_live_sig = path_mod.fileExists(sig_backup);
 
     std.Io.Dir.renameAbsolute(new_db, live_db_path, io) catch |err| {
-        if (moved_live_sig) std.Io.Dir.renameAbsolute(sig_backup, live_sig_path, io) catch {};
-        if (moved_live_db) std.Io.Dir.renameAbsolute(db_backup, live_db_path, io) catch {};
-        return mapFs(err);
+        if (moved_live_sig) restore.moveBack(io, sig_backup, live_sig_path);
+        if (moved_live_db) restore.moveBack(io, db_backup, live_db_path);
+        return restore.fail(ctx, err, live_db_path, "could not publish the new database");
     };
 
     std.Io.Dir.renameAbsolute(new_sig, live_sig_path, io) catch |err| {
-        std.Io.Dir.deleteFileAbsolute(io, live_db_path) catch {};
-        if (moved_live_db) std.Io.Dir.renameAbsolute(db_backup, live_db_path, io) catch {};
-        if (moved_live_sig) std.Io.Dir.renameAbsolute(sig_backup, live_sig_path, io) catch {};
-        return mapFs(err);
+        // With a backup, the rename below replaces the new database; without
+        // one, removing it is what keeps an unsigned database from being live.
+        if (moved_live_db) {
+            restore.moveBack(io, db_backup, live_db_path);
+        } else {
+            restore.remove(io, live_db_path);
+        }
+        if (moved_live_sig) restore.moveBack(io, sig_backup, live_sig_path);
+        return restore.fail(ctx, err, live_sig_path, "could not publish the new signature");
     };
 
-    std.Io.Dir.deleteFileAbsolute(io, db_backup) catch {};
-    std.Io.Dir.deleteFileAbsolute(io, sig_backup) catch {};
+    // The pair is live; a backup left behind is replaced by the next publish.
+    ctx.ignore(std.Io.Dir.deleteFileAbsolute(io, db_backup), "removing the database backup after publishing");
+    ctx.ignore(std.Io.Dir.deleteFileAbsolute(io, sig_backup), "removing the signature backup after publishing");
 }
+
+/// The steps that undo a failed publish. A step that fails leaves the live
+/// database and signature missing or mismatched, so each one is reported
+/// with the error that started the rollback, saying what to do by hand,
+/// instead of being dropped.
+const Restore = struct {
+    /// A rollback has at most two steps: the database and the signature.
+    failed: [2]Failure = undefined,
+    count: usize = 0,
+
+    const Failure = struct { err: anyerror, step: Step };
+
+    const Step = union(enum) {
+        move_back: struct { backup: []const u8, live: []const u8 },
+        remove: []const u8,
+    };
+
+    fn moveBack(self: *Restore, io: std.Io, backup: []const u8, live: []const u8) void {
+        self.record(std.Io.Dir.renameAbsolute(backup, live, io), .{ .move_back = .{ .backup = backup, .live = live } });
+    }
+
+    fn remove(self: *Restore, io: std.Io, live: []const u8) void {
+        self.record(std.Io.Dir.deleteFileAbsolute(io, live), .{ .remove = live });
+    }
+
+    fn record(self: *Restore, result: anytype, step: Step) void {
+        if (result) |_| {} else |err| {
+            self.failed[self.count] = .{ .err = err, .step = step };
+            self.count += 1;
+        }
+    }
+
+    fn fail(self: Restore, ctx: *mere.Context, err: anyerror, subject: []const u8, comptime what: []const u8) Error {
+        if (self.count == 0) return ctx.failFmt(mapFs(err), subject, what ++ ": {s}", .{@errorName(err)});
+
+        // The next publish removes the backups first, so this must be done
+        // before then.
+        const after = "; the repository's database and signature are missing or do not match until this is done by hand, before publishing again";
+        var todo: std.ArrayList(u8) = .empty;
+        defer todo.deinit(ctx.allocator);
+        self.describe(ctx.allocator, &todo) catch {
+            // Without the list, still say that the undo failed and where
+            // the backups are.
+            return ctx.failFmt(mapFs(err), subject, what ++ ": {s}; undoing it also failed: move the .bak files beside it back" ++ after, .{@errorName(err)});
+        };
+        return ctx.failFmt(mapFs(err), subject, what ++ ": {s}; undoing it also failed: {s}" ++ after, .{ @errorName(err), todo.items });
+    }
+
+    fn describe(self: Restore, allocator: std.mem.Allocator, todo: *std.ArrayList(u8)) error{OutOfMemory}!void {
+        for (self.failed[0..self.count], 0..) |failure, i| {
+            if (i > 0) try todo.appendSlice(allocator, ", and ");
+            const text = switch (failure.step) {
+                .move_back => |paths| try allocator.print("move {s} back to {s} ({s})", .{ paths.backup, paths.live, @errorName(failure.err) }),
+                .remove => |live| try allocator.print("remove the unsigned {s} ({s})", .{ live, @errorName(failure.err) }),
+            };
+            defer allocator.free(text);
+            try todo.appendSlice(allocator, text);
+        }
+    }
+};
 
 pub const Staged = struct {
     ctx: *mere.Context,
@@ -115,11 +184,14 @@ pub const Staged = struct {
     committed: bool,
 
     pub fn commit(self: *Staged) !void {
+        // Every failure but running out of memory leaves a record bound to
+        // the error returned, so a caller keeping it (Context.remapOrFail)
+        // does not pick up a stale one.
         const key_path = sign.resolveSigningKey(self.ctx, null) catch |err| {
             return switch (err) {
                 error.OutOfMemory => Error.OutOfMemory,
-                error.PermissionDenied => Error.PermissionDenied,
-                else => Error.FileSystem,
+                error.PermissionDenied => self.ctx.remapOrFail(err, Error.PermissionDenied, self.repo_dir, "cannot read the signing key"),
+                else => self.ctx.remapOrFail(err, Error.FileSystem, self.repo_dir, "cannot find the signing key"),
             };
         };
         defer self.ctx.allocator.free(key_path);
@@ -127,8 +199,8 @@ pub const Staged = struct {
         _ = sign.writeSignatureFileWithResolver(self.ctx, self.db_path, self.sig_path, null, null) catch |err| {
             return switch (err) {
                 error.OutOfMemory => Error.OutOfMemory,
-                error.PermissionDenied => Error.PermissionDenied,
-                else => Error.FileSystem,
+                error.PermissionDenied => self.ctx.remapOrFail(err, Error.PermissionDenied, self.sig_path, "cannot write the signature"),
+                else => self.ctx.remapOrFail(err, Error.FileSystem, self.sig_path, "cannot sign the staged database"),
             };
         };
 
@@ -143,7 +215,7 @@ pub const Staged = struct {
         };
         defer self.ctx.allocator.free(root_sig);
 
-        try replaceLiveDbAndSigWithRollback(self.ctx.allocator, self.db_path, self.sig_path, root_db, root_sig);
+        try replaceLiveDbAndSigWithRollback(self.ctx, self.db_path, self.sig_path, root_db, root_sig);
 
         self.committed = true;
     }
@@ -522,7 +594,7 @@ test "replaceLiveDbAndSigWithRollback restores the original db and sig pair if t
 
     try std.testing.expectError(
         error.FileSystem,
-        replaceLiveDbAndSigWithRollback(test_env.ctx.allocator, new_db, missing_new_sig, live_db, live_sig),
+        replaceLiveDbAndSigWithRollback(&test_env.ctx, new_db, missing_new_sig, live_db, live_sig),
     );
 
     var db_buf: [16]u8 = undefined;
@@ -536,6 +608,88 @@ test "replaceLiveDbAndSigWithRollback restores the original db and sig pair if t
     defer sig_file.close(io);
     const sig_bytes = try sig_file.readPositionalAll(io, &sig_buf, 0);
     try std.testing.expectEqualStrings("old-sig", sig_buf[0..sig_bytes]);
+
+    // The failure names the signature, and the rollback, which worked,
+    // is not reported.
+    const record = test_env.ctx.diagnostic_context.?;
+    try std.testing.expect(record.explains(error.FileSystem));
+    try std.testing.expectEqualStrings(live_sig, record.subject.?);
+    try std.testing.expect(std.mem.indexOf(u8, record.details.?, "undoing it also failed") == null);
+}
+
+test "replaceLiveDbAndSigWithRollback reports an undo that failed and leaves the backup to put back" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const io = path_mod.currentIo();
+    const allocator = test_env.ctx.allocator;
+
+    const live_db = try std.fs.path.join(allocator, &.{ test_env.path, "repo.db" });
+    defer allocator.free(live_db);
+    const live_sig = try std.fs.path.join(allocator, &.{ test_env.path, "repo.db.sig" });
+    defer allocator.free(live_sig);
+    const db_backup = try std.fs.path.join(allocator, &.{ test_env.path, "repo.db.bak" });
+    defer allocator.free(db_backup);
+    const new_db = try std.fs.path.join(allocator, &.{ test_env.path, "new.db" });
+    defer allocator.free(new_db);
+    const missing_new_sig = try std.fs.path.join(allocator, &.{ test_env.path, "does-not-exist.sig" });
+    defer allocator.free(missing_new_sig);
+
+    var dir = try std.Io.Dir.openDirAbsolute(io, test_env.path, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = "repo.db", .data = "old-db" });
+    try dir.writeFile(io, .{ .sub_path = "repo.db.sig", .data = "old-sig" });
+    // A non-empty directory in place of the new database is published by
+    // the first rename, and the old database file cannot then be renamed
+    // back over it, so undoing the failed second rename fails.
+    try dir.createDirPath(io, "new.db/x");
+
+    try std.testing.expectError(
+        error.FileSystem,
+        replaceLiveDbAndSigWithRollback(&test_env.ctx, new_db, missing_new_sig, live_db, live_sig),
+    );
+
+    const record = test_env.ctx.diagnostic_context.?;
+    try std.testing.expect(record.explains(error.FileSystem));
+    try std.testing.expectEqualStrings(live_sig, record.subject.?);
+    try std.testing.expect(std.mem.indexOf(u8, record.details.?, "undoing it also failed") != null);
+    const move_back = try std.fmt.allocPrint(allocator, "move {s} back to {s}", .{ db_backup, live_db });
+    defer allocator.free(move_back);
+    try std.testing.expect(std.mem.indexOf(u8, record.details.?, move_back) != null);
+    try std.testing.expect(std.mem.indexOf(u8, record.details.?, "before publishing again") != null);
+
+    // The previous database is still where the message says.
+    const kept = try dir.readFileAlloc(io, "repo.db.bak", allocator, .limited(64));
+    defer allocator.free(kept);
+    try std.testing.expectEqualStrings("old-db", kept);
+}
+
+test "a rollback whose two undo steps both fail names both" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    var restore: Restore = .{};
+    restore.record(@as(anyerror!void, error.ReadOnlyFileSystem), .{ .move_back = .{ .backup = "/r/repo.db.sig.bak", .live = "/r/repo.db.sig" } });
+    restore.record(@as(anyerror!void, {}), .{ .remove = "/r/unused" });
+    restore.record(@as(anyerror!void, error.ReadOnlyFileSystem), .{ .move_back = .{ .backup = "/r/repo.db.bak", .live = "/r/repo.db" } });
+
+    try std.testing.expectEqual(error.FileSystem, restore.fail(&test_env.ctx, error.FileNotFound, "/r/repo.db", "could not publish the new database"));
+    const details = test_env.ctx.diagnostic_context.?.details.?;
+    try std.testing.expect(std.mem.indexOf(u8, details, "move /r/repo.db.sig.bak back to /r/repo.db.sig (ReadOnlyFileSystem), and move /r/repo.db.bak back to /r/repo.db (ReadOnlyFileSystem)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, details, "unused") == null);
+
+    // With no earlier database, the undo removes the new, unsigned one.
+    var unsigned: Restore = .{};
+    unsigned.record(@as(anyerror!void, error.AccessDenied), .{ .remove = "/r/repo.db" });
+    try std.testing.expectEqual(error.FileSystem, unsigned.fail(&test_env.ctx, error.FileNotFound, "/r/repo.db.sig", "could not publish the new signature"));
+    const removal = test_env.ctx.diagnostic_context.?.details.?;
+    try std.testing.expect(std.mem.indexOf(u8, removal, "remove the unsigned /r/repo.db (AccessDenied)") != null);
 }
 
 test "Staged.deinit without commit cleans up staging dir" {

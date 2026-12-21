@@ -182,26 +182,43 @@ fn resolveProfileName(ctx: *mere.Context, args: *const types.ParsedArgs) ![]cons
     }
 
     // 3. profile.kdl in current directory
-    return buildProfileFromFile(ctx, "profile.kdl");
+    return buildProfile(ctx, "profile.kdl", .implicit);
 }
 
 pub fn buildProfileFromFile(ctx: *mere.Context, file_path: []const u8) ![]const u8 {
+    return buildProfile(ctx, file_path, .named);
+}
+
+/// Whether the user named the profile file or mere looked for profile.kdl
+/// in the current directory on its own.
+const FileChoice = enum { named, implicit };
+
+fn buildProfile(ctx: *mere.Context, file_path: []const u8, choice: FileChoice) ![]const u8 {
     const io = path.currentIo();
 
-    // Read file once — used for both parsing and hashing
-    var file = path.openExistingFile(file_path) catch return error.NoProfileSelected;
+    // Read file once — used for both parsing and hashing. Only a profile.kdl
+    // nobody asked for may be absent: that means no profile was selected.
+    // Any other failure is about the file and keeps its own error, so
+    // permission denied still exits as one.
+    var file = path.openExistingFile(file_path) catch |err| {
+        if (err == error.FileNotFound and choice == .implicit) return error.NoProfileSelected;
+        return ctx.fail(err, file_path, "the profile file could not be opened");
+    };
     defer file.close(io);
-    const stat = file.stat(io) catch return error.NoProfileSelected;
+    const stat = file.stat(io) catch |err| return ctx.fail(err, file_path, "the profile file could not be read");
     const content = ctx.allocator.alloc(u8, @intCast(stat.size)) catch return error.OutOfMemory;
     defer ctx.allocator.free(content);
-    _ = file.readPositionalAll(io, content, 0) catch return error.NoProfileSelected;
+    _ = file.readPositionalAll(io, content, 0) catch |err| return ctx.fail(err, file_path, "the profile file could not be read");
 
-    const specs = mere.generation.parseProfilePackageSpecs(ctx.allocator, content) catch return error.NoProfileSelected;
+    const specs = mere.generation.parseProfilePackageSpecs(ctx.allocator, content) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return ctx.fail(error.InvalidInput, file_path, "the profile file is not a valid profile.kdl");
+    };
     defer {
         for (specs) |*s| @constCast(s).deinit(ctx.allocator);
         ctx.allocator.free(specs);
     }
-    if (specs.len == 0) return error.NoProfileSelected;
+    if (specs.len == 0) return ctx.fail(error.InvalidInput, file_path, "the profile file names no packages");
     // A file that contradicts itself is refused before any shell built
     // from it is reused.
     try mere.install.requireConsistentSpecs(ctx, specs, false);
@@ -301,6 +318,41 @@ test "a file is fully locked only when every entry, requested or not, has a cont
     try std.testing.expect(hasUnlockedEntry(&loose_dependency));
     const pinned_version = [_]mere.generation.PackageSpec{.{ .name = "make", .version = "4.4.1", .constraint_expr = "==4.4.1" }};
     try std.testing.expect(hasUnlockedEntry(&pinned_version));
+}
+
+test "a profile file that cannot be used is reported as such, not as no profile selected" {
+    const testing = std.testing;
+    const io = path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = root_buf[0..root_len];
+    var ctx = mere.Context.init(testing.allocator, root);
+    defer ctx.deinit();
+
+    const missing = try std.fs.path.join(testing.allocator, &.{ root, "profile.kdl" });
+    defer testing.allocator.free(missing);
+    // Only the profile.kdl mere looks for on its own may be absent.
+    try testing.expectError(error.NoProfileSelected, buildProfile(&ctx, missing, .implicit));
+    try testing.expectError(error.FileNotFound, buildProfileFromFile(&ctx, missing));
+    try expectRecordFor(&ctx, error.FileNotFound, missing, "could not be opened");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile.kdl", .data = "profile {" });
+    try testing.expectError(error.InvalidInput, buildProfile(&ctx, missing, .implicit));
+    try expectRecordFor(&ctx, error.InvalidInput, missing, "not a valid profile.kdl");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "profile.kdl", .data = "profile {\n}\n" });
+    try testing.expectError(error.InvalidInput, buildProfile(&ctx, missing, .implicit));
+    try expectRecordFor(&ctx, error.InvalidInput, missing, "names no packages");
+}
+
+fn expectRecordFor(ctx: *mere.Context, err: anyerror, subject: []const u8, details: []const u8) !void {
+    const record = ctx.diagnostic_context orelse return error.TestExpectedRecord;
+    try std.testing.expect(record.explains(err));
+    try std.testing.expectEqualStrings(subject, record.subject.?);
+    try std.testing.expect(std.mem.indexOf(u8, record.details.?, details) != null);
+    ctx.resetDiagnostics();
 }
 
 /// The directory the shell enters. A named profile's active realization is

@@ -490,6 +490,18 @@ pub const Context = struct {
         return to;
     }
 
+    /// Return `to` in place of `from`: through `remap` when a lower layer
+    /// left a record explaining `from`, so its subject and details survive,
+    /// and otherwise with a new record of `subject` and `details`.
+    pub fn remapOrFail(self: *Context, from: anyerror, to: anytype, subject: []const u8, details: ?[]const u8) @TypeOf(to) {
+        if (self.diagnostic_context) |record| {
+            if (record.err) |bound| {
+                if (bound == from) return self.remap(from, to);
+            }
+        }
+        return self.fail(to, subject, details);
+    }
+
     fn bindDiagnostic(self: *Context, failure: anyerror, code: ?errors.Code, hint: ?[]const u8) void {
         const record = if (self.diagnostic_context) |*d| d else return;
         record.err = failure;
@@ -1281,4 +1293,33 @@ test "Context graceful allocation failure handling property" {
         // Verify the system remains stable and functional despite allocation failures
         try testing.expect(true);
     }
+}
+
+test "remapOrFail keeps the record bound to the error it replaces, and makes one otherwise" {
+    var ctx = Context.init(std.testing.allocator, "/");
+    defer ctx.deinit();
+
+    // A lower layer explained FileNotFound: its record now explains the
+    // replacement.
+    ctx.recordFailure(error.FileNotFound, "/repo/repo.db", "could not publish");
+    try std.testing.expectEqual(error.InvalidInput, ctx.remapOrFail(error.FileNotFound, error.InvalidInput, "/repo", "fallback"));
+    var record = ctx.diagnostic_context.?;
+    try std.testing.expect(record.err.? == error.InvalidInput);
+    try std.testing.expectEqualStrings("/repo/repo.db", record.subject.?);
+    try std.testing.expectEqualStrings("could not publish", record.details.?);
+
+    // A record for another error is stale: it is replaced.
+    ctx.recordFailure(error.AccessDenied, "/elsewhere", "earlier");
+    try std.testing.expectEqual(error.InvalidInput, ctx.remapOrFail(error.FileNotFound, error.InvalidInput, "/repo", "fallback"));
+    record = ctx.diagnostic_context.?;
+    try std.testing.expect(record.err.? == error.InvalidInput);
+    try std.testing.expectEqualStrings("/repo", record.subject.?);
+    try std.testing.expectEqualStrings("fallback", record.details.?);
+
+    // With no record at all, one is made.
+    ctx.resetDiagnostics();
+    try std.testing.expectEqual(error.InvalidInput, ctx.remapOrFail(error.FileNotFound, error.InvalidInput, "/repo", null));
+    record = ctx.diagnostic_context.?;
+    try std.testing.expect(record.err.? == error.InvalidInput);
+    try std.testing.expectEqualStrings("/repo", record.subject.?);
 }

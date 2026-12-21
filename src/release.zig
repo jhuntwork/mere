@@ -456,8 +456,10 @@ pub fn publish(ctx: *Context, dev_repo_dir: []const u8, output_dir: []const u8) 
         }
     }
 
-    staged.commit() catch {
-        return ctx.fail(ReleaseError.SigningFailed, output_dir, "failed to sign and activate release output database");
+    // Keep commit's record when it left one: it names the file and, when
+    // undoing a failed publish failed too, what to put back.
+    staged.commit() catch |err| {
+        return ctx.remapOrFail(err, ReleaseError.SigningFailed, output_dir, "failed to sign and activate release output database");
     };
 }
 
