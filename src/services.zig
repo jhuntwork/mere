@@ -91,9 +91,9 @@ pub fn start(ctx: *mere.Context, name: []const u8) ServiceError!void {
     switch (try activeProvider(ctx)) {
         .s6rc => {
             refreshS6Database(ctx, name);
-            try s6rc.startService(ctx.allocator, name);
+            try s6rc.startService(ctx, name);
         },
-        .dinit => try dinit.startService(ctx.allocator, name),
+        .dinit => try dinit.startService(ctx, name),
     }
 }
 
@@ -101,9 +101,9 @@ pub fn stop(ctx: *mere.Context, name: []const u8) ServiceError!void {
     switch (try activeProvider(ctx)) {
         .s6rc => {
             refreshS6Database(ctx, name);
-            try s6rc.stopService(ctx.allocator, name);
+            try s6rc.stopService(ctx, name);
         },
-        .dinit => try dinit.stopService(ctx.allocator, name),
+        .dinit => try dinit.stopService(ctx, name),
     }
 }
 
@@ -114,10 +114,10 @@ pub fn restart(ctx: *mere.Context, name: []const u8) ServiceError!void {
             // Taking down a service that is already down succeeds, so a
             // failure here means it is still running: starting it would
             // change nothing and report a restart that did not happen.
-            try s6rc.stopService(ctx.allocator, name);
-            try s6rc.startService(ctx.allocator, name);
+            try s6rc.stopService(ctx, name);
+            try s6rc.startService(ctx, name);
         },
-        .dinit => try dinit.restartService(ctx.allocator, name),
+        .dinit => try dinit.restartService(ctx, name),
     }
 }
 
@@ -127,7 +127,7 @@ pub fn restart(ctx: *mere.Context, name: []const u8) ServiceError!void {
 /// to the service's definition is then not in effect. s6's own message is
 /// already on stderr.
 fn refreshS6Database(ctx: *mere.Context, name: []const u8) void {
-    s6rc.ensureInstalled(ctx.allocator) catch |err| {
+    s6rc.ensureInstalled(ctx) catch |err| {
         mere.ui.emit.logFmtSeverity(
             ctx,
             .service,
@@ -135,43 +135,43 @@ fn refreshS6Database(ctx: *mere.Context, name: []const u8) void {
             "could not bring the s6-rc live database up to date ({s}); using the one already installed for {s}",
             .{ @errorName(err), name },
         );
+        // The failure is handled; its record must not explain a later one.
+        ctx.diagnostic_context = null;
     };
 }
 
 pub fn enable(ctx: *mere.Context, name: []const u8) ServiceError!void {
     switch (try activeProvider(ctx)) {
         .s6rc => {
-            const allocator = ctx.allocator;
-            try s6rc.ensureRepo(allocator);
-            try s6rc.repoSync(allocator);
-            try s6rc.setChange(allocator, "active", name);
-            try s6rc.setCommit(allocator);
-            try s6rc.setInstall(allocator);
+            try s6rc.ensureRepo(ctx);
+            try s6rc.repoSync(ctx);
+            try s6rc.setChange(ctx, "active", name);
+            try s6rc.setCommit(ctx);
+            try s6rc.setInstall(ctx);
         },
-        .dinit => try dinit.enableService(ctx.allocator, name),
+        .dinit => try dinit.enableService(ctx, name),
     }
 }
 
 pub fn disable(ctx: *mere.Context, name: []const u8) ServiceError!void {
     switch (try activeProvider(ctx)) {
         .s6rc => {
-            const allocator = ctx.allocator;
-            try s6rc.setChange(allocator, "latent", name);
-            try s6rc.setCommit(allocator);
-            try s6rc.setInstall(allocator);
+            try s6rc.setChange(ctx, "latent", name);
+            try s6rc.setCommit(ctx);
+            try s6rc.setInstall(ctx);
         },
         .dinit => {
-            if (dinit.isEssential(ctx.allocator, name) catch |err| return mapDinitQueryError(err))
+            if (dinit.isEssential(ctx.allocator, name) catch |err| return dinitQueryFailure(ctx, err, name, "whether it is essential"))
                 return ctx.fail(error.InvalidInput, name, "essential boot services cannot be disabled");
-            try dinit.disableService(ctx.allocator, name);
+            try dinit.disableService(ctx, name);
         },
     }
 }
 
 pub fn reload(ctx: *mere.Context, name: []const u8) ServiceError!void {
     switch (try activeProvider(ctx)) {
-        .s6rc => try s6rc.reloadService(ctx.allocator, name),
-        .dinit => try dinit.reloadService(ctx.allocator, name),
+        .s6rc => try s6rc.reloadService(ctx, name),
+        .dinit => try dinit.reloadService(ctx, name),
     }
 }
 
@@ -207,14 +207,14 @@ fn statusS6Rc(ctx: *mere.Context, name: []const u8) ServiceError!StatusDetail {
 
 fn statusDinit(ctx: *mere.Context, name: []const u8) ServiceError!StatusDetail {
     const allocator = ctx.allocator;
-    const raw = dinit.status(allocator, name) catch return error.ProcessFailed;
+    const raw = dinit.status(allocator, name) catch |err| return dinitQueryFailure(ctx, err, name, "its state from dinitctl status");
     defer allocator.free(raw);
 
-    const kind = dinit.serviceKind(allocator, name) catch return error.ProcessFailed;
+    const kind = dinit.serviceKind(allocator, name) catch |err| return dinitQueryFailure(ctx, err, name, "its definition");
     const state = try dinitState(allocator, raw);
     errdefer allocator.free(state);
-    const essential = dinit.isEssential(allocator, name) catch |err| return mapDinitQueryError(err);
-    const boot_state: BootState = if (essential) .essential else if (dinit.isBootEnabled(allocator, name) catch |err| return mapDinitQueryError(err)) .enabled else .disabled;
+    const essential = dinit.isEssential(allocator, name) catch |err| return dinitQueryFailure(ctx, err, name, "whether it is essential");
+    const boot_state: BootState = if (essential) .essential else if (dinit.isBootEnabled(allocator, name) catch |err| return dinitQueryFailure(ctx, err, name, "whether it is enabled at boot")) .enabled else .disabled;
     const is_daemon = kind == .daemon;
 
     return .{
@@ -227,10 +227,12 @@ fn statusDinit(ctx: *mere.Context, name: []const u8) ServiceError!StatusDetail {
     };
 }
 
-/// A failed dinit query is a process failure, but running out of memory must
-/// stay out-of-memory so callers can tell the two apart.
-fn mapDinitQueryError(err: anyerror) ServiceError {
-    return if (err == error.OutOfMemory) error.OutOfMemory else error.ProcessFailed;
+/// A failed dinit query is a process failure, recorded against the service
+/// with what was being read. Running out of memory stays out-of-memory so
+/// callers can tell the two apart.
+fn dinitQueryFailure(ctx: *mere.Context, err: anyerror, name: []const u8, comptime what: []const u8) ServiceError {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    return ctx.failFmt(error.ProcessFailed, name, "could not read " ++ what ++ " ({s})", .{@errorName(err)});
 }
 
 fn dinitState(allocator: std.mem.Allocator, raw: []const u8) ServiceError![]const u8 {
@@ -246,7 +248,7 @@ fn dinitState(allocator: std.mem.Allocator, raw: []const u8) ServiceError![]cons
 
 fn dinitLogPath(allocator: std.mem.Allocator, name: []const u8) ServiceError!?[]const u8 {
     if (name.len == 0 or std.mem.indexOfAny(u8, name, "/\\") != null) return null;
-    return allocator.print("/var/log/{s}.log", .{name}) catch error.OutOfMemory;
+    return allocator.print("{s}/{s}.log", .{ logRoot(dinit.paths.log_root), name }) catch error.OutOfMemory;
 }
 
 /// Caller owns the returned slice and each entry name; free with `freeList`.
@@ -259,7 +261,7 @@ pub fn list(ctx: *mere.Context) ServiceError![]ListEntry {
 
 fn listS6Rc(ctx: *mere.Context) ServiceError![]ListEntry {
     const allocator = ctx.allocator;
-    const all_names = try s6rc.scanSourceNames(allocator);
+    const all_names = try s6rc.scanSourceNames(ctx);
     defer allocator.free(all_names);
 
     var entries: std.ArrayList(ListEntry) = .empty;
@@ -301,7 +303,7 @@ fn listS6Rc(ctx: *mere.Context) ServiceError![]ListEntry {
 
 fn listDinit(ctx: *mere.Context) ServiceError![]ListEntry {
     const allocator = ctx.allocator;
-    const all_names = try dinit.scanSourceNames(allocator);
+    const all_names = try dinit.scanSourceNames(ctx);
     defer allocator.free(all_names);
 
     var entries: std.ArrayList(ListEntry) = .empty;
@@ -316,10 +318,10 @@ fn listDinit(ctx: *mere.Context) ServiceError![]ListEntry {
     errdefer for (all_names[moved..]) |name| allocator.free(name);
 
     for (all_names) |name| {
-        const failed = dinit.isFailed(allocator, name) catch |err| return mapDinitQueryError(err);
-        const started = dinit.isStarted(allocator, name) catch |err| return mapDinitQueryError(err);
-        const boot_enabled = dinit.isBootEnabled(allocator, name) catch |err| return mapDinitQueryError(err);
-        const essential = dinit.isEssential(allocator, name) catch |err| return mapDinitQueryError(err);
+        const failed = dinit.isFailed(allocator, name) catch |err| return dinitQueryFailure(ctx, err, name, "whether it failed");
+        const started = dinit.isStarted(allocator, name) catch |err| return dinitQueryFailure(ctx, err, name, "whether it is started");
+        const boot_enabled = dinit.isBootEnabled(allocator, name) catch |err| return dinitQueryFailure(ctx, err, name, "whether it is enabled at boot");
+        const essential = dinit.isEssential(allocator, name) catch |err| return dinitQueryFailure(ctx, err, name, "whether it is essential");
         try entries.append(allocator, .{
             .name = name,
             .boot_state = if (essential) .essential else if (boot_enabled) .enabled else .disabled,
@@ -340,23 +342,42 @@ fn listDinit(ctx: *mere.Context) ServiceError![]ListEntry {
 pub fn readLogs(ctx: *mere.Context, name: []const u8) ServiceError![]const u8 {
     switch (try activeProvider(ctx)) {
         .s6rc => return readLogsS6Rc(ctx, name),
-        .dinit => {
-            const output = dinit.catlog(ctx.allocator, name) catch {
-                const log_path = try dinitLogPath(ctx.allocator, name) orelse return error.NoLogFile;
-                defer ctx.allocator.free(log_path);
-                const file = path_mod.openExistingFile(log_path) catch return error.NoLogFile;
-                defer file.close(path_mod.currentIo());
-                const stat = file.stat(path_mod.currentIo()) catch return error.FileSystem;
-                if (stat.size > 16 * 1024 * 1024) return error.FileSystem;
-                const content = ctx.allocator.alloc(u8, @intCast(stat.size)) catch return error.OutOfMemory;
-                errdefer ctx.allocator.free(content);
-                const read = file.readPositionalAll(path_mod.currentIo(), content, 0) catch return error.FileSystem;
-                if (read != stat.size) return error.FileSystem;
-                return content;
-            };
-            return output;
+        .dinit => return dinit.catlog(ctx.allocator, name) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            // A service with no output buffer may still have a log file.
+            ctx.debug("dinitctl catlog {s} failed ({s}); reading its log file", .{ name, @errorName(err) });
+            return readDinitLogFile(ctx, name);
         },
     }
+}
+
+fn readDinitLogFile(ctx: *mere.Context, name: []const u8) ServiceError![]const u8 {
+    const allocator = ctx.allocator;
+    const log_path = try dinitLogPath(allocator, name) orelse return error.NoLogFile;
+    defer allocator.free(log_path);
+    const file = path_mod.openExistingFile(log_path) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return error.NoLogFile,
+        else => return logFailure(ctx, err, log_path, "could not open it"),
+    };
+    defer file.close(path_mod.currentIo());
+    const stat = file.stat(path_mod.currentIo()) catch |err| return logFailure(ctx, err, log_path, "could not read its size");
+    if (stat.kind != .file) return ctx.fail(error.FileSystem, log_path, "it is not a regular file");
+    if (stat.size > 16 * 1024 * 1024) return ctx.fail(error.FileSystem, log_path, "the log is larger than 16 MiB");
+    const content = try allocator.alloc(u8, @intCast(stat.size));
+    errdefer allocator.free(content);
+    const read = file.readPositionalAll(path_mod.currentIo(), content, 0) catch |err| return logFailure(ctx, err, log_path, "could not read it");
+    if (read != stat.size) return ctx.fail(error.FileSystem, log_path, "the log changed size while it was read");
+    return content;
+}
+
+/// A log that exists but cannot be read, recorded against its path.
+fn logFailure(ctx: *mere.Context, err: anyerror, path: []const u8, comptime what: []const u8) ServiceError {
+    const mapped: ServiceError = switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+        else => error.FileSystem,
+    };
+    return ctx.failFmt(mapped, path, what ++ " ({s})", .{@errorName(err)});
 }
 
 fn readLogsS6Rc(ctx: *mere.Context, name: []const u8) ServiceError![]const u8 {
@@ -364,13 +385,25 @@ fn readLogsS6Rc(ctx: *mere.Context, name: []const u8) ServiceError![]const u8 {
     const log_dir = try logDirPath(allocator, name);
     defer allocator.free(log_dir);
 
-    var dir = std.Io.Dir.cwd().openDir(path_mod.currentIo(), log_dir, .{}) catch return error.NoLogDirectory;
+    var dir = std.Io.Dir.cwd().openDir(path_mod.currentIo(), log_dir, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return error.NoLogDirectory,
+        else => return logFailure(ctx, err, log_dir, "could not open the log directory"),
+    };
     dir.close(path_mod.currentIo());
 
     const current = try allocator.print("{s}/current", .{log_dir});
     defer allocator.free(current);
 
-    const stat = std.Io.Dir.cwd().statFile(path_mod.currentIo(), current, .{}) catch return error.NoLogFile;
+    // The pipeline below exits with s6-tai64nlocal's status, not cat's, so a
+    // log cat cannot read would come back empty. Open it here first, so that
+    // failure is reported against the file.
+    const file = path_mod.openExistingFile(current) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return error.NoLogFile,
+        else => return logFailure(ctx, err, current, "could not open it"),
+    };
+    defer file.close(path_mod.currentIo());
+    const stat = file.stat(path_mod.currentIo()) catch |err| return logFailure(ctx, err, current, "could not read its size");
+    if (stat.kind != .file) return ctx.fail(error.FileSystem, current, "it is not a regular file");
     if (stat.size == 0) return try allocator.dupe(u8, "");
 
     const cat_cmd = try allocator.print("cat {s} | s6-tai64nlocal", .{current});
@@ -384,7 +417,10 @@ fn readLogsS6Rc(ctx: *mere.Context, name: []const u8) ServiceError![]const u8 {
     defer allocator.free(result.stderr);
     if (result.term != .exited or result.term.exited != 0) {
         allocator.free(result.stdout);
-        return error.ProcessFailed;
+        // cat says why it could not read the log, such as permission denied.
+        const reason = std.mem.trim(u8, result.stderr, " \t\r\n");
+        if (reason.len > 0) return ctx.failFmt(error.ProcessFailed, current, "could not read it: {s}", .{reason});
+        return ctx.fail(error.ProcessFailed, current, "could not read it");
     }
     return result.stdout;
 }
@@ -495,7 +531,13 @@ fn isFailingLongrun(ctx: *mere.Context, name: []const u8) bool {
 
 fn queryDependencies(ctx: *mere.Context, name: []const u8, dependencies: *std.ArrayList([]const u8)) ServiceError!void {
     const allocator = ctx.allocator;
-    const result = s6rc.run(allocator, &.{ "s6-rc-db", "-l", s6rc.paths.live_dir, "dependencies", name }) catch return;
+    const result = s6rc.run(allocator, &.{ "s6-rc-db", "-l", s6rc.paths.live_dir, "dependencies", name }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        // Like the other s6 queries here, a dependency list s6 cannot give
+        // leaves the status without it rather than failing it.
+        ctx.debug("could not list the dependencies of {s} ({s})", .{ name, @errorName(err) });
+        return;
+    };
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
 
@@ -538,7 +580,15 @@ fn queryLogDir(ctx: *mere.Context, name: []const u8) ServiceError!?[]const u8 {
 }
 
 fn logDirPath(allocator: std.mem.Allocator, name: []const u8) ![]const u8 {
-    return allocator.print("{s}/{s}", .{ s6rc.paths.log_root, name });
+    return allocator.print("{s}/{s}", .{ logRoot(s6rc.paths.log_root), name });
+}
+
+/// Where service logs are kept: the provider's own place, or in tests a
+/// temporary tree.
+var log_root_override: ?[]const u8 = null;
+
+fn logRoot(provider_root: []const u8) []const u8 {
+    return log_root_override orelse provider_root;
 }
 
 test "dinit service operations use the provider adapter" {
@@ -726,6 +776,79 @@ test "dinit status and list report an essential service as essential" {
     try std.testing.expect(seen_essential and seen_other);
 }
 
+test "dinit status names the service when dinitctl status fails" {
+    var fx = try DinitFixture.init();
+    defer fx.deinit();
+    try fx.write(fx.pkg_dir, "worker", "type = process\ncommand = /bin/true\n");
+    test_failing_prefix = "status";
+    try std.testing.expectError(error.ProcessFailed, status(&fx.env.ctx, "worker"));
+    try errors.expectExplained(&fx.env.ctx, error.ProcessFailed, .{ .subject = "worker", .details = "dinitctl status" });
+}
+
+test "dinit status names the service when its definition cannot be read" {
+    var fx = try DinitFixture.init();
+    defer fx.deinit();
+    // dinit knows the service, but no definition file exists for it.
+    try std.testing.expectError(error.ProcessFailed, status(&fx.env.ctx, "worker"));
+    try errors.expectExplained(&fx.env.ctx, error.ProcessFailed, .{ .subject = "worker", .details = "its definition (FileNotFound)" });
+}
+
+test "dinit commands record a dinitctl that fails or cannot be run" {
+    var fx = try DinitFixture.init();
+    defer fx.deinit();
+    test_failing_prefix = "stop";
+    try std.testing.expectError(error.ProcessFailed, stop(&fx.env.ctx, "worker"));
+    try errors.expectExplained(&fx.env.ctx, error.ProcessFailed, .{ .subject = "dinitctl", .details = "exited with status 1" });
+
+    test_error_verb = "signal";
+    try std.testing.expectError(error.ProcessFailed, reload(&fx.env.ctx, "worker"));
+    try errors.expectExplained(&fx.env.ctx, error.ProcessFailed, .{ .subject = "dinitctl", .details = "could not run it" });
+}
+
+test "dinit list fails naming a source directory it cannot read" {
+    var fx = try DinitFixture.init();
+    defer fx.deinit();
+    try fx.write(fx.pkg_dir, "worker", "type = process\ncommand = /bin/true\n");
+    // A regular file where a directory belongs cannot be opened as one,
+    // whoever runs the test.
+    const not_dir = try std.fs.path.join(fx.env.ctx.allocator, &.{ fx.env.path, "not-a-dir" });
+    defer fx.env.ctx.allocator.free(not_dir);
+    try fx.write(fx.env.path, "not-a-dir", "");
+    dinit.setSourceDirsForTest(fx.pkg_dir, not_dir);
+    try std.testing.expectError(error.FileSystem, list(&fx.env.ctx));
+    try errors.expectExplained(&fx.env.ctx, error.FileSystem, .{ .subject = not_dir, .details = "NotDir" });
+
+    // A source directory that does not exist holds no services.
+    try std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), not_dir);
+    const entries = try list(&fx.env.ctx);
+    defer freeList(&fx.env.ctx, entries);
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+}
+
+test "dinit logs tell an absent log file from one that cannot be read" {
+    var fx = try DinitFixture.init();
+    defer fx.deinit();
+    log_root_override = fx.env.path;
+    defer log_root_override = null;
+    // dinit holds no output buffer for the service, so its log file is read.
+    test_failing_prefix = "catlog";
+    const a = fx.env.ctx.allocator;
+
+    try std.testing.expectError(error.NoLogFile, readLogs(&fx.env.ctx, "worker"));
+
+    const log_path = try std.fs.path.join(a, &.{ fx.env.path, "worker.log" });
+    defer a.free(log_path);
+    try path_mod.ensureDirExists(log_path);
+    try std.testing.expectError(error.FileSystem, readLogs(&fx.env.ctx, "worker"));
+    try errors.expectExplained(&fx.env.ctx, error.FileSystem, .{ .subject = log_path });
+
+    try std.Io.Dir.deleteDirAbsolute(path_mod.currentIo(), log_path);
+    try fx.write(fx.env.path, "worker.log", "started\n");
+    const content = try readLogs(&fx.env.ctx, "worker");
+    defer a.free(content);
+    try std.testing.expectEqualStrings("started\n", content);
+}
+
 test "dinit list releases every name when a query fails part way" {
     var fx = try DinitFixture.init();
     defer fx.deinit();
@@ -748,6 +871,8 @@ test "dinit list releases every name when a query fails part way" {
 var s6_fail_verb: ?[]const u8 = null;
 /// With `s6_fail_verb`, fail only the calls that also pass this argument.
 var s6_fail_arg: ?[]const u8 = null;
+/// A command that cannot be started at all, as when it is not installed.
+var s6_spawn_fail_verb: ?[]const u8 = null;
 var s6_calls: usize = 0;
 var s6_installs: usize = 0;
 /// The `s6-rc -u|-d` calls made, in order: 'u' or 'd'.
@@ -756,6 +881,9 @@ var s6_changes: std.ArrayList(u8) = .empty;
 fn s6Runner(allocator: std.mem.Allocator, argv: []const []const u8) anyerror!std.process.RunResult {
     s6_calls += 1;
     const verb = argv[0];
+    if (s6_spawn_fail_verb) |failing| {
+        if (std.mem.eql(u8, verb, failing)) return error.FileNotFound;
+    }
     if (std.mem.eql(u8, verb, "s6-rc-set-install")) s6_installs += 1;
     if (std.mem.eql(u8, verb, "s6-rc") and argv.len > 3) {
         if (std.mem.eql(u8, argv[3], "-u")) try s6_changes.append(std.testing.allocator, 'u');
@@ -806,6 +934,7 @@ const S6Fixture = struct {
         s6rc.setRunnerForTest(s6Runner);
         s6_fail_verb = null;
         s6_fail_arg = null;
+        s6_spawn_fail_verb = null;
         s6_calls = 0;
         s6_installs = 0;
         s6_changes.clearRetainingCapacity();
@@ -833,7 +962,7 @@ const S6Fixture = struct {
 test "s6rc ensureRepo releases command output when the repository already exists" {
     var fx = try S6Fixture.init();
     defer fx.deinit();
-    try s6rc.ensureRepo(fx.env.ctx.allocator);
+    try s6rc.ensureRepo(&fx.env.ctx);
     try std.testing.expect(s6_calls > 0);
 }
 
@@ -841,7 +970,7 @@ test "s6rc ensureRepo releases command output when the repository must be create
     var fx = try S6Fixture.init();
     defer fx.deinit();
     s6_fail_verb = "s6-rc-repo-list";
-    try s6rc.ensureRepo(fx.env.ctx.allocator);
+    try s6rc.ensureRepo(&fx.env.ctx);
 }
 
 test "s6rc start goes ahead with the installed database when it cannot be updated, and says so" {
@@ -857,6 +986,8 @@ test "s6rc start goes ahead with the installed database when it cannot be update
     try std.testing.expectEqualStrings("u", s6_changes.items);
     try std.testing.expect(capture.contains("could not bring the s6-rc live database up to date"));
     try std.testing.expect(capture.contains("alpha"));
+    // The refresh's failure was handled, so no record of it is left behind.
+    try std.testing.expect(fx.env.ctx.diagnostic_context == null);
 
     // Nothing is said when the update works.
     capture.clear();
@@ -870,13 +1001,60 @@ test "s6rc ensureInstalled still commits and installs when syncing fails, and in
     defer fx.deinit();
 
     s6_fail_verb = "s6-rc-repo-sync";
-    try std.testing.expectError(error.ProcessFailed, s6rc.ensureInstalled(fx.env.ctx.allocator));
+    try std.testing.expectError(error.ProcessFailed, s6rc.ensureInstalled(&fx.env.ctx));
     try std.testing.expectEqual(@as(usize, 1), s6_installs);
 
     s6_installs = 0;
     s6_fail_verb = "s6-rc-set-commit";
-    try std.testing.expectError(error.ProcessFailed, s6rc.ensureInstalled(fx.env.ctx.allocator));
+    try std.testing.expectError(error.ProcessFailed, s6rc.ensureInstalled(&fx.env.ctx));
     try std.testing.expectEqual(@as(usize, 0), s6_installs);
+}
+
+test "s6rc commands record a command that fails or cannot be run, and ensureInstalled keeps the first" {
+    var fx = try S6Fixture.init();
+    defer fx.deinit();
+
+    s6_fail_verb = "s6-rc-set-commit";
+    try std.testing.expectError(error.ProcessFailed, s6rc.ensureInstalled(&fx.env.ctx));
+    try errors.expectExplained(&fx.env.ctx, error.ProcessFailed, .{ .subject = "s6-rc-set-commit", .details = "exited with status 1" });
+
+    // Syncing fails first and committing after it: the failure returned is
+    // the sync's, and so is its record.
+    s6_spawn_fail_verb = "s6-rc-repo-sync";
+    try std.testing.expectError(error.ProcessFailed, s6rc.ensureInstalled(&fx.env.ctx));
+    try errors.expectExplained(&fx.env.ctx, error.ProcessFailed, .{ .subject = "s6-rc-repo-sync", .details = "could not run it (FileNotFound)" });
+}
+
+test "s6rc logs tell an absent log from one that cannot be read" {
+    var fx = try S6Fixture.init();
+    defer fx.deinit();
+    log_root_override = fx.env.path;
+    defer log_root_override = null;
+    const a = fx.env.ctx.allocator;
+
+    try std.testing.expectError(error.NoLogDirectory, readLogs(&fx.env.ctx, "alpha"));
+
+    const log_dir = try std.fs.path.join(a, &.{ fx.env.path, "alpha" });
+    defer a.free(log_dir);
+    try path_mod.ensureDirExists(log_dir);
+    try std.testing.expectError(error.NoLogFile, readLogs(&fx.env.ctx, "alpha"));
+
+    // `current` exists but cannot be read as a log: this is found before
+    // the pipeline, whose exit status would not show it.
+    const current = try std.fs.path.join(a, &.{ log_dir, "current" });
+    defer a.free(current);
+    try path_mod.ensureDirExists(current);
+    try std.testing.expectError(error.FileSystem, readLogs(&fx.env.ctx, "alpha"));
+    try errors.expectExplained(&fx.env.ctx, error.FileSystem, .{ .subject = current });
+    try std.testing.expectEqual(@as(usize, 0), s6_calls);
+
+    try std.Io.Dir.deleteDirAbsolute(path_mod.currentIo(), current);
+    var file = try std.Io.Dir.createFileAbsolute(path_mod.currentIo(), current, .{});
+    try file.writeStreamingAll(path_mod.currentIo(), "@4000 started\n");
+    file.close(path_mod.currentIo());
+    const content = try readLogs(&fx.env.ctx, "alpha");
+    defer a.free(content);
+    try std.testing.expectEqualStrings("output\n", content);
 }
 
 test "s6rc restart fails when the service cannot be taken down, instead of reporting a restart" {
@@ -932,8 +1110,13 @@ test "s6rc scan releases its allocations on every failure point" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, sweepS6Scan, .{});
 }
 
-fn sweepS6Scan(allocator: std.mem.Allocator) error{OutOfMemory}!void {
-    const names = try s6rc.scanSourceNames(allocator);
+fn sweepS6Scan(allocator: std.mem.Allocator) s6rc.ScanError!void {
+    var base = mere.Context.init(std.testing.allocator, null);
+    defer base.deinit();
+    var ctx = base;
+    ctx.allocator = allocator;
+    defer if (ctx.diag_arena) |*arena| arena.deinit();
+    const names = try s6rc.scanSourceNames(&ctx);
     for (names) |name| allocator.free(name);
     allocator.free(names);
 }

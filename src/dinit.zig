@@ -8,6 +8,7 @@
 /// If the init system changes, this module is replaced.
 const std = @import("std");
 const builtin = @import("builtin");
+const mere = @import("mere.zig");
 const path_mod = @import("path.zig");
 
 fn io() std.Io {
@@ -42,12 +43,12 @@ pub const paths = struct {
 // ── Lifecycle commands ────────────────────────────────────────────
 
 /// Start a service now via dinitctl.
-pub fn startService(allocator: std.mem.Allocator, name: []const u8) !void {
+pub fn startService(ctx: *mere.Context, name: []const u8) !void {
     // Refresh the description only for a service that is stopped. A service
     // that is starting, stopping or already started is left to dinit: reload
     // is not valid mid-transition and would block a start that is a no-op.
-    if (try isStopped(allocator, name)) try execStep(allocator, "reload", &.{ "dinitctl", "reload", name });
-    try execStep(allocator, "start", &.{ "dinitctl", "start", name });
+    if (try isStopped(ctx.allocator, name)) try execStep(ctx, "reload", &.{ "dinitctl", "reload", name });
+    try execStep(ctx, "start", &.{ "dinitctl", "start", name });
 }
 
 /// True only when dinit reports the service as loaded and stopped. A service
@@ -68,35 +69,40 @@ fn isStopped(allocator: std.mem.Allocator, name: []const u8) !bool {
 }
 
 /// Stop a service now via dinitctl.
-pub fn stopService(allocator: std.mem.Allocator, name: []const u8) !void {
-    try exec(allocator, &.{ "dinitctl", "stop", name });
+pub fn stopService(ctx: *mere.Context, name: []const u8) !void {
+    try exec(ctx, &.{ "dinitctl", "stop", name });
 }
 
 /// Restart a running service via dinitctl.
-pub fn restartService(allocator: std.mem.Allocator, name: []const u8) !void {
+pub fn restartService(ctx: *mere.Context, name: []const u8) !void {
     // Refresh first: native restart otherwise reuses the cached command.
     // Dinit validates compatible live changes without dropping dependents.
-    try execStep(allocator, "reload", &.{ "dinitctl", "reload", name });
-    try execStep(allocator, "restart", &.{ "dinitctl", "restart", name });
+    try execStep(ctx, "reload", &.{ "dinitctl", "reload", name });
+    try execStep(ctx, "restart", &.{ "dinitctl", "restart", name });
 }
 
 /// Signal the running process to reload its configuration without restarting.
-pub fn reloadService(allocator: std.mem.Allocator, name: []const u8) !void {
-    try exec(allocator, &.{ "dinitctl", "signal", "HUP", name });
+pub fn reloadService(ctx: *mere.Context, name: []const u8) !void {
+    try exec(ctx, &.{ "dinitctl", "signal", "HUP", name });
 }
 
 /// Add a service to the boot bundle without changing its live state.
-pub fn enableService(allocator: std.mem.Allocator, name: []const u8) !void {
-    try exec(allocator, &.{ "dinitctl", "--offline", "-d", adminSources(), "-d", pkgSources(), "enable", "--from", paths.boot_bundle, name });
+pub fn enableService(ctx: *mere.Context, name: []const u8) !void {
+    try exec(ctx, &.{ "dinitctl", "--offline", "-d", adminSources(), "-d", pkgSources(), "enable", "--from", paths.boot_bundle, name });
 }
 
 /// Remove a service from the boot bundle without changing its live state.
-pub fn disableService(allocator: std.mem.Allocator, name: []const u8) !void {
-    try exec(allocator, &.{ "dinitctl", "--offline", "-d", adminSources(), "-d", pkgSources(), "disable", "--from", paths.boot_bundle, name });
+pub fn disableService(ctx: *mere.Context, name: []const u8) !void {
+    try exec(ctx, &.{ "dinitctl", "--offline", "-d", adminSources(), "-d", pkgSources(), "disable", "--from", paths.boot_bundle, name });
 }
 
-/// Scan source paths and return every available service name.
-pub fn scanSourceNames(allocator: std.mem.Allocator) error{OutOfMemory}![]const []const u8 {
+pub const ScanError = error{ OutOfMemory, PermissionDenied, FileSystem };
+
+/// Scan source paths and return every available service name. A source
+/// directory that does not exist holds no services; one that cannot be read
+/// fails the scan, since leaving its services out would misreport them.
+pub fn scanSourceNames(ctx: *mere.Context) ScanError![]const []const u8 {
+    const allocator = ctx.allocator;
     var names = std.StringHashMap(void).init(allocator);
     // The keys are returned to the caller; only the map's own storage is
     // released on success. On failure the keys go too.
@@ -106,8 +112,8 @@ pub fn scanSourceNames(allocator: std.mem.Allocator) error{OutOfMemory}![]const 
         while (keys.next()) |key| allocator.free(key.*);
     }
 
-    try scanNamesFromPath(allocator, pkgSources(), &names);
-    try scanNamesFromPath(allocator, adminSources(), &names);
+    try scanNamesFromPath(ctx, pkgSources(), &names);
+    try scanNamesFromPath(ctx, adminSources(), &names);
 
     var list = try std.ArrayList([]const u8).initCapacity(allocator, names.count());
     errdefer list.deinit(allocator);
@@ -116,11 +122,15 @@ pub fn scanSourceNames(allocator: std.mem.Allocator) error{OutOfMemory}![]const 
     return list.toOwnedSlice(allocator);
 }
 
-fn scanNamesFromPath(allocator: std.mem.Allocator, base: []const u8, names: *std.StringHashMap(void)) error{OutOfMemory}!void {
-    var dir = std.Io.Dir.cwd().openDir(io(), base, .{ .iterate = true }) catch return;
+fn scanNamesFromPath(ctx: *mere.Context, base: []const u8, names: *std.StringHashMap(void)) ScanError!void {
+    const allocator = ctx.allocator;
+    var dir = std.Io.Dir.cwd().openDir(io(), base, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return scanFailure(ctx, err, base),
+    };
     defer dir.close(io());
     var iter = dir.iterate();
-    while (iter.next(io()) catch null) |entry| {
+    while (iter.next(io()) catch |err| return scanFailure(ctx, err, base)) |entry| {
         if (entry.name[0] == '.') continue;
         if (entry.kind != .file) continue;
         if (std.mem.eql(u8, entry.name, paths.boot_bundle)) continue;
@@ -133,12 +143,22 @@ fn scanNamesFromPath(allocator: std.mem.Allocator, base: []const u8, names: *std
     }
 }
 
-/// Read the configured service type from native dinit source files.
+fn scanFailure(ctx: *mere.Context, err: anyerror, dir: []const u8) ScanError {
+    const mapped: ScanError = switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+        else => error.FileSystem,
+    };
+    return ctx.failFmt(mapped, dir, "could not read the service definitions here ({s})", .{@errorName(err)});
+}
+
+/// Read the configured service type from native dinit source files. A
+/// service with no source file is `FileNotFound`.
 pub fn serviceKind(allocator: std.mem.Allocator, name: []const u8) !enum { daemon, oneshot } {
     const source = try findSourcePath(allocator, name);
     defer if (source) |path| allocator.free(path);
-    const path_name = source orelse return error.ProcessFailed;
-    const content = std.Io.Dir.cwd().readFileAlloc(io(), path_name, allocator, .limited(1024 * 1024)) catch return error.ProcessFailed;
+    const path_name = source orelse return error.FileNotFound;
+    const content = try std.Io.Dir.cwd().readFileAlloc(io(), path_name, allocator, .limited(1024 * 1024));
     defer allocator.free(content);
     if (std.mem.indexOf(u8, content, "type = scripted") != null) return .oneshot;
     return .daemon;
@@ -325,35 +345,44 @@ var test_reports: [4096]u8 = undefined;
 var test_reports_len: usize = 0;
 
 /// Tell the person running mere that a dinitctl step failed, on stderr.
-fn report(comptime fmt: []const u8, args: anytype) void {
+fn report(ctx: *mere.Context, comptime fmt: []const u8, args: anytype) void {
     if (builtin.is_test) {
         var writer: std.Io.Writer = .fixed(test_reports[test_reports_len..]);
-        writer.print(fmt, args) catch {};
+        ctx.ignore(writer.print(fmt, args), "recording a dinitctl report in a test");
         test_reports_len += writer.end;
         return;
     }
     var buf: [256]u8 = undefined;
     var writer = std.Io.File.stderr().writer(io(), &buf);
-    writer.interface.print(fmt, args) catch {};
-    writer.interface.flush() catch {};
+    ctx.ignore(writer.interface.print(fmt, args), "writing a dinitctl report to stderr");
+    ctx.ignore(writer.interface.flush(), "writing a dinitctl report to stderr");
 }
 
 /// Like `exec`, but names the failing step so a refused reload is not
 /// mistaken for a failed start.
-fn execStep(allocator: std.mem.Allocator, step: []const u8, argv: []const []const u8) !void {
-    exec(allocator, argv) catch |err| {
-        report("dinitctl {s} failed for '{s}'\n", .{ step, argv[argv.len - 1] });
+fn execStep(ctx: *mere.Context, step: []const u8, argv: []const []const u8) !void {
+    exec(ctx, argv) catch |err| {
+        report(ctx, "dinitctl {s} failed for '{s}'\n", .{ step, argv[argv.len - 1] });
         return err;
     };
 }
 
-fn exec(allocator: std.mem.Allocator, argv: []const []const u8) !void {
-    const result = run(allocator, argv) catch return error.ProcessFailed;
+/// Run a dinitctl command. A failure is recorded against the command, and
+/// dinitctl's own message, if it gave one, is passed on.
+fn exec(ctx: *mere.Context, argv: []const []const u8) !void {
+    const allocator = ctx.allocator;
+    const result = run(allocator, argv) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return ctx.failFmt(error.ProcessFailed, argv[0], "could not run it ({s})", .{@errorName(err)});
+    };
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
     if (result.term != .exited or result.term.exited != 0) {
-        if (result.stderr.len > 0) report("{s}", .{result.stderr});
-        return error.ProcessFailed;
+        if (result.stderr.len > 0) report(ctx, "{s}", .{result.stderr});
+        return switch (result.term) {
+            .exited => |code| ctx.failFmt(error.ProcessFailed, argv[0], "exited with status {d}", .{code}),
+            else => ctx.fail(error.ProcessFailed, argv[0], "did not exit normally"),
+        };
     }
 }
 
@@ -448,6 +477,10 @@ fn resetRecording() void {
     test_reports_len = 0;
 }
 
+fn testContext() mere.Context {
+    return mere.Context.init(std.testing.allocator, "/");
+}
+
 fn expectReports(expected: []const u8) !void {
     try std.testing.expectEqualStrings(expected, test_reports[0..test_reports_len]);
 }
@@ -459,54 +492,64 @@ fn expectCalls(expected: []const []const u8) !void {
 
 test "boot intent start reloads a stopped service before starting it" {
     setRunnerForTest(recordingRunner);
+    var ctx = testContext();
+    defer ctx.deinit();
     defer setRunnerForTest(null);
     defer resetRecording();
     resetRecording();
     canned_status = "    State: stopped\n";
-    try startService(std.testing.allocator, "worker");
+    try startService(&ctx, "worker");
     try expectCalls(&.{ "dinitctl status worker", "dinitctl reload worker", "dinitctl start worker" });
 }
 
 test "boot intent start does not reload a started service" {
     setRunnerForTest(recordingRunner);
+    var ctx = testContext();
+    defer ctx.deinit();
     defer setRunnerForTest(null);
     defer resetRecording();
     resetRecording();
     canned_status = "    State: started\n";
-    try startService(std.testing.allocator, "worker");
+    try startService(&ctx, "worker");
     try expectCalls(&.{ "dinitctl status worker", "dinitctl start worker" });
 }
 
 test "boot intent start does not reload a service that is starting or stopping" {
     setRunnerForTest(recordingRunner);
+    var ctx = testContext();
+    defer ctx.deinit();
     defer setRunnerForTest(null);
     defer resetRecording();
     for ([_][]const u8{ "    State: starting\n", "    State: stopping\n" }) |state| {
         resetRecording();
         canned_status = state;
-        try startService(std.testing.allocator, "worker");
+        try startService(&ctx, "worker");
         try expectCalls(&.{ "dinitctl status worker", "dinitctl start worker" });
     }
 }
 
 test "boot intent start proceeds without reload when the service is not loaded" {
     setRunnerForTest(recordingRunner);
+    var ctx = testContext();
+    defer ctx.deinit();
     defer setRunnerForTest(null);
     defer resetRecording();
     resetRecording();
     canned_failures = &.{"dinitctl status"};
-    try startService(std.testing.allocator, "worker");
+    try startService(&ctx, "worker");
     try expectCalls(&.{ "dinitctl status worker", "dinitctl start worker" });
 }
 
 test "boot intent start stops before starting when the reload is refused" {
     setRunnerForTest(recordingRunner);
+    var ctx = testContext();
+    defer ctx.deinit();
     defer setRunnerForTest(null);
     defer resetRecording();
     resetRecording();
     canned_status = "    State: stopped\n";
     canned_failures = &.{"dinitctl reload"};
-    try std.testing.expectError(error.ProcessFailed, startService(std.testing.allocator, "worker"));
+    try std.testing.expectError(error.ProcessFailed, startService(&ctx, "worker"));
     try expectCalls(&.{ "dinitctl status worker", "dinitctl reload worker" });
     // dinitctl's own message, then which step it came from.
     try expectReports("refused\ndinitctl reload failed for 'worker'\n");
@@ -514,16 +557,18 @@ test "boot intent start stops before starting when the reload is refused" {
 
 test "boot intent restart reloads then restarts and stops if the reload fails" {
     setRunnerForTest(recordingRunner);
+    var ctx = testContext();
+    defer ctx.deinit();
     defer setRunnerForTest(null);
     defer resetRecording();
     resetRecording();
-    try restartService(std.testing.allocator, "worker");
+    try restartService(&ctx, "worker");
     try expectCalls(&.{ "dinitctl reload worker", "dinitctl restart worker" });
     try expectReports("");
 
     resetRecording();
     canned_failures = &.{"dinitctl reload"};
-    try std.testing.expectError(error.ProcessFailed, restartService(std.testing.allocator, "worker"));
+    try std.testing.expectError(error.ProcessFailed, restartService(&ctx, "worker"));
     try expectCalls(&.{"dinitctl reload worker"});
     try expectReports("refused\ndinitctl reload failed for 'worker'\n");
 }
@@ -562,10 +607,16 @@ fn sweepStart(allocator: std.mem.Allocator) error{OutOfMemory}!void {
     setRunnerForTest(recordingRunner);
     defer setRunnerForTest(null);
     canned_status = "    State: stopped\n";
-    // startService reports any failure as ProcessFailed; the sweep only cares
-    // that nothing is left behind, so fold the outcome into OutOfMemory/success.
-    startService(allocator, "worker") catch return error.OutOfMemory;
-    restartService(allocator, "worker") catch return error.OutOfMemory;
+    // Only the allocator the operation uses is made to fail.
+    var base = testContext();
+    defer base.deinit();
+    var ctx = base;
+    ctx.allocator = allocator;
+    defer if (ctx.diag_arena) |*arena| arena.deinit();
+    // The sweep only cares that nothing is left behind, so fold the outcome
+    // into OutOfMemory/success.
+    startService(&ctx, "worker") catch return error.OutOfMemory;
+    restartService(&ctx, "worker") catch return error.OutOfMemory;
 }
 
 test "boot intent start and restart release their allocations on every failure point" {
@@ -576,7 +627,12 @@ test "boot intent start and restart release their allocations on every failure p
 fn sweepScan(allocator: std.mem.Allocator, pkg: []const u8, admin: []const u8) !void {
     setSourceDirsForTest(pkg, admin);
     defer setSourceDirsForTest(null, null);
-    const names = try scanSourceNames(allocator);
+    var base = testContext();
+    defer base.deinit();
+    var ctx = base;
+    ctx.allocator = allocator;
+    defer if (ctx.diag_arena) |*arena| arena.deinit();
+    const names = try scanSourceNames(&ctx);
     for (names) |name| allocator.free(name);
     allocator.free(names);
 }
