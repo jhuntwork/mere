@@ -452,7 +452,7 @@ pub fn publish(ctx: *Context, dev_repo_dir: []const u8, output_dir: []const u8) 
             defer ctx.allocator.free(canonical_name);
             const archive_path = std.fs.path.join(ctx.allocator, &.{ output_packages_dir, canonical_name }) catch continue;
             defer ctx.allocator.free(archive_path);
-            std.Io.Dir.deleteFileAbsolute(p.currentIo(), archive_path) catch {};
+            ctx.ignore(std.Io.Dir.deleteFileAbsolute(p.currentIo(), archive_path), "removing the archive of a pruned package version, which is no longer listed");
         }
     }
 

@@ -433,11 +433,8 @@ fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn:
                 if (opts.output_handler) |handler| {
                     handler.handle(data, is_stderr);
                 } else {
-                    if (is_stderr) {
-                        std.Io.File.stderr().writeStreamingAll(path_mod.currentIo(), data) catch {};
-                    } else {
-                        std.Io.File.stdout().writeStreamingAll(path_mod.currentIo(), data) catch {};
-                    }
+                    const stream = if (is_stderr) std.Io.File.stderr() else std.Io.File.stdout();
+                    ctx.ignore(stream.writeStreamingAll(path_mod.currentIo(), data), "passing the command's output through to the terminal");
                 }
             } else {
                 _ = linux.close(pfd.fd);
@@ -607,9 +604,9 @@ fn writeIdMappings(ctx: *Context, uid: linux.uid_t, gid: linux.gid_t, identity: 
     // Disable setgroups before writing gid_map
     if (std.Io.Dir.openFileAbsolute(io, "/proc/self/setgroups", .{ .mode = .write_only })) |file| {
         defer file.close(io);
-        // Best effort. If this does not take effect, the gid_map write below
-        // fails and is reported.
-        file.writeStreamingAll(io, "deny") catch {};
+        // If this does not take effect, the gid_map write below fails and is
+        // reported.
+        ctx.ignore(file.writeStreamingAll(io, "deny"), "denying setgroups before writing gid_map");
     } else |_| {}
 
     {
@@ -1174,15 +1171,19 @@ fn setupMinimalDev(allocator: std.mem.Allocator, dev_path: []const u8) EnvError!
     };
     defer dev_dir.close(io);
 
-    dev_dir.symLink(io, "/proc/self/fd", "fd", .{}) catch |err| {
-        if (err != error.PathAlreadyExists) {
-            return EnvError.DeviceSetupError;
-        }
+    const links = [_][2][]const u8{
+        .{ "/proc/self/fd", "fd" },
+        .{ "/proc/self/fd/0", "stdin" },
+        .{ "/proc/self/fd/1", "stdout" },
+        .{ "/proc/self/fd/2", "stderr" },
     };
-
-    dev_dir.symLink(io, "/proc/self/fd/0", "stdin", .{}) catch {};
-    dev_dir.symLink(io, "/proc/self/fd/1", "stdout", .{}) catch {};
-    dev_dir.symLink(io, "/proc/self/fd/2", "stderr", .{}) catch {};
+    for (links) |link| {
+        dev_dir.symLink(io, link[0], link[1], .{}) catch |err| {
+            if (err != error.PathAlreadyExists) {
+                return EnvError.DeviceSetupError;
+            }
+        };
+    }
 
     // Mount /dev/shm for POSIX semaphores
     const shm_path = std.fs.path.join(allocator, &.{ dev_path, "shm" }) catch {

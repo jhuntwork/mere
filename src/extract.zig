@@ -759,7 +759,7 @@ fn extractWithPolicy(
 
     const stage_dir = try createExtractionStageDir(ctx, target_abs);
     defer ctx.allocator.free(stage_dir);
-    defer std.Io.Dir.cwd().deleteTree(p.currentIo(), stage_dir) catch {};
+    defer ctx.ignore(std.Io.Dir.cwd().deleteTree(p.currentIo(), stage_dir), "removing the extraction stage");
 
     var stage_handle = p.makePathAndOpenDir(stage_dir) catch |err| {
         return ctx.fail(mapFsError(err), stage_dir, "failed to create extraction stage directory");

@@ -261,9 +261,9 @@ pub fn createPackageArchive(ctx: *Context, source_dir: []const u8, output_path: 
     defer out_file.close(io);
     errdefer {
         if (std.fs.path.isAbsolute(temp_output_path)) {
-            std.Io.Dir.deleteFileAbsolute(io, temp_output_path) catch {};
+            ctx.ignore(std.Io.Dir.deleteFileAbsolute(io, temp_output_path), "removing a partial package archive");
         } else {
-            std.Io.Dir.cwd().deleteFile(io, temp_output_path) catch {};
+            ctx.ignore(std.Io.Dir.cwd().deleteFile(io, temp_output_path), "removing a partial package archive");
         }
     }
 

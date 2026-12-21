@@ -4,14 +4,11 @@
 #
 # A count may only go down. After removing sites, run
 #   zig build update-error-drops
-3 activation.zig
-2 archive.zig
-3 build_cache.zig
-14 build_orchestrator.zig
+1 build_cache.zig
+10 build_orchestrator.zig
 5 cli/cli.zig
 1 cli/commands/install.zig
 1 cli/commands/search.zig
-2 cli/commands/service.zig
 1 cli/commands/shell.zig
 1 cli/commands/uninstall.zig
 1 cli/commands/upgrade.zig
@@ -21,35 +18,27 @@
 5 download.zig
 5 elf.zig
 3 errors.zig
-2 etc.zig
-1 extract.zig
-2 gcroots.zig
 5 generation.zig
-5 import.zig
+3 import.zig
 7 install.zig
-1 manpage_compress.zig
 5 mere.zig
-17 namespace.zig
+11 namespace.zig
 2 package.zig
 2 path.zig
-3 pin.zig
-2 profile.zig
+1 profile.zig
 7 publish.zig
-5 release.zig
-3 repo_history.zig
-1 repo_snapshot.zig
+4 release.zig
+1 repo_history.zig
 2 repo_sources.zig
-4 repocache.zig
 7 repodb.zig
 2 resolver.zig
 5 s6rc.zig
 1 scratch.zig
-3 service_reconcile.zig
 8 services.zig
-6 sign.zig
+3 sign.zig
 3 sign_crypto.zig
 2 sign_io.zig
-5 store.zig
+4 store.zig
 1 tools/error_drops.zig
 2 transfer.zig
 2 ui/emit.zig
@@ -57,4 +46,4 @@
 2 ui/render_progress.zig
 1 version.zig
 4 version_constraint.zig
-3 workspace_manager.zig
+1 workspace_manager.zig

@@ -130,9 +130,9 @@ pub const StagedDinit = struct {
         }
     }
 
-    pub fn discard(self: *StagedDinit) void {
+    pub fn discard(self: *StagedDinit, ctx: *mere.Context) void {
         if (!self.committed) {
-            path.deleteTreeAbsolute(self.stage_root) catch {};
+            ctx.ignore(path.deleteTreeAbsolute(self.stage_root), "removing an uncommitted dinit service stage");
             if (self.backup_root) |backup| {
                 // Preserve an unresolved backup on disk, but release its
                 // path allocation so a later repair can find the tree.
@@ -230,14 +230,14 @@ pub fn reconcileDinit(
 ) ReconcileError!void {
     var staged = try stageDinit(ctx, ctx.root_path, packages, previous_packages);
     staged.commit() catch |err| {
-        staged.discard();
+        staged.discard(ctx);
         return err;
     };
     staged.finalize() catch |err| {
-        staged.discard();
+        staged.discard(ctx);
         return err;
     };
-    staged.discard();
+    staged.discard(ctx);
 }
 
 fn collectNames(
@@ -355,13 +355,13 @@ fn writeDinitService(ctx: *mere.Context, service_root: []const u8, service: *con
     var file = std.Io.Dir.createFileAbsolute(io, temp_path, .{}) catch |err| return mapFsError(err);
     file.writeStreamingAll(io, content.items) catch |err| {
         file.close(io);
-        std.Io.Dir.deleteFileAbsolute(io, temp_path) catch {};
+        ctx.ignore(std.Io.Dir.deleteFileAbsolute(io, temp_path), "removing a partial dinit service file");
         return mapFsError(err);
     };
     file.close(io);
 
     std.Io.Dir.renameAbsolute(temp_path, file_path, io) catch |err| {
-        std.Io.Dir.deleteFileAbsolute(io, temp_path) catch {};
+        ctx.ignore(std.Io.Dir.deleteFileAbsolute(io, temp_path), "removing a partial dinit service file");
         return mapFsError(err);
     };
 }

@@ -1830,7 +1830,7 @@ fn prepareNamespaceExecution(
         emit.logSegmentsSeverity(ctx, .build, .info, &log_segments);
     }
 
-    const output_capture = ScriptOutputCapture.init(allocator, workspace.recipe_root);
+    const output_capture = ScriptOutputCapture.init(ctx, allocator, workspace.recipe_root);
 
     return NamespaceExecutionContext{
         .allocator = allocator,
@@ -2001,16 +2001,20 @@ fn resolveSystemProfileRoot(allocator: std.mem.Allocator, root_path: []const u8)
 }
 
 const ScriptOutputCapture = struct {
+    ctx: *mere.Context,
     log_file: ?std.Io.File = null,
 
-    fn init(allocator: std.mem.Allocator, recipe_root: []const u8) ScriptOutputCapture {
+    fn init(ctx: *mere.Context, allocator: std.mem.Allocator, recipe_root: []const u8) ScriptOutputCapture {
         var self = ScriptOutputCapture{
+            .ctx = ctx,
             .log_file = null,
         };
 
         const log_path = std.fs.path.join(allocator, &.{ recipe_root, "build.log" }) catch return self;
         defer allocator.free(log_path);
-        self.log_file = std.Io.Dir.createFileAbsolute(path_mod.currentIo(), log_path, .{ .truncate = true }) catch null;
+        const created = std.Io.Dir.createFileAbsolute(path_mod.currentIo(), log_path, .{ .truncate = true });
+        ctx.ignore(created, "creating the build log, which then is not written");
+        if (created) |file| self.log_file = file else |_| {}
         return self;
     }
 
@@ -2027,14 +2031,19 @@ const ScriptOutputCapture = struct {
     }
 
     fn onChunk(self: *ScriptOutputCapture, bytes: []const u8, is_stderr: bool) void {
-        if (self.log_file) |*file| {
-            _ = file.writeStreamingAll(path_mod.currentIo(), bytes) catch {};
+        const io = path_mod.currentIo();
+        if (self.log_file) |file| {
+            const written = file.writeStreamingAll(io, bytes);
+            if (written) |_| {} else |_| {
+                // Stop at the first failure, so the log ends where it went
+                // wrong and --verbose names the failure once.
+                self.ctx.ignore(written, "writing the build log, which stops here");
+                file.close(io);
+                self.log_file = null;
+            }
         }
-        if (is_stderr) {
-            _ = std.Io.File.stderr().writeStreamingAll(path_mod.currentIo(), bytes) catch {};
-        } else {
-            _ = std.Io.File.stdout().writeStreamingAll(path_mod.currentIo(), bytes) catch {};
-        }
+        const stream = if (is_stderr) std.Io.File.stderr() else std.Io.File.stdout();
+        self.ctx.ignore(stream.writeStreamingAll(io, bytes), "passing build script output through to the terminal");
     }
 };
 

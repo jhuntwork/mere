@@ -1,5 +1,6 @@
 const std = @import("std");
-const Context = @import("mere.zig").Context;
+const mere = @import("mere.zig");
+const Context = mere.Context;
 const generation = @import("generation.zig");
 const errors = @import("errors.zig");
 const path = @import("path.zig");
@@ -146,7 +147,7 @@ fn processTemplatesLocked(
     const allocator = ctx.allocator;
     var result = TemplateResult.init(allocator);
     errdefer {
-        rollbackCreatedFilesLocked(ctx, etc_dir, &result) catch {};
+        ctx.ignore(rollbackCreatedFilesLocked(ctx, etc_dir, &result), "removing /etc files created before a template failed");
         result.deinit();
     }
 
@@ -471,7 +472,12 @@ fn applyTemplateLocked(ctx: *Context, etc_dir: []const u8, relative_path: []cons
             return ctx.fail(mapStoreLockError(err), relative_path, "failed to back up existing /etc entry");
     }
     errdefer if (live_stat != null) {
-        parent.renamePreserve(old_name, parent, name, io) catch {};
+        parent.renamePreserve(old_name, parent, name, io) catch |err| {
+            // The previous file is still there, under another name: say where.
+            mere.ui.emit.logFmtSeverity(ctx, null, .warn, "could not put {s}/{s} back ({s}); the previous file is {s}/{s}.old", .{
+                etc_dir, relative_path, @errorName(err), etc_dir, relative_path,
+            });
+        };
     };
     installTemplate(parent, name, source_path, source_link) catch |err|
         return ctx.fail(mapStoreLockError(err), relative_path, "failed to install active /etc default");
