@@ -192,7 +192,7 @@ pub fn begin(ctx: *mere.Context, cache_dir: []const u8) Error!Stage {
     var root = path.openExistingDir(cache_dir) catch |err| return fail(ctx, cache_dir, "open snapshot parent", err);
     defer root.close(io);
     root.createDir(io, std.fs.path.basename(directory), .fromMode(0o700)) catch |err| return fail(ctx, directory, "create private repository stage", err);
-    errdefer path.deleteTreeAbsolute(directory) catch {}; // Best-effort cleanup after a setup failure.
+    errdefer ctx.ignore(path.deleteTreeAbsolute(directory), "removing a repository stage that failed to set up");
     var dir = path.openExistingDir(directory) catch |err| return fail(ctx, directory, "open repository stage", err);
     defer dir.close(io);
     const lease = dir.createFile(io, lease_name, .{ .exclusive = true, .permissions = .fromMode(0o644) }) catch |err| return fail(ctx, directory, "create snapshot reader lease", err);

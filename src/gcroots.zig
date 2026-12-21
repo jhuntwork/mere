@@ -78,15 +78,16 @@ pub fn keepGeneration(
 ) GCRootsError!void {
     ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
     defer ctx.releaseStoreLock();
-    return keepGenerationLocked(ctx.allocator, profile_dir, gen_num, note);
+    return keepGenerationLocked(ctx, profile_dir, gen_num, note);
 }
 
 fn keepGenerationLocked(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     profile_dir: []const u8,
     gen_num: u32,
     note: ?[]const u8,
 ) GCRootsError!void {
+    const allocator = ctx.allocator;
     const gen_path = generation.getGenerationPath(allocator, profile_dir, gen_num) catch {
         return GCRootsError.OutOfMemory;
     };
@@ -115,12 +116,15 @@ fn keepGenerationLocked(
         };
         defer allocator.free(note_path);
 
-        var note_file = std.Io.Dir.createFileAbsolute(path_mod.currentIo(), note_path, .{}) catch {
-            return; // Best effort
-        };
-        defer note_file.close(path_mod.currentIo());
-        note_file.writeStreamingAll(path_mod.currentIo(), n) catch {};
+        ctx.ignore(writeKeepNote(note_path, n), "writing the note of a kept generation, which stays kept");
     }
+}
+
+fn writeKeepNote(note_path: []const u8, note: []const u8) !void {
+    const io = path_mod.currentIo();
+    var note_file = try std.Io.Dir.createFileAbsolute(io, note_path, .{});
+    defer note_file.close(io);
+    try note_file.writeStreamingAll(io, note);
 }
 
 /// Remove explicit keep marker from a generation.
@@ -131,14 +135,15 @@ pub fn unkeepGeneration(
 ) GCRootsError!void {
     ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
     defer ctx.releaseStoreLock();
-    return unkeepGenerationLocked(ctx.allocator, profile_dir, gen_num);
+    return unkeepGenerationLocked(ctx, profile_dir, gen_num);
 }
 
 fn unkeepGenerationLocked(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     profile_dir: []const u8,
     gen_num: u32,
 ) GCRootsError!void {
+    const allocator = ctx.allocator;
     const gen_path = generation.getGenerationPath(allocator, profile_dir, gen_num) catch {
         return GCRootsError.OutOfMemory;
     };
@@ -161,7 +166,14 @@ fn unkeepGenerationLocked(
     };
     defer allocator.free(note_path);
 
-    std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), note_path) catch {};
+    ctx.ignore(deleteKeepNote(note_path), "removing the note of a generation no longer kept");
+}
+
+fn deleteKeepNote(note_path: []const u8) !void {
+    std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), note_path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
 }
 
 /// Determine which generations should be kept according to retention policy.

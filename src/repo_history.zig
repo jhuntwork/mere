@@ -227,7 +227,7 @@ pub const Staged = struct {
         self.ctx.allocator.destroy(self.db);
 
         if (!self.committed) {
-            path_mod.deleteTreeAbsolute(self.state_path) catch {};
+            self.ctx.ignore(path_mod.deleteTreeAbsolute(self.state_path), "removing an uncommitted repository stage");
         }
 
         _ = std.c.flock(self.lock_fd, std.c.LOCK.UN);
@@ -300,7 +300,7 @@ pub fn stageNext(
     path_mod.ensureDirExists(state_path) catch |err| {
         return ctx.fail(mapFs(err), state_path, "failed to create staging state directory");
     };
-    errdefer path_mod.deleteTreeAbsolute(state_path) catch {};
+    errdefer ctx.ignore(path_mod.deleteTreeAbsolute(state_path), "removing a repository stage that failed");
 
     const dst_db_path = std.fs.path.join(allocator, &.{ state_path, REPO_DB_FILENAME }) catch {
         return ctx.fail(Error.OutOfMemory, repo_dir, "failed to construct destination db path");

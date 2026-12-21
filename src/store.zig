@@ -1172,7 +1172,10 @@ fn writeTestStoreFile(dir_path: []const u8, rel_path: []const u8, bytes: []const
     const io = path_mod.currentIo();
     const full = try std.fs.path.join(std.testing.allocator, &.{ dir_path, rel_path });
     defer std.testing.allocator.free(full);
-    std.Io.Dir.deleteFileAbsolute(io, full) catch {};
+    std.Io.Dir.deleteFileAbsolute(io, full) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
     var file = try path_mod.makePathAndOpenFile(full);
     defer file.close(io);
     try file.writeStreamingAll(io, bytes);

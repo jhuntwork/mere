@@ -282,7 +282,7 @@ fn activateSystemGenerationInternal(
                 ctx.setDiagnosticContext("dinit", "failed to restore the previous service tree before activation commit");
             };
         }
-        staged.discard();
+        staged.discard(ctx);
     };
 
     if (provider == .dinit) {
@@ -319,8 +319,8 @@ fn activateSystemGenerationInternal(
     try checkFault(ctx, .etc_before_changes, etc_dir);
     var etc_result = try applyEtcTemplatesForManifest(ctx, &manifest, etc_dir);
     errdefer if (!pointer_committed) {
-        etc.rollbackCreatedFiles(ctx, etc_dir, &etc_result) catch {};
-        rollbackBootArtifacts(&boot_artifacts_created);
+        ctx.ignore(etc.rollbackCreatedFiles(ctx, etc_dir, &etc_result), "removing /etc files created by an activation that failed");
+        rollbackBootArtifacts(ctx, &boot_artifacts_created);
         etc_result.deinit();
     };
     try checkFault(ctx, .etc_after_changes, etc_dir);
@@ -526,7 +526,7 @@ pub fn stageCurrentSystemBootArtifacts(
         created.deinit(ctx.allocator);
     }
     const staged = stageBootArtifacts(ctx, &manifest, &created) catch |err| {
-        rollbackBootArtifacts(&created);
+        rollbackBootArtifacts(ctx, &created);
         return err;
     };
     return staged;
@@ -770,9 +770,9 @@ fn stageBootArtifacts(
     return staged;
 }
 
-fn rollbackBootArtifacts(created: *std.ArrayList([]const u8)) void {
+fn rollbackBootArtifacts(ctx: *mere.Context, created: *std.ArrayList([]const u8)) void {
     for (created.items) |artifact| {
-        std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), artifact) catch {};
+        ctx.ignore(std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), artifact), "removing a boot artifact published by an activation that failed");
     }
 }
 
@@ -822,7 +822,7 @@ fn stageOneBootArtifact(
             else => ActivationError.FileSystem,
         }, source, "failed to copy boot artifact");
     };
-    errdefer std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), temp_path) catch {};
+    errdefer ctx.ignore(std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), temp_path), "removing a partial boot artifact");
 
     std.Io.Dir.renameAbsolute(temp_path, destination, path_mod.currentIo()) catch |err| {
         // Another activation may have staged the same content concurrently.
@@ -907,7 +907,7 @@ test "stageBootArtifacts publishes versioned linux payloads idempotently" {
     }
     try std.testing.expectEqual(@as(usize, 2), try stageBootArtifacts(&test_env.ctx, &manifest, &created));
     try std.testing.expectEqual(@as(usize, 2), created.items.len);
-    rollbackBootArtifacts(&created);
+    rollbackBootArtifacts(&test_env.ctx, &created);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(path_mod.currentIo(), staged_vmlinux, .{}));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(path_mod.currentIo(), staged_config, .{}));
 }

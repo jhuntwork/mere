@@ -206,17 +206,17 @@ pub fn generateAndSaveKeyPair(ctx: *Context, output_dir: []const u8) !struct { p
     key_pair.public_key.saveToFile(public_tmp_path) catch {
         return SignError.FileSystem;
     };
-    errdefer std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), public_tmp_path) catch {};
+    errdefer ctx.ignore(std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), public_tmp_path), "removing a partial public key");
 
     key_pair.secret_key.saveToFile(secret_tmp_path) catch {
         return SignError.FileSystem;
     };
-    errdefer std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), secret_tmp_path) catch {};
+    errdefer ctx.ignore(std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), secret_tmp_path), "removing a partial secret key");
 
     std.Io.Dir.renameAbsolute(public_tmp_path, public_key_path, path_mod.currentIo()) catch {
         return SignError.FileSystem;
     };
-    errdefer std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), public_key_path) catch {};
+    errdefer ctx.ignore(std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), public_key_path), "removing a public key whose secret key could not be saved");
 
     std.Io.Dir.renameAbsolute(secret_tmp_path, secret_key_path, path_mod.currentIo()) catch {
         return SignError.FileSystem;

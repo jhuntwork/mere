@@ -1639,7 +1639,7 @@ fn replaceTreeFromCache(
             if (path_mod.openExistingDir(tmp_parent)) |parent| {
                 var owned = parent;
                 defer owned.close(io);
-                owned.deleteTree(io, tmp_base) catch {};
+                ctx.ignore(owned.deleteTree(io, tmp_base), "removing a partial cache restore");
             } else |_| {}
         }
     }
@@ -1711,7 +1711,7 @@ fn copyTreeAtomic(
             if (path_mod.openExistingDir(tmp_parent)) |parent| {
                 var owned = parent;
                 defer owned.close(io);
-                owned.deleteTree(io, tmp_base) catch {};
+                ctx.ignore(owned.deleteTree(io, tmp_base), "removing a partial cache copy");
             } else |_| {}
         }
     }

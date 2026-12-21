@@ -1222,7 +1222,7 @@ fn createGenerationWithRealizerRunner(
             else => ProfileError.FileSystem,
         }, stage_path, "failed to create generation staging directory");
     };
-    errdefer path.deleteTreeAbsolute(stage_path) catch {};
+    errdefer ctx.ignore(path.deleteTreeAbsolute(stage_path), "removing a generation stage that failed");
 
     if (isSystemProfile(profile_dir)) {
         try ensureRootOwnedPackages(ctx, sorted_packages);

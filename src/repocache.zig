@@ -1007,6 +1007,13 @@ fn pathExists(path_buf: []const u8) anyerror!bool {
     return true;
 }
 
+/// Remove the downloaded database and signature that failed verification.
+fn removeUnverified(ctx: *mere.Context, db_tmp: []const u8, sig_tmp: []const u8) void {
+    const io = path.currentIo();
+    ctx.ignore(std.Io.Dir.deleteFileAbsolute(io, db_tmp), "removing a repository database that failed verification");
+    ctx.ignore(std.Io.Dir.deleteFileAbsolute(io, sig_tmp), "removing a repository signature that failed verification");
+}
+
 fn syncDownloadAndVerify(
     self: *RepoCache,
     client: download.TransferClient,
@@ -1042,8 +1049,7 @@ fn syncDownloadAndVerify(
 
     if (self.trusted_fingerprints.len == 0) {
         self.ctx.setDiagnosticContext(self.name, "no trusted fingerprints configured for repository");
-        std.Io.Dir.deleteFileAbsolute(path.currentIo(), db_tmp) catch {};
-        std.Io.Dir.deleteFileAbsolute(path.currentIo(), sig_tmp) catch {};
+        removeUnverified(self.ctx, db_tmp, sig_tmp);
         return RepoCacheError.SignatureInvalid;
     }
 
@@ -1054,9 +1060,7 @@ fn syncDownloadAndVerify(
         } else {
             self.ctx.setDiagnosticContext(self.name, "failed to verify repository database signature");
         }
-        // Clean up temp files if verification fails
-        std.Io.Dir.deleteFileAbsolute(path.currentIo(), db_tmp) catch {};
-        std.Io.Dir.deleteFileAbsolute(path.currentIo(), sig_tmp) catch {};
+        removeUnverified(self.ctx, db_tmp, sig_tmp);
         return RepoCacheError.SignatureInvalid;
     };
     defer result.deinit(self.ctx.allocator);

@@ -87,13 +87,7 @@ pub const WorkspaceManager = struct {
         // Create workspace root path: {build_root}/{recipe_name}-{version}-{release}-{uuid}
         const recipe_root = try allocator.print("{s}/{s}-{s}-{d}-{s}", .{ build_root, pkg_name, pkg_version, pkg_release, uuid_hex });
         errdefer allocator.free(recipe_root);
-        errdefer if (std.fs.path.dirname(recipe_root)) |parent_path| {
-            if (path.openExistingDir(parent_path) catch null) |parent_dir| {
-                var dir = parent_dir;
-                defer dir.close(path.currentIo());
-                dir.deleteTree(path.currentIo(), std.fs.path.basename(recipe_root)) catch {};
-            }
-        };
+        errdefer self.ctx.ignore(std.Io.Dir.cwd().deleteTree(path.currentIo(), recipe_root), "removing a workspace that failed to set up");
 
         // Create derived directories
         const sources_dir = try std.fs.path.join(allocator, &.{ recipe_root, "sources" });

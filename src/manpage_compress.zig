@@ -128,7 +128,7 @@ fn compressFile(ctx: *mere.Context, abs_path: []const u8) CompressError!void {
     };
     defer out.close(io);
     out.writeStreamingAll(io, compressed) catch |err| {
-        std.Io.Dir.deleteFileAbsolute(io, out_path) catch {};
+        ctx.ignore(std.Io.Dir.deleteFileAbsolute(io, out_path), "removing a partial compressed man page");
         return ctx.fail(mapFsError(err), out_path, "failed to write compressed man page");
     };
 

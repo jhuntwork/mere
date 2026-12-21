@@ -63,16 +63,17 @@ pub fn create(
         else => PinError.FileSystem,
     };
     defer ctx.releaseStoreLock();
-    return createLocked(ctx.allocator, gc_roots_dir, pin_name, store_path, note);
+    return createLocked(ctx, gc_roots_dir, pin_name, store_path, note);
 }
 
 fn createLocked(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     gc_roots_dir: []const u8,
     pin_name: []const u8,
     store_path: []const u8,
     note: ?[]const u8,
 ) PinError!void {
+    const allocator = ctx.allocator;
     const io = path_mod.currentIo();
     if (pin_name.len == 0 or pin_name.len > 255) {
         return PinError.InvalidInput;
@@ -128,7 +129,7 @@ fn createLocked(
             else => PinError.FileSystem,
         };
     };
-    errdefer gc_roots_dir_handle.deleteFile(io, pin_name) catch {};
+    errdefer ctx.ignore(gc_roots_dir_handle.deleteFile(io, pin_name), "removing a pin whose note could not be written");
 
     if (note) |n| {
         const note_path = allocator.print("{s}.note", .{pin_path}) catch {
@@ -137,7 +138,7 @@ fn createLocked(
         defer allocator.free(note_path);
 
         var note_created = false;
-        errdefer if (note_created) std.Io.Dir.deleteFileAbsolute(io, note_path) catch {};
+        errdefer if (note_created) ctx.ignore(std.Io.Dir.deleteFileAbsolute(io, note_path), "removing a partial pin note");
 
         var file = std.Io.Dir.createFileAbsolute(io, note_path, .{}) catch |err| {
             return switch (err) {
@@ -170,14 +171,15 @@ pub fn remove(
         else => PinError.FileSystem,
     };
     defer ctx.releaseStoreLock();
-    return removeLocked(ctx.allocator, gc_roots_dir, pin_name);
+    return removeLocked(ctx, gc_roots_dir, pin_name);
 }
 
 fn removeLocked(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     gc_roots_dir: []const u8,
     pin_name: []const u8,
 ) PinError!void {
+    const allocator = ctx.allocator;
     const io = path_mod.currentIo();
     const pin_path = std.fs.path.join(allocator, &.{ gc_roots_dir, pin_name }) catch {
         return PinError.OutOfMemory;
@@ -213,7 +215,14 @@ fn removeLocked(
     };
     defer allocator.free(note_path);
 
-    std.Io.Dir.deleteFileAbsolute(io, note_path) catch {};
+    ctx.ignore(deleteNote(note_path), "removing the note of a removed pin");
+}
+
+fn deleteNote(note_path: []const u8) !void {
+    std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), note_path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
 }
 
 pub fn get(

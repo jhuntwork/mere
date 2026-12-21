@@ -107,6 +107,10 @@ fn getBootstrapPath(ctx: *Context, repo_name_or_path: []const u8) ![]const u8 {
 /// bootstrap).
 pub fn bootstrapRepoSource(ctx: *Context, repo_path: []const u8) !void {
     // All repos use flat layout: repo.db + packages/ at root
+    const io = p.currentIo();
+    // Only a directory made here is removed if the repository fails to
+    // initialize: an existing one holds packages, and maybe a published repo.
+    const existed = if (std.Io.Dir.cwd().access(io, repo_path, .{})) |_| true else |err| err != error.FileNotFound;
     p.ensureDirExists(repo_path) catch {
         return ctx.fail(ImportError.FileSystem, repo_path, "failed to create repo directory");
     };
@@ -123,13 +127,7 @@ pub fn bootstrapRepoSource(ctx: *Context, repo_path: []const u8) !void {
         if (diag.details == null) {
             ctx.setDiagnosticContext(repo_path, "failed to initialize repository");
         }
-        if (std.fs.path.dirname(repo_path)) |parent_path| {
-            if (p.openExistingDir(parent_path) catch null) |parent_dir| {
-                var dir = parent_dir;
-                defer dir.close(p.currentIo());
-                dir.deleteTree(p.currentIo(), std.fs.path.basename(repo_path)) catch {};
-            }
-        }
+        if (!existed) ctx.ignore(std.Io.Dir.cwd().deleteTree(io, repo_path), "removing a new repository that failed to initialize");
         return ImportError.FileSystem;
     };
     repo.deinit();
@@ -2250,6 +2248,29 @@ test "collectTrustedFingerprintsForImport releases its allocations on every fail
     defer a.free(installed.secret_key_path);
 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, sweepTrustedFingerprints, .{ signing.secret_key_path, env.path });
+}
+
+test "bootstrapRepoSource leaves an existing repository in place when it cannot open it" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const a = env.ctx.allocator;
+    const io = p.currentIo();
+
+    const repo_path = try std.fs.path.join(a, &.{ env.path, "published" });
+    defer a.free(repo_path);
+    var repo_dir = try p.makePathAndOpenDir(repo_path);
+    defer repo_dir.close(io);
+    try repo_dir.writeFile(io, .{ .sub_path = "repo.db", .data = "not a database" });
+    try repo_dir.createDirPath(io, "packages");
+    try repo_dir.writeFile(io, .{ .sub_path = "packages/kept.mere", .data = "package" });
+
+    try std.testing.expectError(ImportError.FileSystem, bootstrapRepoSource(&env.ctx, repo_path));
+    try repo_dir.access(io, "packages/kept.mere", .{});
+    try repo_dir.access(io, "repo.db", .{});
 }
 
 fn sweepPropertiesJson(allocator: std.mem.Allocator, dir: []const u8, root: []const u8) error{OutOfMemory}!void {
