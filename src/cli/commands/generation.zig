@@ -21,18 +21,18 @@ fn emitGenerationActivationStatus(
     etc_differing: ?usize,
     boot_artifacts_staged: ?usize,
 ) void {
-    var gen_buf: [32]u8 = undefined;
-    const gen_text = std.mem.print(&gen_buf, "{d}", .{gen_num}) catch return;
+    var gen_buf: mere.ui.DecimalBuffer = undefined;
+    const gen_text = mere.ui.decimal(&gen_buf, gen_num);
 
     if (etc_copied != null and etc_unchanged != null and etc_differing != null) {
-        var copied_buf: [32]u8 = undefined;
-        var unchanged_buf: [32]u8 = undefined;
-        var differing_buf: [32]u8 = undefined;
-        var boot_buf: [32]u8 = undefined;
-        const copied_text = std.mem.print(&copied_buf, "{d}", .{etc_copied.?}) catch return;
-        const unchanged_text = std.mem.print(&unchanged_buf, "{d}", .{etc_unchanged.?}) catch return;
-        const differing_text = std.mem.print(&differing_buf, "{d}", .{etc_differing.?}) catch return;
-        const boot_text = std.mem.print(&boot_buf, "{d}", .{boot_artifacts_staged.?}) catch return;
+        var copied_buf: mere.ui.DecimalBuffer = undefined;
+        var unchanged_buf: mere.ui.DecimalBuffer = undefined;
+        var differing_buf: mere.ui.DecimalBuffer = undefined;
+        var boot_buf: mere.ui.DecimalBuffer = undefined;
+        const copied_text = mere.ui.decimal(&copied_buf, etc_copied.?);
+        const unchanged_text = mere.ui.decimal(&unchanged_buf, etc_unchanged.?);
+        const differing_text = mere.ui.decimal(&differing_buf, etc_differing.?);
+        const boot_text = mere.ui.decimal(&boot_buf, boot_artifacts_staged.?);
         const segments = [_]mere.ui.Segment{
             .{ .text = "generation ", .kind = .normal },
             .{ .text = "activated", .kind = .success },
@@ -448,8 +448,8 @@ pub fn handleKeep(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
 
 /// "generation <what>: <N>", as a successful result.
 fn doneResult(ctx: *mere.Context, what: []const u8, gen_num: u32) MereError!types.CommandResult {
-    var gen_buf: [32]u8 = undefined;
-    const gen_text = std.mem.print(&gen_buf, "{d}", .{gen_num}) catch return MereError.OutOfMemory;
+    var gen_buf: mere.ui.DecimalBuffer = undefined;
+    const gen_text = mere.ui.decimal(&gen_buf, gen_num);
     const segments = [_]mere.ui.Segment{
         .{ .text = "generation ", .kind = .normal },
         .{ .text = what, .kind = .success },

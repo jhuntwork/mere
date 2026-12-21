@@ -1433,6 +1433,67 @@ test "harden reports skipped hardening when MERE_NO_HARDEN is set" {
     try std.testing.expectEqual(@as(usize, 0), result.files_processed);
 }
 
+test "makeTreeWritable adds owner write to a read-only tree, top included, past entries it cannot change" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+
+    const root = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "object" });
+    defer ctx.allocator.free(root);
+    try path_mod.ensureDirExists(root);
+    var dir = try path_mod.openExistingDir(root);
+    defer dir.close(io);
+    try dir.createDirPath(io, "sub");
+    try dir.writeFile(io, .{ .sub_path = "sub/file", .data = "x" });
+    try dir.writeFile(io, .{ .sub_path = "top-file", .data = "x" });
+    var sub = try dir.openDir(io, "sub", .{});
+    defer sub.close(io);
+    {
+        var file = try dir.openFile(io, "sub/file", .{});
+        defer file.close(io);
+        try file.setPermissions(io, .fromMode(0o444));
+    }
+    {
+        var file = try dir.openFile(io, "top-file", .{});
+        defer file.close(io);
+        try file.setPermissions(io, .fromMode(0o444));
+    }
+    // A file nobody but root can open, so changing it fails, among others
+    // that must still be changed whichever order the walk visits them in.
+    const others = [_][]const u8{ "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7" };
+    for (others) |name| {
+        try dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+        var file = try dir.openFile(io, name, .{});
+        defer file.close(io);
+        try file.setPermissions(io, .fromMode(0o444));
+    }
+    {
+        try dir.writeFile(io, .{ .sub_path = "locked", .data = "x" });
+        var file = try dir.openFile(io, "locked", .{});
+        defer file.close(io);
+        try file.setPermissions(io, .fromMode(0o000));
+    }
+    try sub.setPermissions(io, .fromMode(0o555));
+    try dir.setPermissions(io, .fromMode(0o555));
+
+    makeTreeWritable(ctx, root);
+
+    for ([_][]const u8{ ".", "sub", "sub/file", "top-file" } ++ others) |entry| {
+        const st = try dir.statFile(io, entry, .{});
+        try std.testing.expect(st.permissions.toMode() & 0o200 != 0);
+    }
+
+    // A root that is not there is skipped, not a failure.
+    const missing = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "missing" });
+    defer ctx.allocator.free(missing);
+    makeTreeWritable(ctx, missing);
+}
+
 // Test-only libc environment control. std.c exposes getenv but not setenv
 // in this Zig version; the store already links libc.
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
@@ -1453,7 +1514,7 @@ pub fn removeObject(ctx: *Context, store_path: []const u8) StoreError!void {
     defer ctx.releaseStoreLock();
 
     _ = clearImmutableLocked(ctx.allocator, store_path);
-    restoreWriteBits(ctx.allocator, store_path);
+    makeTreeWritable(ctx, store_path);
     path_mod.deleteTreeAbsolute(store_path) catch |err| {
         return ctx.failFmt(switch (err) {
             error.AccessDenied => StoreError.PermissionDenied,
@@ -1498,30 +1559,45 @@ pub fn revokeTrust(ctx: *Context, store_path: []const u8) StoreError!void {
     }
 }
 
-fn restoreWriteBits(allocator: std.mem.Allocator, store_path: []const u8) void {
-    const io = path_mod.currentIo();
-    var dir = std.Io.Dir.openDirAbsolute(io, store_path, .{ .iterate = true }) catch return;
-    defer dir.close(io);
-    const top = dir.stat(io) catch return;
-    dir.setPermissions(io, .fromMode(top.permissions.toMode() | 0o200)) catch {};
+/// Add owner write permission to the directory `root` and everything under
+/// it, so that a tree finalized read-only, like a store object, can be
+/// deleted. Best effort: an entry that cannot be changed is skipped, and
+/// the deletion that follows reports what is still in the way. Skipped
+/// entries show under `--verbose`.
+pub fn makeTreeWritable(ctx: *Context, root: []const u8) void {
+    ctx.ignore(walkAddingOwnerWrite(ctx, root), "making a tree writable before deleting it");
+}
 
-    var walker = dir.walk(allocator) catch return;
+fn walkAddingOwnerWrite(ctx: *Context, root: []const u8) !void {
+    const io = path_mod.currentIo();
+    var dir = try std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    ctx.ignore(addOwnerWrite(io, dir), "making a directory writable before deleting it");
+
+    var walker = try dir.walk(ctx.allocator);
     defer walker.deinit();
-    while (walker.next(io) catch null) |entry| {
-        switch (entry.kind) {
-            .directory => {
-                var subdir = dir.openDir(io, entry.path, .{ .iterate = true }) catch continue;
-                defer subdir.close(io);
-                const st = subdir.stat(io) catch continue;
-                subdir.setPermissions(io, .fromMode(st.permissions.toMode() | 0o200)) catch {};
-            },
-            .file => {
-                var file = dir.openFile(io, entry.path, .{}) catch continue;
-                defer file.close(io);
-                const st = file.stat(io) catch continue;
-                file.setPermissions(io, .fromMode(st.permissions.toMode() | 0o200)) catch {};
-            },
-            else => {},
-        }
+    while (try walker.next(io)) |entry| {
+        ctx.ignore(addEntryOwnerWrite(io, dir, entry), "making an entry writable before deleting it");
     }
+}
+
+fn addEntryOwnerWrite(io: std.Io, dir: std.Io.Dir, entry: std.Io.Dir.Walker.Entry) !void {
+    switch (entry.kind) {
+        .directory => {
+            var subdir = try dir.openDir(io, entry.path, .{ .iterate = true });
+            defer subdir.close(io);
+            try addOwnerWrite(io, subdir);
+        },
+        .file => {
+            var file = try dir.openFile(io, entry.path, .{});
+            defer file.close(io);
+            try addOwnerWrite(io, file);
+        },
+        else => {},
+    }
+}
+
+fn addOwnerWrite(io: std.Io, handle: anytype) !void {
+    const st = try handle.stat(io);
+    try handle.setPermissions(io, .fromMode(st.permissions.toMode() | 0o200));
 }

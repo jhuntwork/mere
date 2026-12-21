@@ -4,6 +4,7 @@ pub const render_default = @import("render_default.zig");
 pub const render_progress = @import("render_progress.zig");
 pub const palette = @import("palette.zig");
 pub const emit = @import("emit.zig");
+pub const number = @import("number.zig");
 
 pub const Event = events.Event;
 pub const EventKind = events.EventKind;
@@ -15,6 +16,9 @@ pub const ProgressData = events.ProgressData;
 pub const ProgressUnit = events.ProgressUnit;
 pub const Segment = events.Segment;
 pub const SegmentKind = events.SegmentKind;
+
+pub const DecimalBuffer = number.DecimalBuffer;
+pub const decimal = number.decimal;
 
 pub const Emitter = emitter.Emitter;
 pub const NoopEmitter = emitter.NoopEmitter;
