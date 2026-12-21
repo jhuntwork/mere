@@ -852,8 +852,8 @@ fn insertPruneAndCommit(
         }
     }
 
-    staged.commit() catch {
-        return ImportError.SigningFailed;
+    staged.commit() catch |err| {
+        return ctx.remapOrFail(err, ImportError.SigningFailed, repo_dir, "failed to sign and publish the repository database");
     };
     if (pruned_total > 0) {
         mere.ui.emit.logFmtSeverity(ctx, .import, .info, "auto-pruned {d} old version(s) total", .{pruned_total});

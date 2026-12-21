@@ -1481,14 +1481,7 @@ fn loadCurrentGenerationPreferences(ctx: *Context, profile_name: []const u8) !Pr
         };
     } orelse return PreferredSelectionsState.initEmpty(ctx.allocator);
 
-    const gen_path = generation.getGenerationPath(ctx.allocator, profile_dir, current_generation) catch |err| {
-        return switch (err) {
-            generation.GenerationError.OutOfMemory => error.OutOfMemory,
-            generation.GenerationError.PermissionDenied => error.PermissionDenied,
-            generation.GenerationError.InvalidInput => error.InvalidInput,
-            else => error.FileSystem,
-        };
-    };
+    const gen_path = try generation.getGenerationPath(ctx.allocator, profile_dir, current_generation);
     defer ctx.allocator.free(gen_path);
 
     var manifest_data = generation.readManifest(ctx.allocator, store_root, gen_path) catch |err| {

@@ -89,14 +89,20 @@ pub fn freeList(ctx: *mere.Context, entries: []ListEntry) void {
 
 pub fn start(ctx: *mere.Context, name: []const u8) ServiceError!void {
     switch (try activeProvider(ctx)) {
-        .s6rc => try s6rc.startService(ctx.allocator, name),
+        .s6rc => {
+            refreshS6Database(ctx, name);
+            try s6rc.startService(ctx.allocator, name);
+        },
         .dinit => try dinit.startService(ctx.allocator, name),
     }
 }
 
 pub fn stop(ctx: *mere.Context, name: []const u8) ServiceError!void {
     switch (try activeProvider(ctx)) {
-        .s6rc => try s6rc.stopService(ctx.allocator, name),
+        .s6rc => {
+            refreshS6Database(ctx, name);
+            try s6rc.stopService(ctx.allocator, name);
+        },
         .dinit => try dinit.stopService(ctx.allocator, name),
     }
 }
@@ -104,11 +110,32 @@ pub fn stop(ctx: *mere.Context, name: []const u8) ServiceError!void {
 pub fn restart(ctx: *mere.Context, name: []const u8) ServiceError!void {
     switch (try activeProvider(ctx)) {
         .s6rc => {
-            s6rc.stopService(ctx.allocator, name) catch {};
+            refreshS6Database(ctx, name);
+            // Taking down a service that is already down succeeds, so a
+            // failure here means it is still running: starting it would
+            // change nothing and report a restart that did not happen.
+            try s6rc.stopService(ctx.allocator, name);
             try s6rc.startService(ctx.allocator, name);
         },
         .dinit => try dinit.restartService(ctx.allocator, name),
     }
+}
+
+/// Bring s6-rc's live database up to date before a start or stop. A failure
+/// does not stop the command: the database already installed still knows
+/// the service, so it goes ahead with that one and says so, since a change
+/// to the service's definition is then not in effect. s6's own message is
+/// already on stderr.
+fn refreshS6Database(ctx: *mere.Context, name: []const u8) void {
+    s6rc.ensureInstalled(ctx.allocator) catch |err| {
+        mere.ui.emit.logFmtSeverity(
+            ctx,
+            .service,
+            .warn,
+            "could not bring the s6-rc live database up to date ({s}); using the one already installed for {s}",
+            .{ @errorName(err), name },
+        );
+    };
 }
 
 pub fn enable(ctx: *mere.Context, name: []const u8) ServiceError!void {
@@ -719,14 +746,27 @@ test "dinit list releases every name when a query fails part way" {
 // way the real s6 tools do.
 
 var s6_fail_verb: ?[]const u8 = null;
+/// With `s6_fail_verb`, fail only the calls that also pass this argument.
+var s6_fail_arg: ?[]const u8 = null;
 var s6_calls: usize = 0;
+var s6_installs: usize = 0;
+/// The `s6-rc -u|-d` calls made, in order: 'u' or 'd'.
+var s6_changes: std.ArrayList(u8) = .empty;
 
 fn s6Runner(allocator: std.mem.Allocator, argv: []const []const u8) anyerror!std.process.RunResult {
     s6_calls += 1;
     const verb = argv[0];
+    if (std.mem.eql(u8, verb, "s6-rc-set-install")) s6_installs += 1;
+    if (std.mem.eql(u8, verb, "s6-rc") and argv.len > 3) {
+        if (std.mem.eql(u8, argv[3], "-u")) try s6_changes.append(std.testing.allocator, 'u');
+        if (std.mem.eql(u8, argv[3], "-d")) try s6_changes.append(std.testing.allocator, 'd');
+    }
     var code: u8 = 0;
     if (s6_fail_verb) |failing| {
-        if (std.mem.eql(u8, verb, failing)) code = 1;
+        const arg_matches = if (s6_fail_arg) |wanted| for (argv[1..]) |arg| {
+            if (std.mem.eql(u8, arg, wanted)) break true;
+        } else false else true;
+        if (std.mem.eql(u8, verb, failing) and arg_matches) code = 1;
     }
     const out: []const u8 = if (std.mem.eql(u8, verb, "s6-rc-set-status"))
         "current/always\n"
@@ -765,11 +805,15 @@ const S6Fixture = struct {
         s6rc.setSourceDirsForTest(pkg_dir, admin_dir);
         s6rc.setRunnerForTest(s6Runner);
         s6_fail_verb = null;
+        s6_fail_arg = null;
         s6_calls = 0;
+        s6_installs = 0;
+        s6_changes.clearRetainingCapacity();
         return .{ .env = env, .pkg_dir = pkg_dir, .admin_dir = admin_dir };
     }
 
     fn deinit(self: *S6Fixture) void {
+        s6_changes.clearAndFree(std.testing.allocator);
         s6rc.setRunnerForTest(null);
         s6rc.setSourceDirsForTest(null, null);
         const a = self.env.ctx.allocator;
@@ -798,6 +842,50 @@ test "s6rc ensureRepo releases command output when the repository must be create
     defer fx.deinit();
     s6_fail_verb = "s6-rc-repo-list";
     try s6rc.ensureRepo(fx.env.ctx.allocator);
+}
+
+test "s6rc start goes ahead with the installed database when it cannot be updated, and says so" {
+    var fx = try S6Fixture.init();
+    defer fx.deinit();
+    var capture = mere.install.test_support.CaptureEmitter.init(std.testing.allocator);
+    defer capture.deinit();
+    fx.env.ctx.custom_emitter = &capture.emitter;
+    defer fx.env.ctx.custom_emitter = null;
+
+    s6_fail_verb = "s6-rc-repo-sync";
+    try start(&fx.env.ctx, "alpha");
+    try std.testing.expectEqualStrings("u", s6_changes.items);
+    try std.testing.expect(capture.contains("could not bring the s6-rc live database up to date"));
+    try std.testing.expect(capture.contains("alpha"));
+
+    // Nothing is said when the update works.
+    capture.clear();
+    s6_fail_verb = null;
+    try stop(&fx.env.ctx, "alpha");
+    try std.testing.expect(!capture.contains("could not bring"));
+}
+
+test "s6rc ensureInstalled still commits and installs when syncing fails, and installs only after a commit" {
+    var fx = try S6Fixture.init();
+    defer fx.deinit();
+
+    s6_fail_verb = "s6-rc-repo-sync";
+    try std.testing.expectError(error.ProcessFailed, s6rc.ensureInstalled(fx.env.ctx.allocator));
+    try std.testing.expectEqual(@as(usize, 1), s6_installs);
+
+    s6_installs = 0;
+    s6_fail_verb = "s6-rc-set-commit";
+    try std.testing.expectError(error.ProcessFailed, s6rc.ensureInstalled(fx.env.ctx.allocator));
+    try std.testing.expectEqual(@as(usize, 0), s6_installs);
+}
+
+test "s6rc restart fails when the service cannot be taken down, instead of reporting a restart" {
+    var fx = try S6Fixture.init();
+    defer fx.deinit();
+    s6_fail_verb = "s6-rc";
+    s6_fail_arg = "-d";
+    try std.testing.expectError(error.ProcessFailed, restart(&fx.env.ctx, "alpha"));
+    try std.testing.expectEqualStrings("d", s6_changes.items);
 }
 
 test "s6rc status, list and lifecycle commands release their output" {
