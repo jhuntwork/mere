@@ -18,7 +18,6 @@
 3 errors.zig
 5 generation.zig
 3 import.zig
-7 install.zig
 5 mere.zig
 2 package.zig
 1 profile.zig

@@ -1,4 +1,5 @@
 const std = @import("std");
+const errors = @import("errors.zig");
 const repeat = @import("repeat.zig").repeat;
 const package = @import("package.zig");
 const mere = @import("mere.zig");
@@ -407,12 +408,12 @@ fn displayWidth(text: []const u8) usize {
     return std.unicode.utf8CountCodepoints(text) catch text.len;
 }
 
-fn emitNamedDiffLine(ctx: *Context, phase: ui.Phase, label: []const u8, kind: mere.ui.SegmentKind, names: []const []const u8) void {
+fn emitNamedDiffLine(ctx: *Context, phase: ui.Phase, label: []const u8, kind: mere.ui.SegmentKind, names: []const []const u8) error{OutOfMemory}!void {
     var line: std.ArrayList(u8) = .empty;
     defer line.deinit(ctx.allocator);
     for (names, 0..) |name, i| {
-        if (i > 0) line.appendSlice(ctx.allocator, ", ") catch return;
-        line.appendSlice(ctx.allocator, name) catch return;
+        if (i > 0) try line.appendSlice(ctx.allocator, ", ");
+        try line.appendSlice(ctx.allocator, name);
     }
     const segments = [_]mere.ui.Segment{
         .{ .text = label, .kind = .normal },
@@ -450,9 +451,7 @@ pub fn installPackagesFromConfig(
     const config = ctx.configuration orelse {
         return ctx.fail(error.InvalidConfig, "configuration", "no configuration loaded");
     };
-    config.validate() catch {
-        return ctx.fail(error.InvalidConfig, "configuration", "invalid repository configuration");
-    };
+    try config.validate();
 
     const phase_name: []const u8 = if (pkg_names.len == 1) pkg_names[0] else "multiple";
     emit.phaseStart(ctx, .install, .{ .name = phase_name });
@@ -469,7 +468,7 @@ pub fn installPackagesFromConfig(
     try repo_sources.requireRepositories(ctx, repocaches.items);
 
     // Build resolver requirements from requested roots
-    var input_requirements = try parseInstallRootRequirements(ctx.allocator, pkg_names);
+    var input_requirements = try parseInstallRootRequirements(ctx, pkg_names);
     defer deinitInstallRootRequirements(ctx.allocator, &input_requirements);
 
     var resolver_requirements: []resolver.Requirement = &.{};
@@ -513,7 +512,7 @@ pub fn installPackagesFromConfig(
     if (requested_state) |*state| resolution.setRequestedIntent(state.packages.items);
 
     if (dry_run) {
-        emitInstallPreview(ctx, target_behavior, profile_name, resolution.plan.sorted);
+        try emitInstallPreview(ctx, target_behavior, profile_name, resolution.plan.sorted);
         emit.logLineSeverity(ctx, .install, .info, "dry run: no changes made");
         emit.phaseEnd(ctx, .install, true);
         return commandOutcome(target_behavior);
@@ -543,13 +542,13 @@ fn emitInstallPreview(
     target_behavior: InstallTargetBehavior,
     profile_name: ?[]const u8,
     sorted: []const resolver.ResolvedPackage,
-) void {
+) !void {
     switch (target_behavior) {
         .activate_profile => if (profile_name) |prof_name| {
             emitResolutionDiff(ctx, prof_name, sorted, .install);
         },
         .store_only_requested, .store_only_system_deferred => {
-            emitStoreAdmissionPreview(ctx, sorted);
+            try emitStoreAdmissionPreview(ctx, sorted);
             if (target_behavior == .store_only_system_deferred) {
                 if (ctx.plan_collector) |collector| collector.activation_deferred = true;
                 emit.logLineSeverity(ctx, .install, .warn, "system activation would be deferred: packages would be installed to the store only; rerun as root to activate");
@@ -558,37 +557,50 @@ fn emitInstallPreview(
     }
 }
 
-fn emitStoreAdmissionPreview(ctx: *Context, sorted: []const resolver.ResolvedPackage) void {
+fn emitStoreAdmissionPreview(ctx: *Context, sorted: []const resolver.ResolvedPackage) !void {
     var missing: std.ArrayList([]const u8) = .empty;
     defer missing.deinit(ctx.allocator);
     var present: usize = 0;
     for (sorted) |*resolved| {
         const name = resolved.pkg.name orelse continue;
-        if (isResolvedPackageInStore(ctx, resolved)) {
+        if (try isResolvedPackageInStore(ctx, resolved)) {
             present += 1;
         } else {
-            missing.append(ctx.allocator, name) catch return;
+            try missing.append(ctx.allocator, name);
         }
     }
     if (missing.items.len > 0) {
-        emitNamedDiffLine(ctx, .install, "store additions: ", .success, missing.items);
+        try emitNamedDiffLine(ctx, .install, "store additions: ", .success, missing.items);
     }
     if (present > 0) {
-        var buf: [48]u8 = undefined;
-        const text = std.mem.print(&buf, "{d} already in store", .{present}) catch return;
+        var buf: mere.ui.DecimalBuffer = undefined;
         const segments = [_]mere.ui.Segment{
-            .{ .text = text, .kind = .normal },
+            .{ .text = mere.ui.decimal(&buf, present), .kind = .normal },
+            .{ .text = " already in store", .kind = .normal },
         };
         emit.resultSegments(ctx, .install, &segments);
     }
 }
 
-fn isResolvedPackageInStore(ctx: *Context, resolved: *const resolver.ResolvedPackage) bool {
+fn isResolvedPackageInStore(ctx: *Context, resolved: *const resolver.ResolvedPackage) !bool {
     const name = resolved.pkg.name orelse return false;
     const version = resolved.pkg.version orelse return false;
-    const store_path = store.constructStorePath(ctx, resolved.pkg.content_hash, name, version) catch return false;
+    const store_path = store.constructStorePath(ctx, resolved.pkg.content_hash, name, version) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidInput => ctx.fail(error.InvalidInput, name, "the repository lists it with a malformed content hash"),
+        else => ctx.failFmt(mapInstallFsError(err), name, "failed to construct store path: {s}", .{@errorName(err)}),
+    };
     defer ctx.allocator.free(store_path);
-    std.Io.Dir.accessAbsolute(path.currentIo(), store_path, .{}) catch return false;
+    return storeObjectExists(ctx, store_path);
+}
+
+/// Whether an object is in the store. Failing to find out is an error: taken
+/// as absent, it would lead to a download and a second admission.
+fn storeObjectExists(ctx: *Context, store_path: []const u8) !bool {
+    std.Io.Dir.accessAbsolute(path.currentIo(), store_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return ctx.failFmt(mapInstallFsError(err), store_path, "failed to check for the store object: {s}", .{@errorName(err)}),
+    };
     return true;
 }
 
@@ -612,9 +624,7 @@ pub fn applyProfileSpecs(
     const config = ctx.configuration orelse {
         return ctx.fail(error.InvalidConfig, "configuration", "no configuration loaded");
     };
-    config.validate() catch {
-        return ctx.fail(error.InvalidConfig, "configuration", "invalid repository configuration");
-    };
+    try config.validate();
 
     emit.phaseStart(ctx, .install, .{ .name = profile_name });
     errdefer emit.phaseEnd(ctx, .install, false);
@@ -745,9 +755,7 @@ pub fn lockPackageSpecs(
     const config = ctx.configuration orelse {
         return ctx.fail(error.InvalidConfig, "configuration", "no configuration loaded");
     };
-    config.validate() catch {
-        return ctx.fail(error.InvalidConfig, "configuration", "invalid repository configuration");
-    };
+    try config.validate();
 
     var repocaches = try repo_sources.createCaches(ctx, &config);
     defer {
@@ -861,9 +869,7 @@ pub fn upgradePackagesFromConfig(
     const config = ctx.configuration orelse {
         return ctx.fail(error.InvalidConfig, "configuration", "no configuration loaded");
     };
-    config.validate() catch {
-        return ctx.fail(error.InvalidConfig, "configuration", "invalid repository configuration");
-    };
+    try config.validate();
 
     var initial_profile_state: ?generation.GenerationManifest = null;
     defer if (initial_profile_state) |*state_manifest| state_manifest.deinit();
@@ -955,7 +961,7 @@ pub fn uninstallPackagesFromConfig(
     if (pkg_names.len == 0) return "No package names provided";
 
     const config = ctx.configuration orelse return "No configuration loaded";
-    config.validate() catch return "Invalid repository configuration";
+    try config.validate();
 
     var initial_profile_state: ?generation.GenerationManifest = null;
     defer if (initial_profile_state) |*state_manifest| state_manifest.deinit();
@@ -1147,7 +1153,7 @@ pub fn installPackagesToProfile(
 ) !void {
     if (pkg_names.len == 0) return;
 
-    var input_requirements = try parseInstallRootRequirements(ctx.allocator, pkg_names);
+    var input_requirements = try parseInstallRootRequirements(ctx, pkg_names);
     defer deinitInstallRootRequirements(ctx.allocator, &input_requirements);
 
     var resolver_requirements: []resolver.Requirement = &.{};
@@ -1493,9 +1499,10 @@ fn loadCurrentGenerationPreferences(ctx: *Context, profile_name: []const u8) !Pr
 }
 
 fn parseInstallRootRequirements(
-    allocator: std.mem.Allocator,
+    ctx: *Context,
     pkg_tokens: []const []const u8,
 ) !std.ArrayList(InstallRootRequirement) {
+    const allocator = ctx.allocator;
     var requirements: std.ArrayList(InstallRootRequirement) = .empty;
     errdefer deinitInstallRootRequirements(allocator, &requirements);
 
@@ -1504,7 +1511,7 @@ fn parseInstallRootRequirements(
 
     for (pkg_tokens) |token| {
         const parsed = version_constraint.splitRequirementToken(token) catch {
-            return error.InvalidInput;
+            return ctx.fail(error.InvalidInput, token, "not a package name, or a name with a version constraint such as jq>=1.7");
         };
 
         const name_copy = try allocator.dupe(u8, parsed.name);
@@ -1753,7 +1760,7 @@ pub fn resolveDependencyTokens(
     client: download.TransferClient,
     force_sync: bool,
 ) !ProfileResolution {
-    var input_requirements = try parseInstallRootRequirements(ctx.allocator, pkg_tokens);
+    var input_requirements = try parseInstallRootRequirements(ctx, pkg_tokens);
     defer deinitInstallRootRequirements(ctx.allocator, &input_requirements);
 
     const resolver_requirements = try installRequirementsToResolverRequirements(ctx.allocator, input_requirements.items);
@@ -1857,9 +1864,7 @@ pub fn resolveInstalledProfile(ctx: *Context, manifest_data: generation.Generati
     const config = ctx.configuration orelse {
         return ctx.fail(error.InvalidConfig, "configuration", "no configuration loaded");
     };
-    config.validate() catch {
-        return ctx.fail(error.InvalidConfig, "configuration", "invalid repository configuration");
-    };
+    try config.validate();
 
     var repocaches = try repo_sources.createCaches(ctx, &config);
     errdefer {
@@ -2210,7 +2215,7 @@ fn prefetchMissingPackageArchives(
         }
 
         // Not in cache — check if already in store before downloading
-        if (isResolvedPackageInStore(ctx, resolved)) {
+        if (try isResolvedPackageInStore(ctx, resolved)) {
             ctx.allocator.free(cache_path);
             const empty = try ctx.allocator.dupe(u8, "");
             try cache_paths.append(ctx.allocator, empty);
@@ -2561,10 +2566,7 @@ fn installSinglePackageToStore(
     var keep_preverify_install_dir = false;
     defer if (!keep_preverify_install_dir) ctx.allocator.free(preverify_install_dir);
 
-    var preverify_exists = true;
-    std.Io.Dir.accessAbsolute(path.currentIo(), preverify_install_dir, .{}) catch {
-        preverify_exists = false;
-    };
+    const preverify_exists = try storeObjectExists(ctx, preverify_install_dir);
 
     if (preverify_exists and !reinstall) {
         // Every existing object must be content-verified and finalized
@@ -2998,19 +3000,25 @@ fn preVerifyManifest(
     }
 
     ctx.debug("verifying manifest signature against {d} trusted fingerprints", .{repo_cache.trusted_fingerprints.len});
-    const result = sign.verifyManifestWithTrustedFingerprints(ctx, manifest_path, sig_path, format.signatureFormat(), repo_cache.trusted_fingerprints, loaded_keys) catch {
-        return ctx.fail(error.SignatureInvalid, pkg_id, "manifest signature verification");
+    // The verifier says why it failed, for example that the signer's key is
+    // not installed. Start without a record, so that whatever is there after
+    // a failure is its own.
+    const prior_record = ctx.diagnostic_context;
+    ctx.diagnostic_context = null;
+    const result = sign.verifyManifestWithTrustedFingerprints(ctx, manifest_path, sig_path, format.signatureFormat(), repo_cache.trusted_fingerprints, loaded_keys) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return ctx.failFmt(error.SignatureInvalid, pkg_id, "manifest signature verification failed: {s}", .{ctx.getDiagnosticContext().details orelse @errorName(err)});
     };
+    ctx.diagnostic_context = prior_record;
     errdefer ctx.allocator.free(result.verifying_fingerprint);
     ctx.debug("manifest signature verified (pre-extraction)", .{});
 
     // Decode directly from the bytes that were just verified, rather than
     // re-reading manifest_path from disk a second time (avoids a
     // verify-then-reread TOCTOU window).
-    const pkg_manifest = manifest.PackageManifestV1.decodeForSchema(result.manifest_bytes, format.schemaVersion()) catch {
+    const pkg_manifest = manifest.PackageManifestV1.decodeForSchema(result.manifest_bytes, format.schemaVersion()) catch |err| {
         ctx.allocator.free(result.manifest_bytes);
-        ctx.setDiagnosticContext(verify_dir, "package manifest invalid or failed to decode");
-        return error.InvalidInput;
+        return ctx.failFmt(error.InvalidInput, pkg_id, "package manifest failed to decode: {s}", .{@errorName(err)});
     };
     var parsed_manifest = ParsedManifest{
         .data = result.manifest_bytes,
@@ -3160,10 +3168,7 @@ fn stageAndValidatePayload(
     errdefer ctx.allocator.free(install_dir);
     ctx.debug("content-addressed store path: {s}", .{install_dir});
 
-    var content_exists = true;
-    std.Io.Dir.accessAbsolute(path.currentIo(), install_dir, .{}) catch {
-        content_exists = false;
-    };
+    const content_exists = try storeObjectExists(ctx, install_dir);
 
     return StagingResult{
         .staging_dir = staging_dir,
@@ -3218,9 +3223,10 @@ fn admitExistingStoreObject(
         if (err != error.CorruptData) {
             if (store.revokeTrust(ctx, install_dir)) |_| {
                 return err;
-            } else |_| {
+            } else |revoke_err| {
                 // The object could not be returned to the untrusted
                 // state, so it must not survive as trusted.
+                ctx.debug("removing {s}: its trusted state could not be withdrawn: {s}", .{ install_dir, @errorName(revoke_err) });
             }
         }
         store.removeObject(ctx, install_dir) catch |remove_err| {
@@ -5621,7 +5627,7 @@ test "enforceRepoMetadataBinding rejects manifest identity mismatch" {
     try std.testing.expectError(error.CorruptData, res);
 }
 
-test "preVerifyManifest fails when trusted fingerprints are missing" {
+test "preVerifyManifest says when trusted fingerprints or the signer's key are missing" {
     const th = @import("test_helpers.zig");
     var test_env = try th.createTestEnv();
     defer {
@@ -5650,6 +5656,14 @@ test "preVerifyManifest fails when trusted fingerprints are missing" {
     const no_keys: []const sign.LoadedKey = &.{};
     const result = preVerifyManifest(&ctx, &repo_cache, setup.pkg_path, "sigtest-1.0.0", no_keys);
     try std.testing.expectError(error.SignatureInvalid, result);
+    try errors.expectExplained(&ctx, error.SignatureInvalid, .{ .subject = "sigtest-1.0.0", .details = "no trusted fingerprints configured" });
+
+    // Trusted, but the signer's key is not installed: the verifier's advice
+    // reaches the user.
+    var no_key_cache = try RepoCache.init(&ctx, "remote-no-key", "file:///tmp/unused", &[_][]const u8{repeat("a", 64)}, 100);
+    defer no_key_cache.deinit();
+    try std.testing.expectError(error.SignatureInvalid, preVerifyManifest(&ctx, &no_key_cache, setup.pkg_path, "sigtest-1.0.0", no_keys));
+    try errors.expectExplained(&ctx, error.SignatureInvalid, .{ .subject = "sigtest-1.0.0", .details = "install the signer .pub into /mere/keys" });
     ctx.resetDiagnostics();
 }
 
@@ -6117,17 +6131,20 @@ pub const test_support = struct {
 
         fn onEmit(emitter: *ui.Emitter, event: ui.Event) void {
             const self: *CaptureEmitter = @fieldParentPtr("emitter", emitter);
+            self.capture(event) catch |err| std.debug.panic("failed to capture output: {s}", .{@errorName(err)});
+        }
+
+        fn capture(self: *CaptureEmitter, event: ui.Event) !void {
             var line: std.ArrayList(u8) = .empty;
             defer line.deinit(self.allocator);
             switch (event.kind) {
-                .log_line => line.appendSlice(self.allocator, event.message orelse return) catch return,
-                .log_segments => for (event.data.log_segments) |segment| {
-                    line.appendSlice(self.allocator, segment.text) catch return;
-                },
+                .log_line => try line.appendSlice(self.allocator, event.message orelse return),
+                .log_segments => for (event.data.log_segments) |segment| try line.appendSlice(self.allocator, segment.text),
                 else => return,
             }
-            const owned = line.toOwnedSlice(self.allocator) catch return;
-            self.lines.append(self.allocator, owned) catch self.allocator.free(owned);
+            const owned = try line.toOwnedSlice(self.allocator);
+            errdefer self.allocator.free(owned);
+            try self.lines.append(self.allocator, owned);
         }
 
         pub fn contains(self: *const CaptureEmitter, needle: []const u8) bool {
@@ -7458,4 +7475,76 @@ test "a plan lists each changed package in aligned columns with versions and rea
         "  remove   gdbm    1.23-1               no longer needed",
         "  1 unchanged",
     }, lines);
+}
+
+test "storeObjectExists tells a missing object from one it cannot check" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = path.currentIo();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    const object = try std.fs.path.join(std.testing.allocator, &.{ base, "object" });
+    defer std.testing.allocator.free(object);
+
+    try std.testing.expect(!try storeObjectExists(&ctx, object));
+    try std.testing.expect(try storeObjectExists(&ctx, base));
+    // A link to itself cannot be resolved by any user, root included.
+    try tmp.dir.symLink(io, "object", "object", .{});
+    try std.testing.expectError(error.FileSystem, storeObjectExists(&ctx, object));
+    try errors.expectExplained(&ctx, error.FileSystem, .{ .subject = object, .details = "SymLinkLoop" });
+}
+
+test "a package argument that cannot be parsed is named" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    try std.testing.expectError(error.InvalidInput, parseInstallRootRequirements(&ctx, &.{ "jq", "curl>=" }));
+    try errors.expectExplained(&ctx, error.InvalidInput, .{ .subject = "curl>=", .details = "version constraint" });
+}
+
+test "install and uninstall say what is wrong with the repository configuration" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    ctx.configuration = config_mod.Config.init(ctx, ctx.allocator);
+    defer {
+        ctx.configuration.?.deinit();
+        ctx.configuration = null;
+    }
+    try ctx.configuration.?.repos.append(ctx.allocator, .{
+        .name = try ctx.allocator.dupe(u8, "main"),
+        .url = try ctx.allocator.dupe(u8, "not-a-url"),
+        .priority = 1,
+        .trusted_fingerprints = .empty,
+    });
+    var dummy = th.DummyClient.init(ctx.allocator);
+    defer dummy.deinit();
+    var vt: download.TransferClient.VTable = .{ .download_file = th.dummy_download_file };
+    const client = download.TransferClient{ .ptr = @ptrCast(&dummy), .vtable = &vt };
+
+    try std.testing.expectError(error.InvalidConfig, installPackagesFromConfig(ctx, &.{"jq"}, client, "dev", .{}));
+    try errors.expectExplained(ctx, error.InvalidConfig, .{ .subject = "not-a-url", .details = "invalid repository url" });
+    ctx.resetDiagnostics();
+    try std.testing.expectError(error.InvalidConfig, uninstallPackagesFromConfig(ctx, &.{"jq"}, client, false, .automatic, "dev", false, false));
+    try errors.expectExplained(ctx, error.InvalidConfig, .{ .subject = "not-a-url", .details = "invalid repository url" });
+}
+
+test "isResolvedPackageInStore blames the repository for a malformed content hash" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    var pkg = package.Package.init(&ctx);
+    defer pkg.deinit();
+    pkg.name = try ctx.allocator.dupe(u8, "jq");
+    pkg.version = try ctx.allocator.dupe(u8, "1.0");
+    pkg.content_hash = try ctx.allocator.dupe(u8, "not-a-hash");
+    // Only the package is read.
+    var resolved: resolver.ResolvedPackage = undefined;
+    resolved.pkg = pkg;
+    try std.testing.expectError(error.InvalidInput, isResolvedPackageInStore(&ctx, &resolved));
+    try errors.expectExplained(&ctx, error.InvalidInput, .{ .subject = "jq", .details = "malformed content hash" });
 }
