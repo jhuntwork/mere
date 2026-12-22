@@ -1271,7 +1271,7 @@ test "RepoCache.sync downloads and verifies DB and signature" {
     const secret_key_path = try std.fs.path.join(ctx.allocator, &.{ remote_dir, "repo.key" });
     defer ctx.allocator.free(secret_key_path);
     const keypair = try sign.generateKeyPair();
-    try keypair.secret_key.saveToFile(secret_key_path);
+    try keypair.secret_key.saveToFile(ctx, secret_key_path);
 
     // Store the public key in user keys directory so verifyWithTrustedFingerprints can find it
     const user_keys_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, ".mere", "keys" });
@@ -1280,7 +1280,7 @@ test "RepoCache.sync downloads and verifies DB and signature" {
 
     const pubkey_path = try std.fs.path.join(ctx.allocator, &.{ user_keys_dir, "testrepo.pub" });
     defer ctx.allocator.free(pubkey_path);
-    try keypair.public_key.saveToFile(pubkey_path);
+    try keypair.public_key.saveToFile(ctx, pubkey_path);
 
     // Compute fingerprint for the trusted fingerprints list
     const fingerprint = try keypair.public_key.fingerprint(ctx.allocator);
@@ -1371,7 +1371,7 @@ test "RepoCache.sync rejects a local repo signed with an untrusted key" {
     const attacker_key_path = try std.fs.path.join(ctx.allocator, &.{ remote_dir, "attacker.key" });
     defer ctx.allocator.free(attacker_key_path);
     const attacker_keypair = try sign.generateKeyPair();
-    try attacker_keypair.secret_key.saveToFile(attacker_key_path);
+    try attacker_keypair.secret_key.saveToFile(ctx, attacker_key_path);
     ctx.signing_key_path = attacker_key_path;
     _ = try sign.writeSignatureFileWithResolver(ctx, db_file, sig_file, null, null);
 
@@ -1421,7 +1421,7 @@ test "ensureRepository rejects a cached db that was tampered with after being ve
     const keypair = try sign.generateKeyPair();
     const key_path = try std.fs.path.join(allocator, &.{ test_env.path, "repo.key" });
     defer allocator.free(key_path);
-    try keypair.secret_key.saveToFile(key_path);
+    try keypair.secret_key.saveToFile(ctx, key_path);
     const trusted_fingerprint = try keypair.public_key.fingerprint(allocator);
     defer allocator.free(trusted_fingerprint);
     const trusted_fps = [_][]const u8{trusted_fingerprint};
@@ -1433,7 +1433,7 @@ test "ensureRepository rejects a cached db that was tampered with after being ve
     try path.ensureDirExists(user_keys_dir);
     const pubkey_path = try std.fs.path.join(allocator, &.{ user_keys_dir, "testrepo.pub" });
     defer allocator.free(pubkey_path);
-    try keypair.public_key.saveToFile(pubkey_path);
+    try keypair.public_key.saveToFile(ctx, pubkey_path);
 
     // Use RepoCache's own computed cache_dir rather than guessing the path -
     // it's derived from a hash of name+fingerprints.

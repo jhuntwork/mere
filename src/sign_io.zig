@@ -1,4 +1,6 @@
 const std = @import("std");
+const mere = @import("mere.zig");
+const fault_injection = @import("fault_injection.zig");
 const sign_crypto = @import("sign_crypto.zig");
 const path = @import("path.zig");
 const errors = @import("errors.zig");
@@ -84,11 +86,24 @@ fn readKeyFile(
     return data;
 }
 
+/// Remove a key file this process created but could not finish or publish.
+fn removeKeyFile(ctx: *mere.Context, file_path: []const u8) void {
+    const io = path.currentIo();
+    ctx.ignore(if (std.fs.path.isAbsolute(file_path))
+        std.Io.Dir.deleteFileAbsolute(io, file_path)
+    else
+        std.Io.Dir.cwd().deleteFile(io, file_path), "removing an unfinished key file");
+}
+
+/// Create `file_path`, which must not exist, and write a key to it. A file
+/// that cannot be written completely is removed, so it is neither taken for
+/// a key nor in the way of another attempt.
 fn writeKeyFile(
+    ctx: *mere.Context,
     comptime kind: KeyKind,
     file_path: []const u8,
     data: []const u8,
-    create_flags: std.Io.Dir.CreateFileOptions,
+    permissions: std.Io.File.Permissions,
 ) SignIOError!void {
     const io = path.currentIo();
     var header: [key_header_size]u8 = undefined;
@@ -99,13 +114,17 @@ fn writeKeyFile(
     header[11] = 0;
     std.mem.writeInt(u32, header[12..16], @intCast(data.len), .little);
 
+    // Exclusive, so the cleanup below only ever removes this call's own file.
+    const create_flags: std.Io.Dir.CreateFileOptions = .{ .exclusive = true, .permissions = permissions };
     const out = if (std.fs.path.isAbsolute(file_path))
         std.Io.Dir.createFileAbsolute(io, file_path, create_flags) catch |err| return mapOpenOrCreateError(err)
     else
         std.Io.Dir.cwd().createFile(io, file_path, create_flags) catch |err| return mapOpenOrCreateError(err);
     defer out.close(io);
+    errdefer removeKeyFile(ctx, file_path);
 
     out.writeStreamingAll(io, &header) catch |err| return mapReadOrWriteError(err);
+    fault_injection.hit(.key_file_partly_written) catch |err| return mapReadOrWriteError(err);
     out.writeStreamingAll(io, data) catch |err| return mapReadOrWriteError(err);
 }
 
@@ -154,14 +173,14 @@ pub fn writeSignatureFileRaw(file_path: []const u8, data: []const u8) SignIOErro
     return;
 }
 
-pub fn writePublicKeyFile(file_path: []const u8, data: []const u8) SignIOError!void {
+pub fn writePublicKeyFile(ctx: *mere.Context, file_path: []const u8, data: []const u8) SignIOError!void {
     if (data.len != sign_crypto.public_key_len) return SignIOError.InvalidSize;
     if (path.fileExists(file_path)) return SignIOError.FileAlreadyExists;
     path.ensureParent(file_path) catch |err| return mapOpenOrCreateError(err);
-    return writeKeyFile(.public, file_path, data, .{ .exclusive = true });
+    return writeKeyFile(ctx, .public, file_path, data, .default_file);
 }
 
-pub fn writeSecretKeyFile(file_path: []const u8, data: []const u8) SignIOError!void {
+pub fn writeSecretKeyFile(ctx: *mere.Context, file_path: []const u8, data: []const u8) SignIOError!void {
     if (data.len != sign_crypto.secret_key_len) return SignIOError.InvalidSize;
     if (path.fileExists(file_path)) return SignIOError.FileAlreadyExists;
     path.ensureParent(file_path) catch |err| return mapOpenOrCreateError(err);
@@ -174,15 +193,8 @@ pub fn writeSecretKeyFile(file_path: []const u8, data: []const u8) SignIOError!v
     const tmp_path = std.fs.path.join(std.heap.page_allocator, &.{ dirname, tmp_name }) catch return SignIOError.OutOfMemory;
     defer std.heap.page_allocator.free(tmp_path);
 
-    writeKeyFile(.secret, tmp_path, data, .{ .exclusive = true, .permissions = .fromMode(0o600) }) catch |err| return err;
-    errdefer {
-        const io = path.currentIo();
-        if (std.fs.path.isAbsolute(tmp_path)) {
-            std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
-        } else {
-            std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-        }
-    }
+    try writeKeyFile(ctx, .secret, tmp_path, data, .fromMode(0o600));
+    errdefer removeKeyFile(ctx, tmp_path);
 
     const io = path.currentIo();
     if (std.fs.path.isAbsolute(file_path)) {
@@ -230,6 +242,8 @@ test "sign_io: writeSignatureFileRaw and readSignatureFile roundtrip" {
 test "sign_io: writePublicKeyFile and readPublicKeyFile roundtrip" {
     const testing = std.testing;
 
+    var ctx = mere.Context.init(testing.allocator, "/");
+    defer ctx.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -247,13 +261,13 @@ test "sign_io: writePublicKeyFile and readPublicKeyFile roundtrip" {
         pub_key[i] = 0x55;
     }
 
-    try writePublicKeyFile(pub_path, pub_key[0..]);
+    try writePublicKeyFile(&ctx, pub_path, pub_key[0..]);
 
     const read_pub = try readPublicKeyFile(pub_path);
     try testing.expectEqualSlices(u8, &pub_key, &read_pub);
 
     // Attempting to write again should return FileAlreadyExists
-    try testing.expectError(SignIOError.FileAlreadyExists, writePublicKeyFile(pub_path, pub_key[0..]));
+    try testing.expectError(SignIOError.FileAlreadyExists, writePublicKeyFile(&ctx, pub_path, pub_key[0..]));
 }
 
 test "sign_io: readSecretKeyFile rejects invalid sizes" {
@@ -347,6 +361,8 @@ test "sign_io: writePublicKeyFile reports permission denied" {
     if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
 
     const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/");
+    defer ctx.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -364,13 +380,15 @@ test "sign_io: writePublicKeyFile reports permission denied" {
     var pub_key: [sign_crypto.public_key_len]u8 = undefined;
     @memset(pub_key[0..], 0x44);
 
-    try testing.expectError(SignIOError.PermissionDenied, writePublicKeyFile(pub_path, pub_key[0..]));
+    try testing.expectError(SignIOError.PermissionDenied, writePublicKeyFile(&ctx, pub_path, pub_key[0..]));
 }
 
 test "sign_io: writeSecretKeyFile reports permission denied" {
     if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
 
     const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/");
+    defer ctx.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -388,13 +406,15 @@ test "sign_io: writeSecretKeyFile reports permission denied" {
     var sec_key: [sign_crypto.secret_key_len]u8 = undefined;
     @memset(sec_key[0..], 0x77);
 
-    try testing.expectError(SignIOError.PermissionDenied, writeSecretKeyFile(sec_path, sec_key[0..]));
+    try testing.expectError(SignIOError.PermissionDenied, writeSecretKeyFile(&ctx, sec_path, sec_key[0..]));
 }
 
 test "sign_io: writeSecretKeyFile leaves no partial target on failure" {
     if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
 
     const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/");
+    defer ctx.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -412,13 +432,15 @@ test "sign_io: writeSecretKeyFile leaves no partial target on failure" {
     var sec_key: [sign_crypto.secret_key_len]u8 = undefined;
     @memset(sec_key[0..], 0x88);
 
-    try testing.expectError(SignIOError.PermissionDenied, writeSecretKeyFile(sec_path, sec_key[0..]));
+    try testing.expectError(SignIOError.PermissionDenied, writeSecretKeyFile(&ctx, sec_path, sec_key[0..]));
     try testing.expect(!path.fileExists(sec_path));
 }
 
 test "sign_io: writeSecretKeyFile creates file with owner-only permissions" {
     const testing = std.testing;
 
+    var ctx = mere.Context.init(testing.allocator, "/");
+    defer ctx.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -431,7 +453,7 @@ test "sign_io: writeSecretKeyFile creates file with owner-only permissions" {
     var sec_key: [sign_crypto.secret_key_len]u8 = undefined;
     @memset(sec_key[0..], 0x99);
 
-    try writeSecretKeyFile(sec_path, sec_key[0..]);
+    try writeSecretKeyFile(&ctx, sec_path, sec_key[0..]);
 
     const file = try std.Io.Dir.openFileAbsolute(path.currentIo(), sec_path, .{});
     defer file.close(path.currentIo());
@@ -461,4 +483,52 @@ test "sign_io: wrapped key files reject raw payloads" {
     try file.writeStreamingAll(path.currentIo(), pub_key[0..]);
 
     try testing.expectError(SignIOError.InvalidSize, readPublicKeyFile(pub_path));
+}
+
+test "sign_io: a partly written key file is removed and can be written again" {
+    const testing = std.testing;
+    defer fault_injection.clearForTest();
+    var ctx = mere.Context.init(testing.allocator, "/");
+    defer ctx.deinit();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(path.currentIo(), &buf)];
+
+    const pub_path = try std.fs.path.join(testing.allocator, &.{ dir, "mere.pub" });
+    defer testing.allocator.free(pub_path);
+    const sec_path = try std.fs.path.join(testing.allocator, &.{ dir, "mere.key" });
+    defer testing.allocator.free(sec_path);
+    const pub_key: [sign_crypto.public_key_len]u8 = @splat(0x21);
+    const sec_key: [sign_crypto.secret_key_len]u8 = @splat(0x42);
+
+    fault_injection.setForTest(.key_file_partly_written, .fail);
+    try testing.expectError(SignIOError.FileSystem, writePublicKeyFile(&ctx, pub_path, &pub_key));
+    fault_injection.setForTest(.key_file_partly_written, .fail);
+    try testing.expectError(SignIOError.FileSystem, writeSecretKeyFile(&ctx, sec_path, &sec_key));
+    var it = tmp.dir.iterate();
+    try testing.expect(try it.next(path.currentIo()) == null);
+
+    try writePublicKeyFile(&ctx, pub_path, &pub_key);
+    try writeSecretKeyFile(&ctx, sec_path, &sec_key);
+    try testing.expectEqualSlices(u8, &pub_key, &try readPublicKeyFile(pub_path));
+    try testing.expectEqualSlices(u8, &sec_key, &try readSecretKeyFile(sec_path));
+}
+
+test "sign_io: a key file that cannot be removed is logged under --verbose" {
+    const testing = std.testing;
+    var ctx = mere.Context.init(testing.allocator, "/");
+    defer ctx.deinit();
+    ctx.verbose = true;
+    var probe: @import("test_helpers.zig").LogProbe = .{ .needle = "ignored FileNotFound while removing an unfinished key file" };
+    ctx.setEmitter(&probe.emitter);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(path.currentIo(), &buf)];
+    const missing = try std.fs.path.join(testing.allocator, &.{ dir, "missing.key" });
+    defer testing.allocator.free(missing);
+
+    removeKeyFile(&ctx, missing);
+    try testing.expectEqual(@as(usize, 1), probe.seen);
 }

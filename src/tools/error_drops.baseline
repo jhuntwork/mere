@@ -32,7 +32,6 @@
 1 scratch.zig
 3 sign.zig
 3 sign_crypto.zig
-2 sign_io.zig
 4 store.zig
 1 tools/error_drops.zig
 2 transfer.zig

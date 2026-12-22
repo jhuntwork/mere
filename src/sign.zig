@@ -122,8 +122,8 @@ pub const PublicKey = struct {
         return PublicKey{ .key = key };
     }
 
-    pub fn saveToFile(self: *const PublicKey, path: []const u8) SignError!void {
-        sign_io.writePublicKeyFile(path, &self.key) catch |e| return mapIOWriteError(e);
+    pub fn saveToFile(self: *const PublicKey, ctx: *Context, path: []const u8) SignError!void {
+        sign_io.writePublicKeyFile(ctx, path, &self.key) catch |e| return mapIOWriteError(e);
         return;
     }
 
@@ -153,8 +153,8 @@ pub const SecretKey = struct {
         return SecretKey{ .key = key };
     }
 
-    pub fn saveToFile(self: *const SecretKey, path: []const u8) SignError!void {
-        sign_io.writeSecretKeyFile(path, &self.key) catch |e| return mapIOWriteError(e);
+    pub fn saveToFile(self: *const SecretKey, ctx: *Context, path: []const u8) SignError!void {
+        sign_io.writeSecretKeyFile(ctx, path, &self.key) catch |e| return mapIOWriteError(e);
         return;
     }
 
@@ -203,12 +203,12 @@ pub fn generateAndSaveKeyPair(ctx: *Context, output_dir: []const u8) !struct { p
         return SignError.FileSystem;
     }
 
-    key_pair.public_key.saveToFile(public_tmp_path) catch {
+    key_pair.public_key.saveToFile(ctx, public_tmp_path) catch {
         return SignError.FileSystem;
     };
     errdefer ctx.ignore(std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), public_tmp_path), "removing a partial public key");
 
-    key_pair.secret_key.saveToFile(secret_tmp_path) catch {
+    key_pair.secret_key.saveToFile(ctx, secret_tmp_path) catch {
         return SignError.FileSystem;
     };
     errdefer ctx.ignore(std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), secret_tmp_path), "removing a partial secret key");
@@ -228,12 +228,12 @@ pub fn generateAndSaveKeyPair(ctx: *Context, output_dir: []const u8) !struct { p
     };
 }
 
-pub fn writePublicKeyFromSecretFile(secret_key_path: []const u8, pub_path: []const u8) SignError!void {
+pub fn writePublicKeyFromSecretFile(ctx: *Context, secret_key_path: []const u8, pub_path: []const u8) SignError!void {
     var secret = try SecretKey.loadFromFile(secret_key_path);
     defer secret.deinit();
 
     const public_key = secret.derivePublicKey();
-    sign_io.writePublicKeyFile(pub_path, &public_key.key) catch |e| return mapIOWriteError(e);
+    sign_io.writePublicKeyFile(ctx, pub_path, &public_key.key) catch |e| return mapIOWriteError(e);
     return;
 }
 
@@ -880,9 +880,9 @@ test "generateKeyPair, signFile and verifySignature" {
     const key_pair = try generateKeyPair();
 
     ctx.debug("test: save public key", .{});
-    try key_pair.public_key.saveToFile(public_key_path);
+    try key_pair.public_key.saveToFile(ctx, public_key_path);
     ctx.debug("test: save secret key", .{});
-    try key_pair.secret_key.saveToFile(secret_key_path);
+    try key_pair.secret_key.saveToFile(ctx, secret_key_path);
 
     // Set the signing key path in the context to ensure the correct key is used
     ctx.signing_key_path = secret_key_path;
@@ -976,7 +976,7 @@ test "handle malformed inputs" {
         // Save public key to file
         const pub_path = try std.fs.path.join(testing.allocator, &.{ test_env.path, "test.pub" });
         defer testing.allocator.free(pub_path);
-        try key_pair.public_key.saveToFile(pub_path);
+        try key_pair.public_key.saveToFile(&ctx, pub_path);
 
         // Verification should return an error for invalid signature
         try testing.expectError(SignError.VerifyFailed, verifySignature(&ctx, test_path, pub_path, sig_path));
@@ -1013,8 +1013,8 @@ test "verifySignature fails when file is mutated concurrently" {
     defer testing.allocator.free(public_key_path);
 
     const key_pair = try generateKeyPair();
-    try key_pair.public_key.saveToFile(public_key_path);
-    try key_pair.secret_key.saveToFile(secret_key_path);
+    try key_pair.public_key.saveToFile(&ctx, public_key_path);
+    try key_pair.secret_key.saveToFile(&ctx, secret_key_path);
     ctx.signing_key_path = secret_key_path;
 
     const sig_path = try testing.allocator.print("{s}.sig", .{test_file_path});
@@ -1075,7 +1075,7 @@ test "verifySignature surfaces PermissionDenied instead of a generic FileSystem 
     const key_pair = try generateKeyPair();
     const public_key_path = try std.fs.path.join(std.testing.allocator, &.{ test_env.path, "restricted.pub" });
     defer std.testing.allocator.free(public_key_path);
-    try key_pair.public_key.saveToFile(public_key_path);
+    try key_pair.public_key.saveToFile(&test_env.ctx, public_key_path);
 
     var restricted = try path_mod.openExistingFile(public_key_path);
     defer restricted.close(path_mod.currentIo());
@@ -1306,6 +1306,27 @@ test "generateAndSaveKeyPair leaves no partial files on failure" {
     try testing.expect(!path_mod.fileExists(public_key_path));
 }
 
+test "key generation can be retried after a key file is only partly written" {
+    const testing = std.testing;
+    const faults = @import("fault_injection.zig");
+    defer faults.clearForTest();
+    var ctx = Context.init(testing.allocator, "/");
+    defer ctx.deinit();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const key_dir = buf[0..try tmp.dir.realPath(path_mod.currentIo(), &buf)];
+
+    faults.setForTest(.key_file_partly_written, .fail);
+    try testing.expectError(SignError.FileSystem, generateAndSaveKeyPair(&ctx, key_dir));
+    var it = tmp.dir.iterate();
+    try testing.expect(try it.next(path_mod.currentIo()) == null);
+
+    const made = try generateAndSaveKeyPair(&ctx, key_dir);
+    testing.allocator.free(made.public_key_path);
+    testing.allocator.free(made.secret_key_path);
+}
+
 // Spec #5: Key generation
 test "PublicKey.saveToFile does not overwrite existing file" {
     const testing = std.testing;
@@ -1335,7 +1356,7 @@ test "PublicKey.saveToFile does not overwrite existing file" {
 
     // Attempt to save the public key to the same file
     // This should fail with FileSystem because the file already exists
-    try testing.expectError(SignError.FileSystem, key_pair.public_key.saveToFile(pub_key_path));
+    try testing.expectError(SignError.FileSystem, key_pair.public_key.saveToFile(&test_env.ctx, pub_key_path));
 
     // Verify the original file still contains the original content
     const file = try std.Io.Dir.openFileAbsolute(path_mod.currentIo(), pub_key_path, .{});
@@ -1381,9 +1402,9 @@ test "signFile with relative paths" {
 
     // Save keys to files
     ctx.debug("public_key_path before save: {s}", .{public_key_path});
-    try key_pair.public_key.saveToFile(public_key_path);
+    try key_pair.public_key.saveToFile(&ctx, public_key_path);
     ctx.debug("public_key_path after save: {s}", .{public_key_path});
-    try key_pair.secret_key.saveToFile(secret_key_path);
+    try key_pair.secret_key.saveToFile(&ctx, secret_key_path);
     ctx.debug("secret_key_path after save: {s}", .{secret_key_path});
     // Check existence and size after saving
     {
@@ -1458,7 +1479,7 @@ test "SecretKey.saveToFile does not overwrite existing file" {
 
     // Attempt to save the secret key to the same file
     // This should fail with FileSystem because the file already exists
-    try testing.expectError(SignError.FileSystem, key_pair.secret_key.saveToFile(sec_key_path));
+    try testing.expectError(SignError.FileSystem, key_pair.secret_key.saveToFile(&test_env.ctx, sec_key_path));
 
     // Verify the original file still contains the original content
     const file = try std.Io.Dir.openFileAbsolute(path_mod.currentIo(), sec_key_path, .{});
@@ -1489,7 +1510,7 @@ test "SecretKey.saveToFile sets restrictive permissions" {
     defer testing.allocator.free(sec_key_path);
 
     // Save the key
-    try key_pair.secret_key.saveToFile(sec_key_path);
+    try key_pair.secret_key.saveToFile(&test_env.ctx, sec_key_path);
 
     // Open the file and check its permissions
     const file = try std.Io.Dir.openFileAbsolute(path_mod.currentIo(), sec_key_path, .{});
@@ -1542,8 +1563,8 @@ test "writeSignatureFileWithResolver produces valid signature" {
     const key_pair = try generateKeyPair();
 
     // Save keys to files
-    try key_pair.public_key.saveToFile(public_key_path);
-    try key_pair.secret_key.saveToFile(secret_key_path);
+    try key_pair.public_key.saveToFile(&ctx, public_key_path);
+    try key_pair.secret_key.saveToFile(&ctx, secret_key_path);
 
     // Set the signing key path in the context to ensure the correct key is used
     ctx.signing_key_path = secret_key_path;
@@ -1933,11 +1954,11 @@ test "scanKeyDirectory loads keys from directory" {
 
     const key1_path = try std.fs.path.join(testing.allocator, &.{ keys_dir, "key1.pub" });
     defer testing.allocator.free(key1_path);
-    try kp1.public_key.saveToFile(key1_path);
+    try kp1.public_key.saveToFile(&test_env.ctx, key1_path);
 
     const key2_path = try std.fs.path.join(testing.allocator, &.{ keys_dir, "key2.pub" });
     defer testing.allocator.free(key2_path);
-    try kp2.public_key.saveToFile(key2_path);
+    try kp2.public_key.saveToFile(&test_env.ctx, key2_path);
 
     // Also create a non-.pub file that should be ignored
     const other_file = try std.fs.path.join(testing.allocator, &.{ keys_dir, "readme.txt" });
@@ -2032,7 +2053,7 @@ test "verifyWithTrustedFingerprints succeeds with matching fingerprint" {
     const kp = try generateKeyPair();
     const key_path = try std.fs.path.join(testing.allocator, &.{ keys_dir, "test.pub" });
     defer testing.allocator.free(key_path);
-    try kp.public_key.saveToFile(key_path);
+    try kp.public_key.saveToFile(&ctx, key_path);
 
     // Get the fingerprint
     const fp = try kp.public_key.fingerprint(testing.allocator);
@@ -2050,7 +2071,7 @@ test "verifyWithTrustedFingerprints succeeds with matching fingerprint" {
     // Save secret key for signing
     const secret_path = try std.fs.path.join(testing.allocator, &.{ keys_dir, "test.key" });
     defer testing.allocator.free(secret_path);
-    try kp.secret_key.saveToFile(secret_path);
+    try kp.secret_key.saveToFile(&ctx, secret_path);
 
     // Sign the file
     ctx.signing_key_path = secret_path;
@@ -2095,7 +2116,7 @@ test "verifyWithTrustedFingerprints fails with untrusted fingerprint" {
     const kp = try generateKeyPair();
     const key_path = try std.fs.path.join(testing.allocator, &.{ keys_dir, "test.pub" });
     defer testing.allocator.free(key_path);
-    try kp.public_key.saveToFile(key_path);
+    try kp.public_key.saveToFile(&ctx, key_path);
 
     // Create a test file and sign it
     const test_file = try std.fs.path.join(testing.allocator, &.{ test_env.path, "testfile.txt" });
@@ -2109,7 +2130,7 @@ test "verifyWithTrustedFingerprints fails with untrusted fingerprint" {
     // Save secret key for signing
     const secret_path = try std.fs.path.join(testing.allocator, &.{ keys_dir, "test.key" });
     defer testing.allocator.free(secret_path);
-    try kp.secret_key.saveToFile(secret_path);
+    try kp.secret_key.saveToFile(&ctx, secret_path);
 
     // Sign the file
     ctx.signing_key_path = secret_path;

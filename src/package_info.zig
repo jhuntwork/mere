@@ -360,7 +360,7 @@ fn addTestRepo(test_env: *th.TestEnv, name: []const u8, priority: u8, builds: []
     const keypair = try sign.generateKeyPair();
     const key_path = try std.fs.path.join(ctx.allocator, &.{ repo_dir, "repo.key" });
     defer ctx.allocator.free(key_path);
-    try keypair.secret_key.saveToFile(key_path);
+    try keypair.secret_key.saveToFile(ctx, key_path);
     // Signing reads the key from the context, which does not own it.
     ctx.signing_key_path = key_path;
     defer ctx.signing_key_path = null;
@@ -394,7 +394,7 @@ fn addTestRepo(test_env: *th.TestEnv, name: []const u8, priority: u8, builds: []
     defer ctx.allocator.free(pub_name);
     const user_pub = try std.fs.path.join(ctx.allocator, &.{ user_keys_dir, pub_name });
     defer ctx.allocator.free(user_pub);
-    try keypair.public_key.saveToFile(user_pub);
+    try keypair.public_key.saveToFile(ctx, user_pub);
 
     var fps: std.ArrayList([]const u8) = .empty;
     try fps.append(ctx.allocator, try keypair.public_key.fingerprint(ctx.allocator));
