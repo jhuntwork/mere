@@ -158,7 +158,7 @@ pub const Stage = struct {
         var dir = std.Io.Dir.openDirAbsolute(io, self.directory, .{ .iterate = true }) catch |err| return fail(self.ctx, self.directory, "open verified snapshot stage", err);
         defer dir.close(io);
         dir.setPermissions(io, .fromMode(0o755)) catch |err| return fail(self.ctx, self.directory, "make verified snapshot readable", err);
-        const outcome = publish.publishDirectory(self.ctx.allocator, self.directory, self.final_path, .{
+        const outcome = publish.publishDirectory(self.ctx, self.directory, self.final_path, .{
             .checkpoints = .{ .before = .repository_snapshot_before_publish, .after = .repository_snapshot_after_publish },
         }) catch |err| {
             // The directory may be visible, but current has not changed. Only
@@ -172,7 +172,7 @@ pub const Stage = struct {
         try syncAncestors(self.ctx, self.cache_dir);
         var root = path.openExistingDir(self.cache_dir) catch |err| return fail(self.ctx, self.cache_dir, "open snapshot parent", err);
         defer root.close(io);
-        publish.replaceSymlink(root, self.name, "current", .{
+        publish.replaceSymlink(self.ctx, root, self.name, "current", .{
             .checkpoints = .{ .before = .repository_snapshot_before_select, .after = .repository_snapshot_after_select },
         }) catch |err| return fail(self.ctx, self.cache_dir, "select verified repository snapshot", err);
     }
@@ -265,8 +265,8 @@ pub fn collect(ctx: *mere.Context, cache_dir: []const u8) Error!usize {
 fn writePairForTest(ctx: *mere.Context, directory: []const u8, db: []const u8, sig: []const u8) !void {
     var dir = path.openExistingDir(directory) catch |err| return fail(ctx, directory, "open test pair directory", err);
     defer dir.close(path.currentIo());
-    _ = try publish.replaceFile(dir, history.REPO_DB_FILENAME, db, .{});
-    _ = try publish.replaceFile(dir, history.REPO_SIG_FILENAME, sig, .{});
+    _ = try publish.replaceFile(ctx, dir, history.REPO_DB_FILENAME, db, .{});
+    _ = try publish.replaceFile(ctx, dir, history.REPO_SIG_FILENAME, sig, .{});
 }
 
 fn expectPairForTest(selection: *Selection, db: []const u8, sig: []const u8) !void {
@@ -329,9 +329,9 @@ test "repository snapshot migration never falls back from an invalid selection" 
     try std.testing.expect(legacy.lease == null);
     var dir = try path.openExistingDir(env.path);
     defer dir.close(path.currentIo());
-    try publish.replaceSymlink(dir, "../escape", "current", .{});
+    try publish.replaceSymlink(ctx, dir, "../escape", "current", .{});
     try std.testing.expectError(Error.CorruptData, select(ctx, env.path));
-    try publish.replaceSymlink(dir, "snapshot-" ++ repeat("a", 32), "current", .{});
+    try publish.replaceSymlink(ctx, dir, "snapshot-" ++ repeat("a", 32), "current", .{});
     try std.testing.expectError(Error.FileSystem, select(ctx, env.path));
     try expectPairForTest(&legacy, "legacy-db", "legacy-sig");
 }
@@ -347,7 +347,7 @@ test "repository snapshot collection reclaims abandoned stages before first publ
     defer abandoned.deinit();
     var dir = try path.openExistingDir(abandoned.directory);
     defer dir.close(path.currentIo());
-    _ = try publish.replaceFile(dir, history.REPO_DB_FILENAME, "partial-download", .{});
+    _ = try publish.replaceFile(&env.ctx, dir, history.REPO_DB_FILENAME, "partial-download", .{});
     try std.testing.expectEqual(@as(usize, 1), try collect(&env.ctx, env.path));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(path.currentIo(), abandoned.directory, .{}));
 }
@@ -386,10 +386,10 @@ test "repository snapshot leases reject FIFOs and symlinks and collection skips 
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, old.final_path, .{}));
     for ([_][]const u8{ fifo_name, link_name, missing_name }) |name| try root.access(io, name, .{});
     for ([_][]const u8{ fifo_name, link_name, missing_name }) |name| {
-        try publish.replaceSymlink(root, name, "current", .{});
+        try publish.replaceSymlink(ctx, root, name, "current", .{});
         try std.testing.expectError(Error.FileSystem, select(ctx, env.path));
     }
-    try publish.replaceSymlink(root, current.name, "current", .{});
+    try publish.replaceSymlink(ctx, root, current.name, "current", .{});
     var selected = try select(ctx, env.path);
     defer selected.deinit();
     try expectPairForTest(&selected, "current", "current");

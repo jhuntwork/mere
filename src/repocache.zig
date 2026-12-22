@@ -1068,7 +1068,7 @@ fn syncDownloadAndVerify(
     // the download path. The stage is private until both files are verified.
     var parent = publish.openParent(db_tmp) catch |err| return mapFsAccessError(err);
     defer parent.close();
-    _ = publish.replaceFile(parent.dir, parent.name, result.file_bytes, .{}) catch |err| return mapFsAccessError(err);
+    _ = publish.replaceFile(self.ctx, parent.dir, parent.name, result.file_bytes, .{}) catch |err| return mapFsAccessError(err);
     stage.commit() catch |err| {
         if (err == error.PublishedNotDurable) {
             self.invalidateRepository();
@@ -1172,8 +1172,8 @@ test "RepoCache remote snapshots migrate flat caches, verify pairs, repair commi
     defer legacy.deinit();
     var root = try path.openExistingDir(cache.cache_dir);
     defer root.close(io);
-    _ = try publish.replaceFile(root, repo_history.REPO_DB_FILENAME, bytes, .{});
-    _ = try publish.replaceFile(root, repo_history.REPO_SIG_FILENAME, &signature, .{});
+    _ = try publish.replaceFile(ctx, root, repo_history.REPO_DB_FILENAME, bytes, .{});
+    _ = try publish.replaceFile(ctx, root, repo_history.REPO_SIG_FILENAME, &signature, .{});
     try cache.ensureRepository(&keys);
     var dummy = th.DummyClient.init(ctx.allocator);
     defer dummy.deinit();
@@ -1899,8 +1899,8 @@ test "without a sync a user reads the newer copy, and the other when it fails" {
     defer dir.close(path.currentIo());
     // Drop the snapshot pointer so the legacy flat pair below is selected.
     try dir.deleteFile(path.currentIo(), "current");
-    _ = try publish.replaceFile(dir, repo_history.REPO_DB_FILENAME, "not a database", .{});
-    _ = try publish.replaceFile(dir, repo_history.REPO_SIG_FILENAME, "not a signature", .{});
+    _ = try publish.replaceFile(cache.ctx, dir, repo_history.REPO_DB_FILENAME, "not a database", .{});
+    _ = try publish.replaceFile(cache.ctx, dir, repo_history.REPO_SIG_FILENAME, "not a signature", .{});
     cache.cache_dir = user_dir;
     try writeLastSync(&cache, 300);
     cache.cache_dir = cache.shared_dir;
@@ -2040,8 +2040,8 @@ test "after a strict sync a user does not turn to the shared copy" {
     var dir = try path.openExistingDir(cache.user_dir.?);
     defer dir.close(path.currentIo());
     try dir.deleteFile(path.currentIo(), "current");
-    _ = try publish.replaceFile(dir, repo_history.REPO_DB_FILENAME, "not a database", .{});
-    _ = try publish.replaceFile(dir, repo_history.REPO_SIG_FILENAME, "not a signature", .{});
+    _ = try publish.replaceFile(cache.ctx, dir, repo_history.REPO_DB_FILENAME, "not a database", .{});
+    _ = try publish.replaceFile(cache.ctx, dir, repo_history.REPO_SIG_FILENAME, "not a signature", .{});
     if (cache.ensureRepository(&f.keys)) |_| return error.TestUnexpectedResult else |_| {}
     try std.testing.expectEqualStrings(cache.user_dir.?, cache.cache_dir);
 }

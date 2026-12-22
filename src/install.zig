@@ -2646,7 +2646,7 @@ fn installSinglePackageToStore(
 /// Admission boundary, called while holding the store mutation lock.
 fn publishStagedStoreObject(ctx: *Context, staging_dir: []const u8, install_dir: []const u8, content_hash: []const u8) !void {
     // Sync the payload and both parents before reporting successful admission.
-    const outcome = publish.publishDirectory(ctx.allocator, staging_dir, install_dir, .{
+    const outcome = publish.publishDirectory(ctx, staging_dir, install_dir, .{
         .mode = .no_replace,
         .checkpoints = .{ .before = .store_before_admission, .after = .store_after_admission },
     }) catch |err| {
@@ -2965,7 +2965,7 @@ fn preVerifyManifest(
 ) !PreVerifyResult {
     // Partial-extract the newest supported manifest/signature pair and verify
     // it before doing any store operations.
-    var verify_temp_dir = try path.createTempDir("mere-verify");
+    var verify_temp_dir = try path.createTempDir(ctx, "mere-verify");
     defer verify_temp_dir.cleanup();
 
     var verify_path_buf: [std.fs.max_path_bytes]u8 = undefined;

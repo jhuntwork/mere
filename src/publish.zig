@@ -15,7 +15,8 @@
 //! published nothing. Temporary entries are removed on a best-effort basis:
 //! if removing one fails too, or the process terminates mid-publication, it
 //! stays behind. Its name always contains `.mere-tmp-`, and it is never
-//! visible under the final name.
+//! visible under the final name. A removal that fails, and the cause of a
+//! `PublishedNotDurable`, are logged through the context under --verbose.
 //!
 //! A no-replace publication that finds the destination present returns
 //! `.exists`. It still fsyncs the directory under `.durable`, because the
@@ -48,6 +49,7 @@ const std = @import("std");
 const repeat = @import("repeat.zig").repeat;
 const builtin = @import("builtin");
 const linux = std.os.linux;
+const mere = @import("mere.zig");
 const path_mod = @import("path.zig");
 const fault_injection = @import("fault_injection.zig");
 
@@ -135,6 +137,7 @@ pub const FileOptions = struct {
 /// to remove the temporary file on any path that does not publish; it is a
 /// no-op after `publish`.
 pub const StagedFile = struct {
+    ctx: *mere.Context,
     dir: std.Io.Dir,
     file: std.Io.File,
     options: FileOptions,
@@ -188,7 +191,7 @@ pub const StagedFile = struct {
             self.abort();
         }
 
-        return finishPublication(self.dir, outcome, self.options.checkpoints, self.options.guarantee);
+        return finishPublication(self.ctx, self.dir, outcome, self.options.checkpoints, self.options.guarantee);
     }
 
     /// Remove the temporary file. Safe to call more than once.
@@ -199,16 +202,21 @@ pub const StagedFile = struct {
             .open => self.file.close(io),
             .closed => {},
         }
-        self.dir.deleteFile(io, self.tempName()) catch {};
+        self.dir.deleteFile(io, self.tempName()) catch |err| switch (err) {
+            // A no-replace publication renamed it into place.
+            error.FileNotFound => {},
+            else => self.ctx.debug("ignored {s} while removing the temporary file {s}", .{ @errorName(err), self.tempName() }),
+        };
         self.state = .finished;
     }
 };
 
 /// Create a temporary file in `dir` that `StagedFile.publish` will rename
 /// to `name`. `name` must be a single path component.
-pub fn beginFile(dir: std.Io.Dir, name: []const u8, options: FileOptions) Error!StagedFile {
+pub fn beginFile(ctx: *mere.Context, dir: std.Io.Dir, name: []const u8, options: FileOptions) Error!StagedFile {
     try validateName(name);
     var staged = StagedFile{
+        .ctx = ctx,
         .dir = dir,
         .file = undefined,
         .options = options,
@@ -225,8 +233,8 @@ pub fn beginFile(dir: std.Io.Dir, name: []const u8, options: FileOptions) Error!
 }
 
 /// Publish `bytes` as `dir/name`.
-pub fn replaceFile(dir: std.Io.Dir, name: []const u8, bytes: []const u8, options: FileOptions) Error!Outcome {
-    var staged = try beginFile(dir, name, options);
+pub fn replaceFile(ctx: *mere.Context, dir: std.Io.Dir, name: []const u8, bytes: []const u8, options: FileOptions) Error!Outcome {
+    var staged = try beginFile(ctx, dir, name, options);
     defer staged.abort();
     staged.file.writeStreamingAll(path_mod.currentIo(), bytes) catch |err| return mapError(err);
     return staged.publish();
@@ -234,7 +242,7 @@ pub fn replaceFile(dir: std.Io.Dir, name: []const u8, bytes: []const u8, options
 
 /// Publish a copy of the file at `source_path` (absolute) as `dir/name`.
 /// The copy keeps the source's mode unless `options.permissions` is set.
-pub fn copyFile(source_path: []const u8, dir: std.Io.Dir, name: []const u8, options: FileOptions) Error!Outcome {
+pub fn copyFile(ctx: *mere.Context, source_path: []const u8, dir: std.Io.Dir, name: []const u8, options: FileOptions) Error!Outcome {
     const io = path_mod.currentIo();
     const source = std.Io.Dir.openFileAbsolute(io, source_path, .{}) catch |err| return mapError(err);
     var reader: std.Io.File.Reader = .init(source, io, &.{});
@@ -247,7 +255,7 @@ pub fn copyFile(source_path: []const u8, dir: std.Io.Dir, name: []const u8, opti
         effective.permissions = st.permissions;
     }
 
-    var staged = try beginFile(dir, name, effective);
+    var staged = try beginFile(ctx, dir, name, effective);
     defer staged.abort();
 
     var buffer: [4096]u8 = undefined;
@@ -281,7 +289,7 @@ pub const SymlinkOptions = struct {
 
 /// Point `dir/name` at `target`, replacing any existing entry of that name
 /// in one rename. There is never a moment without `name`.
-pub fn replaceSymlink(dir: std.Io.Dir, target: []const u8, name: []const u8, options: SymlinkOptions) Error!void {
+pub fn replaceSymlink(ctx: *mere.Context, dir: std.Io.Dir, target: []const u8, name: []const u8, options: SymlinkOptions) Error!void {
     try validateName(name);
     const io = path_mod.currentIo();
     var temp_buf: [name_max]u8 = undefined;
@@ -289,10 +297,10 @@ pub fn replaceSymlink(dir: std.Io.Dir, target: []const u8, name: []const u8, opt
 
     dir.symLink(io, target, temp, .{}) catch |err| return mapError(err);
     moveTempLink(dir, temp, name, options) catch |err| {
-        dir.deleteFile(io, temp) catch {};
+        ctx.ignore(dir.deleteFile(io, temp), "removing a temporary link that was not published");
         return err;
     };
-    _ = try finishPublication(dir, .published, options.checkpoints, options.guarantee);
+    _ = try finishPublication(ctx, dir, .published, options.checkpoints, options.guarantee);
 }
 
 /// Give the temporary link its owner and rename it into place.
@@ -305,17 +313,17 @@ fn moveTempLink(dir: std.Io.Dir, temp: []const u8, name: []const u8, options: Sy
 /// Create `dir/name` -> `target` unless `name` already exists. symlink(2)
 /// creates the entry atomically, so no temporary name is needed. The
 /// checkpoints fire around the symlink call.
-pub fn createSymlink(dir: std.Io.Dir, target: []const u8, name: []const u8, options: SymlinkOptions) Error!Outcome {
+pub fn createSymlink(ctx: *mere.Context, dir: std.Io.Dir, target: []const u8, name: []const u8, options: SymlinkOptions) Error!Outcome {
     try validateName(name);
     const io = path_mod.currentIo();
 
-    fault_injection.hit(options.checkpoints.before) catch return error.InjectedFailure;
+    try fault_injection.hit(options.checkpoints.before);
     var outcome: Outcome = .published;
     dir.symLink(io, target, name, .{}) catch |err| switch (err) {
         error.PathAlreadyExists => outcome = .exists,
         else => return mapError(err),
     };
-    return finishPublication(dir, outcome, options.checkpoints, options.guarantee);
+    return finishPublication(ctx, dir, outcome, options.checkpoints, options.guarantee);
 }
 
 // ---------------------------------------------------------------------------
@@ -345,7 +353,7 @@ pub const DirectoryOptions = struct {
 /// removed by this function; on `.exists` or an error the caller still owns
 /// it.
 pub fn publishDirectory(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     staged_path: []const u8,
     final_path: []const u8,
     options: DirectoryOptions,
@@ -359,7 +367,7 @@ pub fn publishDirectory(
     try validateName(staged_name);
     try validateName(final_name);
 
-    if (options.guarantee == .durable) try syncTree(allocator, staged_path);
+    if (options.guarantee == .durable) try syncTree(ctx.allocator, staged_path);
 
     const io = path_mod.currentIo();
     var source_dir = path_mod.openExistingDir(staged_parent) catch |err| return mapError(err);
@@ -370,7 +378,7 @@ pub fn publishDirectory(
         path_mod.openExistingDir(final_parent) catch |err| return mapError(err);
     defer if (!same_parent) target_dir.close(io);
 
-    fault_injection.hit(options.checkpoints.before) catch return error.InjectedFailure;
+    try fault_injection.hit(options.checkpoints.before);
 
     var outcome: Outcome = .published;
     switch (options.mode) {
@@ -381,9 +389,9 @@ pub fn publishDirectory(
             return if (err == error.InvalidInput) error.Unsupported else err;
         },
     }
-    outcome = try finishPublication(target_dir, outcome, options.checkpoints, options.guarantee);
+    outcome = try finishPublication(ctx, target_dir, outcome, options.checkpoints, options.guarantee);
     if (outcome == .published and !same_parent and options.guarantee == .durable) {
-        syncDir(source_dir) catch return error.PublishedNotDurable;
+        syncDir(source_dir) catch |err| return notDurable(ctx, err, "syncing the directory it was moved from");
     }
     return outcome;
 }
@@ -397,12 +405,12 @@ pub const RenameOptions = struct {
 /// acting only on the open directory and never following a link. For an
 /// entry that is already durable under its old name: its contents are not
 /// synced again. The rename keeps the entry's owner.
-pub fn renameWithin(dir: std.Io.Dir, old_name: []const u8, new_name: []const u8, options: RenameOptions) Error!Outcome {
+pub fn renameWithin(ctx: *mere.Context, dir: std.Io.Dir, old_name: []const u8, new_name: []const u8, options: RenameOptions) Error!Outcome {
     try validateName(old_name);
     try validateName(new_name);
     try fault_injection.hit(options.checkpoints.before);
     const outcome: Outcome = if (try renameDirNoReplace(dir, old_name, dir, new_name)) .published else .exists;
-    return finishPublication(dir, outcome, options.checkpoints, options.guarantee);
+    return finishPublication(ctx, dir, outcome, options.checkpoints, options.guarantee);
 }
 
 /// Whether `name` is a temporary name this module creates, which only an
@@ -743,15 +751,22 @@ fn renameBetween(old_dir: std.Io.Dir, old_name: []const u8, new_dir: std.Io.Dir,
 /// after checkpoint does not fire, and the directory fsync, which covers an
 /// existing entry whose publisher may have stopped before its own fsync,
 /// fails with an ordinary error.
-fn finishPublication(dir: std.Io.Dir, outcome: Outcome, checkpoints: Checkpoints, guarantee: Guarantee) Error!Outcome {
+fn finishPublication(ctx: *mere.Context, dir: std.Io.Dir, outcome: Outcome, checkpoints: Checkpoints, guarantee: Guarantee) Error!Outcome {
     switch (outcome) {
         .published => {
-            fault_injection.hit(checkpoints.after) catch return error.PublishedNotDurable;
-            if (guarantee == .durable) syncDir(dir) catch return error.PublishedNotDurable;
+            fault_injection.hit(checkpoints.after) catch |err| return notDurable(ctx, err, "finishing the publication");
+            if (guarantee == .durable) syncDir(dir) catch |err| return notDurable(ctx, err, "syncing its directory");
         },
         .exists => if (guarantee == .durable) try syncDir(dir),
     }
     return outcome;
+}
+
+/// The error for a failure after the new state became visible. Callers word
+/// their own message for it, so the cause is shown under --verbose.
+fn notDurable(ctx: *mere.Context, err: Error, comptime what: []const u8) Error {
+    ctx.debug("published, but failed with {s} while " ++ what, .{@errorName(err)});
+    return error.PublishedNotDurable;
 }
 
 fn renameNoReplaceErrno(old_dir: std.Io.Dir, old_z: *const NameZ, new_dir: std.Io.Dir, new_z: *const NameZ) linux.E {
@@ -870,6 +885,10 @@ fn checkInjectedSync(target: SyncTarget) Error!void {
 
 const testing = std.testing;
 
+fn testContext() mere.Context {
+    return mere.Context.init(testing.allocator, "/");
+}
+
 fn testIo() std.Io {
     return path_mod.currentIo();
 }
@@ -913,97 +932,115 @@ fn resetTestFaults() void {
 }
 
 test "replaceFile creates and replaces a file without leaving temporary entries" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    try testing.expectEqual(Outcome.published, try replaceFile(tmp.dir, "data", "one", .{}));
+    try testing.expectEqual(Outcome.published, try replaceFile(&ctx, tmp.dir, "data", "one", .{}));
     try expectFileContent(tmp.dir, "data", "one");
-    try testing.expectEqual(Outcome.published, try replaceFile(tmp.dir, "data", "two", .{ .guarantee = .atomic }));
+    try testing.expectEqual(Outcome.published, try replaceFile(&ctx, tmp.dir, "data", "two", .{ .guarantee = .atomic }));
     try expectFileContent(tmp.dir, "data", "two");
     try expectNoTempEntries(tmp.dir);
 }
 
 test "replaceFile without replace keeps the existing file" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    try testing.expectEqual(Outcome.published, try replaceFile(tmp.dir, "data", "first", .{ .replace = false }));
-    try testing.expectEqual(Outcome.exists, try replaceFile(tmp.dir, "data", "second", .{ .replace = false }));
+    try testing.expectEqual(Outcome.published, try replaceFile(&ctx, tmp.dir, "data", "first", .{ .replace = false }));
+    try testing.expectEqual(Outcome.exists, try replaceFile(&ctx, tmp.dir, "data", "second", .{ .replace = false }));
     try expectFileContent(tmp.dir, "data", "first");
     try expectNoTempEntries(tmp.dir);
 }
 
 test "replaceFile applies requested permissions" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    _ = try replaceFile(tmp.dir, "secret", "x", .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+    _ = try replaceFile(&ctx, tmp.dir, "secret", "x", .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
     const st = try tmp.dir.statFile(testIo(), "secret", .{});
     try testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
 }
 
 test "file publication: fault before rename leaves the destination unchanged" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    _ = try replaceFile(tmp.dir, "data", "old", .{});
+    _ = try replaceFile(&ctx, tmp.dir, "data", "old", .{});
     fault_injection.setForTest(.publish_file_before_rename, .fail);
-    try testing.expectError(error.InjectedFailure, replaceFile(tmp.dir, "data", "new", .{}));
+    try testing.expectError(error.InjectedFailure, replaceFile(&ctx, tmp.dir, "data", "new", .{}));
     try expectFileContent(tmp.dir, "data", "old");
     try expectNoTempEntries(tmp.dir);
 }
 
 test "file publication: fault after rename reports a visible, non-durable publication" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    _ = try replaceFile(tmp.dir, "data", "old", .{});
+    _ = try replaceFile(&ctx, tmp.dir, "data", "old", .{});
     fault_injection.setForTest(.publish_file_after_rename, .fail);
-    try testing.expectError(error.PublishedNotDurable, replaceFile(tmp.dir, "data", "new", .{}));
+    try testing.expectError(error.PublishedNotDurable, replaceFile(&ctx, tmp.dir, "data", "new", .{}));
     try expectFileContent(tmp.dir, "data", "new");
     try expectNoTempEntries(tmp.dir);
 }
 
 test "file publication: file fsync failure publishes nothing" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    _ = try replaceFile(tmp.dir, "data", "old", .{});
+    _ = try replaceFile(&ctx, tmp.dir, "data", "old", .{});
     injected_sync_failure = .file;
-    try testing.expectError(error.FileSystem, replaceFile(tmp.dir, "data", "new", .{}));
+    try testing.expectError(error.FileSystem, replaceFile(&ctx, tmp.dir, "data", "new", .{}));
     try expectFileContent(tmp.dir, "data", "old");
     try expectNoTempEntries(tmp.dir);
 }
 
 test "file publication: directory fsync failure is reported after the rename" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     injected_sync_failure = .directory;
-    try testing.expectError(error.PublishedNotDurable, replaceFile(tmp.dir, "data", "new", .{}));
+    try testing.expectError(error.PublishedNotDurable, replaceFile(&ctx, tmp.dir, "data", "new", .{}));
     try expectFileContent(tmp.dir, "data", "new");
 }
 
 test "file publication: atomic guarantee skips fsync" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     injected_sync_failure = .file;
-    _ = try replaceFile(tmp.dir, "data", "new", .{ .guarantee = .atomic });
+    _ = try replaceFile(&ctx, tmp.dir, "data", "new", .{ .guarantee = .atomic });
     injected_sync_failure = .directory;
-    _ = try replaceFile(tmp.dir, "data", "newer", .{ .guarantee = .atomic });
+    _ = try replaceFile(&ctx, tmp.dir, "data", "newer", .{ .guarantee = .atomic });
     try expectFileContent(tmp.dir, "data", "newer");
 }
 
 test "file publication: caller checkpoints replace the generic pair" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1011,18 +1048,20 @@ test "file publication: caller checkpoints replace the generic pair" {
     const custom: Checkpoints = .{ .before = .boot_before_staging, .after = .boot_after_staging };
     fault_injection.setForTest(.publish_file_before_rename, .fail);
     // The generic checkpoint is not consulted when the caller supplies its own.
-    _ = try replaceFile(tmp.dir, "data", "one", .{ .checkpoints = custom });
+    _ = try replaceFile(&ctx, tmp.dir, "data", "one", .{ .checkpoints = custom });
     fault_injection.setForTest(.boot_before_staging, .fail);
-    try testing.expectError(error.InjectedFailure, replaceFile(tmp.dir, "data", "two", .{ .checkpoints = custom }));
+    try testing.expectError(error.InjectedFailure, replaceFile(&ctx, tmp.dir, "data", "two", .{ .checkpoints = custom }));
     try expectFileContent(tmp.dir, "data", "one");
 }
 
 test "beginFile abort removes the temporary file and is idempotent" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    var staged = try beginFile(tmp.dir, "data", .{});
+    var staged = try beginFile(&ctx, tmp.dir, "data", .{});
     try staged.file.writeStreamingAll(testIo(), "partial");
     staged.abort();
     staged.abort();
@@ -1031,24 +1070,30 @@ test "beginFile abort removes the temporary file and is idempotent" {
 }
 
 test "beginFile rejects names that are not a single component" {
+    var ctx = testContext();
+    defer ctx.deinit();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     for ([_][]const u8{ "", ".", "..", "a/b" }) |bad| {
-        try testing.expectError(error.InvalidInput, beginFile(tmp.dir, bad, .{}));
+        try testing.expectError(error.InvalidInput, beginFile(&ctx, tmp.dir, bad, .{}));
     }
 }
 
 test "temporary names stay within NAME_MAX for long destination names" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     const long_name = repeat("n", name_max);
-    _ = try replaceFile(tmp.dir, long_name, "x", .{});
+    _ = try replaceFile(&ctx, tmp.dir, long_name, "x", .{});
     try expectFileContent(tmp.dir, long_name, "x");
 }
 
 test "copyFile publishes a copy that keeps the source mode" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1063,76 +1108,86 @@ test "copyFile publishes a copy that keeps the source mode" {
     const source_path = try std.fs.path.join(testing.allocator, &.{ base, "source" });
     defer testing.allocator.free(source_path);
 
-    try testing.expectEqual(Outcome.published, try copyFile(source_path, tmp.dir, "copy", .{}));
+    try testing.expectEqual(Outcome.published, try copyFile(&ctx, source_path, tmp.dir, "copy", .{}));
     try expectFileContent(tmp.dir, "copy", "payload");
     const st = try tmp.dir.statFile(testIo(), "copy", .{});
     try testing.expectEqual(@as(std.posix.mode_t, 0o640), st.permissions.toMode() & 0o777);
-    try testing.expectEqual(Outcome.exists, try copyFile(source_path, tmp.dir, "copy", .{ .replace = false }));
+    try testing.expectEqual(Outcome.exists, try copyFile(&ctx, source_path, tmp.dir, "copy", .{ .replace = false }));
     try expectNoTempEntries(tmp.dir);
 }
 
 test "replaceSymlink creates and repoints a symlink" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    try replaceSymlink(tmp.dir, "gen-1", "current", .{});
+    try replaceSymlink(&ctx, tmp.dir, "gen-1", "current", .{});
     try expectLinkTarget(tmp.dir, "current", "gen-1");
-    try replaceSymlink(tmp.dir, "gen-2", "current", .{});
+    try replaceSymlink(&ctx, tmp.dir, "gen-2", "current", .{});
     try expectLinkTarget(tmp.dir, "current", "gen-2");
     try expectNoTempEntries(tmp.dir);
 }
 
 test "symlink publication: fault before rename keeps the old target" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    try replaceSymlink(tmp.dir, "gen-1", "current", .{});
+    try replaceSymlink(&ctx, tmp.dir, "gen-1", "current", .{});
     fault_injection.setForTest(.publish_symlink_before_rename, .fail);
-    try testing.expectError(error.InjectedFailure, replaceSymlink(tmp.dir, "gen-2", "current", .{}));
+    try testing.expectError(error.InjectedFailure, replaceSymlink(&ctx, tmp.dir, "gen-2", "current", .{}));
     try expectLinkTarget(tmp.dir, "current", "gen-1");
     try expectNoTempEntries(tmp.dir);
 }
 
 test "symlink publication: fault after rename reports the new target as visible" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    try replaceSymlink(tmp.dir, "gen-1", "current", .{});
+    try replaceSymlink(&ctx, tmp.dir, "gen-1", "current", .{});
     fault_injection.setForTest(.publish_symlink_after_rename, .fail);
-    try testing.expectError(error.PublishedNotDurable, replaceSymlink(tmp.dir, "gen-2", "current", .{}));
+    try testing.expectError(error.PublishedNotDurable, replaceSymlink(&ctx, tmp.dir, "gen-2", "current", .{}));
     try expectLinkTarget(tmp.dir, "current", "gen-2");
     try expectNoTempEntries(tmp.dir);
 }
 
 test "symlink publication: directory fsync failure is reported after the rename" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     injected_sync_failure = .directory;
-    try testing.expectError(error.PublishedNotDurable, replaceSymlink(tmp.dir, "gen-1", "current", .{}));
+    try testing.expectError(error.PublishedNotDurable, replaceSymlink(&ctx, tmp.dir, "gen-1", "current", .{}));
     try expectLinkTarget(tmp.dir, "current", "gen-1");
 }
 
 test "createSymlink keeps an existing entry" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
-    try testing.expectEqual(Outcome.published, try createSymlink(tmp.dir, "/store/a", "pin", .{}));
-    try testing.expectEqual(Outcome.exists, try createSymlink(tmp.dir, "/store/b", "pin", .{}));
+    try testing.expectEqual(Outcome.published, try createSymlink(&ctx, tmp.dir, "/store/a", "pin", .{}));
+    try testing.expectEqual(Outcome.exists, try createSymlink(&ctx, tmp.dir, "/store/b", "pin", .{}));
     try expectLinkTarget(tmp.dir, "pin", "/store/a");
 
     fault_injection.setForTest(.publish_symlink_before_rename, .fail);
-    try testing.expectError(error.InjectedFailure, createSymlink(tmp.dir, "/store/c", "other", .{}));
+    try testing.expectError(error.InjectedFailure, createSymlink(&ctx, tmp.dir, "/store/c", "other", .{}));
     var link_buf: [64]u8 = undefined;
     try testing.expectError(error.FileNotFound, tmp.dir.readLink(testIo(), "other", &link_buf));
 }
 
-fn makeStagedTree(base: []const u8, name: []const u8, marker: []const u8) ![]u8 {
+fn makeStagedTree(ctx: *mere.Context, base: []const u8, name: []const u8, marker: []const u8) ![]u8 {
     const staged = try std.fs.path.join(testing.allocator, &.{ base, name });
     errdefer testing.allocator.free(staged);
     const nested = try std.fs.path.join(testing.allocator, &.{ staged, "sub" });
@@ -1140,7 +1195,7 @@ fn makeStagedTree(base: []const u8, name: []const u8, marker: []const u8) ![]u8 
     try path_mod.ensureDirExists(nested);
     var dir = try std.Io.Dir.openDirAbsolute(testIo(), nested, .{});
     defer dir.close(testIo());
-    _ = try replaceFile(dir, "marker", marker, .{ .guarantee = .atomic });
+    _ = try replaceFile(ctx, dir, "marker", marker, .{ .guarantee = .atomic });
     return staged;
 }
 
@@ -1153,117 +1208,133 @@ fn expectTreeMarker(dir_path: []const u8, expected: []const u8) !void {
 }
 
 test "publishDirectory publishes a staged tree once" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = try tmpPath(&tmp, &buf);
 
-    const staged = try makeStagedTree(base, ".stage-1", "first");
+    const staged = try makeStagedTree(&ctx, base, ".stage-1", "first");
     defer testing.allocator.free(staged);
     const final = try std.fs.path.join(testing.allocator, &.{ base, "final" });
     defer testing.allocator.free(final);
 
-    try testing.expectEqual(Outcome.published, try publishDirectory(testing.allocator, staged, final, .{}));
+    try testing.expectEqual(Outcome.published, try publishDirectory(&ctx, staged, final, .{}));
     try expectTreeMarker(final, "first");
 
-    const second = try makeStagedTree(base, ".stage-2", "second");
+    const second = try makeStagedTree(&ctx, base, ".stage-2", "second");
     defer testing.allocator.free(second);
-    try testing.expectEqual(Outcome.exists, try publishDirectory(testing.allocator, second, final, .{}));
+    try testing.expectEqual(Outcome.exists, try publishDirectory(&ctx, second, final, .{}));
     try expectTreeMarker(final, "first");
     // The caller still owns the staged tree after `.exists`.
     try expectTreeMarker(second, "second");
 }
 
 test "publishDirectory exchange swaps the staged and live trees" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = try tmpPath(&tmp, &buf);
 
-    const live = try makeStagedTree(base, "root", "old");
+    const live = try makeStagedTree(&ctx, base, "root", "old");
     defer testing.allocator.free(live);
-    const staged = try makeStagedTree(base, ".root-new", "new");
+    const staged = try makeStagedTree(&ctx, base, ".root-new", "new");
     defer testing.allocator.free(staged);
 
-    try testing.expectEqual(Outcome.published, try publishDirectory(testing.allocator, staged, live, .{ .mode = .exchange }));
+    try testing.expectEqual(Outcome.published, try publishDirectory(&ctx, staged, live, .{ .mode = .exchange }));
     try expectTreeMarker(live, "new");
     try expectTreeMarker(staged, "old");
 }
 
 test "symlink publication gives the link an owner through its own descriptor" {
+    var ctx = testContext();
+    defer ctx.deinit();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     // Only root can give a link away; any process can name itself.
     const owner: Owner = .{ .uid = linux.geteuid(), .gid = linux.getegid() };
-    try replaceSymlink(tmp.dir, "gen-1", "current", .{ .owner = owner });
+    try replaceSymlink(&ctx, tmp.dir, "gen-1", "current", .{ .owner = owner });
     try expectLinkTarget(tmp.dir, "current", "gen-1");
     try expectNoTempEntries(tmp.dir);
 }
 
 test "directory publication: fault before rename publishes nothing" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = try tmpPath(&tmp, &buf);
 
-    const staged = try makeStagedTree(base, ".stage", "new");
+    const staged = try makeStagedTree(&ctx, base, ".stage", "new");
     defer testing.allocator.free(staged);
     const final = try std.fs.path.join(testing.allocator, &.{ base, "final" });
     defer testing.allocator.free(final);
 
     fault_injection.setForTest(.publish_directory_before_rename, .fail);
-    try testing.expectError(error.InjectedFailure, publishDirectory(testing.allocator, staged, final, .{}));
+    try testing.expectError(error.InjectedFailure, publishDirectory(&ctx, staged, final, .{}));
     try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(testIo(), final, .{}));
     try expectTreeMarker(staged, "new");
 }
 
 test "directory publication: fault after rename reports the tree as visible" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = try tmpPath(&tmp, &buf);
 
-    const staged = try makeStagedTree(base, ".stage", "new");
+    const staged = try makeStagedTree(&ctx, base, ".stage", "new");
     defer testing.allocator.free(staged);
     const final = try std.fs.path.join(testing.allocator, &.{ base, "final" });
     defer testing.allocator.free(final);
 
     fault_injection.setForTest(.publish_directory_after_rename, .fail);
-    try testing.expectError(error.PublishedNotDurable, publishDirectory(testing.allocator, staged, final, .{}));
+    try testing.expectError(error.PublishedNotDurable, publishDirectory(&ctx, staged, final, .{}));
     try expectTreeMarker(final, "new");
 }
 
 test "directory publication: tree fsync failure publishes nothing" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = try tmpPath(&tmp, &buf);
 
-    const staged = try makeStagedTree(base, ".stage", "new");
+    const staged = try makeStagedTree(&ctx, base, ".stage", "new");
     defer testing.allocator.free(staged);
     const final = try std.fs.path.join(testing.allocator, &.{ base, "final" });
     defer testing.allocator.free(final);
 
     injected_sync_failure = .tree;
-    try testing.expectError(error.FileSystem, publishDirectory(testing.allocator, staged, final, .{}));
+    try testing.expectError(error.FileSystem, publishDirectory(&ctx, staged, final, .{}));
     try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(testIo(), final, .{}));
 
     injected_sync_failure = .directory;
-    try testing.expectError(error.PublishedNotDurable, publishDirectory(testing.allocator, staged, final, .{}));
+    try testing.expectError(error.PublishedNotDurable, publishDirectory(&ctx, staged, final, .{}));
     try expectTreeMarker(final, "new");
 }
 
 test "publishDirectory requires absolute paths" {
-    try testing.expectError(error.InvalidInput, publishDirectory(testing.allocator, "rel/a", "rel/b", .{}));
-    try testing.expectError(error.InvalidInput, publishDirectory(testing.allocator, "/x/a", "rel/b", .{}));
+    var ctx = testContext();
+    defer ctx.deinit();
+    try testing.expectError(error.InvalidInput, publishDirectory(&ctx, "rel/a", "rel/b", .{}));
+    try testing.expectError(error.InvalidInput, publishDirectory(&ctx, "/x/a", "rel/b", .{}));
 }
 
 test "publishDirectory publishes across parent directories and syncs both" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1273,46 +1344,48 @@ test "publishDirectory publishes across parent directories and syncs both" {
     const incoming = try std.fs.path.join(testing.allocator, &.{ base, ".incoming" });
     defer testing.allocator.free(incoming);
     try path_mod.ensureDirExists(incoming);
-    const staged = try makeStagedTree(incoming, "abc123", "new");
+    const staged = try makeStagedTree(&ctx, incoming, "abc123", "new");
     defer testing.allocator.free(staged);
     const final = try std.fs.path.join(testing.allocator, &.{ base, "object" });
     defer testing.allocator.free(final);
 
-    try testing.expectEqual(Outcome.published, try publishDirectory(testing.allocator, staged, final, .{}));
+    try testing.expectEqual(Outcome.published, try publishDirectory(&ctx, staged, final, .{}));
     try expectTreeMarker(final, "new");
     try testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(testIo(), staged, .{}));
 
     // A failed parent fsync after a cross-directory rename is reported as a
     // visible, non-durable publication.
-    const second = try makeStagedTree(incoming, "def456", "second");
+    const second = try makeStagedTree(&ctx, incoming, "def456", "second");
     defer testing.allocator.free(second);
     const second_final = try std.fs.path.join(testing.allocator, &.{ base, "object-2" });
     defer testing.allocator.free(second_final);
     injected_sync_failure = .directory;
-    try testing.expectError(error.PublishedNotDurable, publishDirectory(testing.allocator, second, second_final, .{}));
+    try testing.expectError(error.PublishedNotDurable, publishDirectory(&ctx, second, second_final, .{}));
     try expectTreeMarker(second_final, "second");
 
     // Fail the source-parent syncDir specifically, after the destination
     // parent succeeds. Tree syncing uses its own direct fsync path.
-    const source_fail = try makeStagedTree(incoming, "source-fail", "source-fail");
+    const source_fail = try makeStagedTree(&ctx, incoming, "source-fail", "source-fail");
     defer testing.allocator.free(source_fail);
     const source_final = try std.fs.path.join(testing.allocator, &.{ base, "source-final" });
     defer testing.allocator.free(source_final);
     injected_sync_failure = .directory;
     injected_sync_skip = 1;
-    try testing.expectError(error.PublishedNotDurable, publishDirectory(testing.allocator, source_fail, source_final, .{}));
+    try testing.expectError(error.PublishedNotDurable, publishDirectory(&ctx, source_fail, source_final, .{}));
     try expectTreeMarker(source_final, "source-fail");
     try testing.expectEqual(@as(?SyncTarget, null), injected_sync_failure);
 
     // An existing destination in another parent is left alone.
-    const third = try makeStagedTree(incoming, "ghi789", "third");
+    const third = try makeStagedTree(&ctx, incoming, "ghi789", "third");
     defer testing.allocator.free(third);
-    try testing.expectEqual(Outcome.exists, try publishDirectory(testing.allocator, third, final, .{}));
+    try testing.expectEqual(Outcome.exists, try publishDirectory(&ctx, third, final, .{}));
     try expectTreeMarker(final, "new");
     try expectTreeMarker(third, "third");
 }
 
 test "openParent splits an absolute path" {
+    var ctx = testContext();
+    defer ctx.deinit();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1323,7 +1396,7 @@ test "openParent splits an absolute path" {
     var parent = try openParent(target);
     defer parent.close();
     try testing.expectEqualStrings("manifest", parent.name);
-    _ = try replaceFile(parent.dir, parent.name, "m", .{});
+    _ = try replaceFile(&ctx, parent.dir, parent.name, "m", .{});
     try expectFileContent(tmp.dir, "manifest", "m");
     try testing.expectError(error.InvalidInput, openParent("relative/manifest"));
 }
@@ -1495,6 +1568,8 @@ test "syncTree fails for a nonexistent directory" {
 }
 
 test "no-replace .exists skips the after checkpoint and reports a failed fsync as an ordinary error" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1502,108 +1577,116 @@ test "no-replace .exists skips the after checkpoint and reports a failed fsync a
     const base = try tmpPath(&tmp, &buf);
 
     // File.
-    _ = try replaceFile(tmp.dir, "data", "first", .{ .replace = false });
+    _ = try replaceFile(&ctx, tmp.dir, "data", "first", .{ .replace = false });
     fault_injection.setForTest(.publish_file_after_rename, .fail);
-    try testing.expectEqual(Outcome.exists, try replaceFile(tmp.dir, "data", "second", .{ .replace = false }));
+    try testing.expectEqual(Outcome.exists, try replaceFile(&ctx, tmp.dir, "data", "second", .{ .replace = false }));
     // The checkpoint was not consumed by the call above.
     try testing.expectError(error.InjectedFailure, fault_injection.hit(.publish_file_after_rename));
     injected_sync_failure = .directory;
-    try testing.expectError(error.FileSystem, replaceFile(tmp.dir, "data", "third", .{ .replace = false }));
+    try testing.expectError(error.FileSystem, replaceFile(&ctx, tmp.dir, "data", "third", .{ .replace = false }));
     try expectFileContent(tmp.dir, "data", "first");
 
     // Symlink.
-    _ = try createSymlink(tmp.dir, "/store/a", "pin", .{});
+    _ = try createSymlink(&ctx, tmp.dir, "/store/a", "pin", .{});
     fault_injection.setForTest(.publish_symlink_after_rename, .fail);
-    try testing.expectEqual(Outcome.exists, try createSymlink(tmp.dir, "/store/b", "pin", .{}));
+    try testing.expectEqual(Outcome.exists, try createSymlink(&ctx, tmp.dir, "/store/b", "pin", .{}));
     try testing.expectError(error.InjectedFailure, fault_injection.hit(.publish_symlink_after_rename));
     injected_sync_failure = .directory;
-    try testing.expectError(error.FileSystem, createSymlink(tmp.dir, "/store/b", "pin", .{}));
+    try testing.expectError(error.FileSystem, createSymlink(&ctx, tmp.dir, "/store/b", "pin", .{}));
     try expectLinkTarget(tmp.dir, "pin", "/store/a");
 
     // Directory.
-    const final = try makeStagedTree(base, "final", "first");
+    const final = try makeStagedTree(&ctx, base, "final", "first");
     defer testing.allocator.free(final);
-    const staged = try makeStagedTree(base, ".stage", "second");
+    const staged = try makeStagedTree(&ctx, base, ".stage", "second");
     defer testing.allocator.free(staged);
     fault_injection.setForTest(.publish_directory_after_rename, .fail);
-    try testing.expectEqual(Outcome.exists, try publishDirectory(testing.allocator, staged, final, .{}));
+    try testing.expectEqual(Outcome.exists, try publishDirectory(&ctx, staged, final, .{}));
     try testing.expectError(error.InjectedFailure, fault_injection.hit(.publish_directory_after_rename));
     injected_sync_failure = .directory;
-    try testing.expectError(error.FileSystem, publishDirectory(testing.allocator, staged, final, .{}));
+    try testing.expectError(error.FileSystem, publishDirectory(&ctx, staged, final, .{}));
     try expectTreeMarker(final, "first");
     try expectNoTempEntries(tmp.dir);
 }
 
 test "createSymlink: faults and fsync failures after the symlink report it as visible" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     fault_injection.setForTest(.publish_symlink_after_rename, .fail);
-    try testing.expectError(error.PublishedNotDurable, createSymlink(tmp.dir, "/store/a", "pin-a", .{}));
+    try testing.expectError(error.PublishedNotDurable, createSymlink(&ctx, tmp.dir, "/store/a", "pin-a", .{}));
     try expectLinkTarget(tmp.dir, "pin-a", "/store/a");
 
     injected_sync_failure = .directory;
-    try testing.expectError(error.PublishedNotDurable, createSymlink(tmp.dir, "/store/b", "pin-b", .{}));
+    try testing.expectError(error.PublishedNotDurable, createSymlink(&ctx, tmp.dir, "/store/b", "pin-b", .{}));
     try expectLinkTarget(tmp.dir, "pin-b", "/store/b");
 }
 
 test "exchange publication: faults, sync failures and a missing target" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = try tmpPath(&tmp, &buf);
 
-    const live = try makeStagedTree(base, "root", "old");
+    const live = try makeStagedTree(&ctx, base, "root", "old");
     defer testing.allocator.free(live);
-    const staged = try makeStagedTree(base, ".root-new", "new");
+    const staged = try makeStagedTree(&ctx, base, ".root-new", "new");
     defer testing.allocator.free(staged);
     const exchange: DirectoryOptions = .{ .mode = .exchange };
 
     // Before the exchange: nothing changes.
     fault_injection.setForTest(.publish_directory_before_rename, .fail);
-    try testing.expectError(error.InjectedFailure, publishDirectory(testing.allocator, staged, live, exchange));
+    try testing.expectError(error.InjectedFailure, publishDirectory(&ctx, staged, live, exchange));
     try expectTreeMarker(live, "old");
     try expectTreeMarker(staged, "new");
 
     // A failed tree sync: nothing changes.
     injected_sync_failure = .tree;
-    try testing.expectError(error.FileSystem, publishDirectory(testing.allocator, staged, live, exchange));
+    try testing.expectError(error.FileSystem, publishDirectory(&ctx, staged, live, exchange));
     try expectTreeMarker(live, "old");
 
     // After the exchange: the new tree is live.
     fault_injection.setForTest(.publish_directory_after_rename, .fail);
-    try testing.expectError(error.PublishedNotDurable, publishDirectory(testing.allocator, staged, live, exchange));
+    try testing.expectError(error.PublishedNotDurable, publishDirectory(&ctx, staged, live, exchange));
     try expectTreeMarker(live, "new");
     try expectTreeMarker(staged, "old");
 
     // A failed parent fsync after exchanging back: the exchange is visible.
     injected_sync_failure = .directory;
-    try testing.expectError(error.PublishedNotDurable, publishDirectory(testing.allocator, staged, live, exchange));
+    try testing.expectError(error.PublishedNotDurable, publishDirectory(&ctx, staged, live, exchange));
     try expectTreeMarker(live, "old");
     try expectTreeMarker(staged, "new");
 
     // Exchange requires an existing target.
     const missing = try std.fs.path.join(testing.allocator, &.{ base, "missing" });
     defer testing.allocator.free(missing);
-    try testing.expectError(error.FileNotFound, publishDirectory(testing.allocator, staged, missing, exchange));
+    try testing.expectError(error.FileNotFound, publishDirectory(&ctx, staged, missing, exchange));
     try expectTreeMarker(staged, "new");
 }
 
 test "file no-replace falls back to link(2) without RENAME_NOREPLACE" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
 
     noreplace_unsupported_for_test = true;
-    try testing.expectEqual(Outcome.published, try replaceFile(tmp.dir, "data", "first", .{ .replace = false }));
-    try testing.expectEqual(Outcome.exists, try replaceFile(tmp.dir, "data", "second", .{ .replace = false }));
+    try testing.expectEqual(Outcome.published, try replaceFile(&ctx, tmp.dir, "data", "first", .{ .replace = false }));
+    try testing.expectEqual(Outcome.exists, try replaceFile(&ctx, tmp.dir, "data", "second", .{ .replace = false }));
     try expectFileContent(tmp.dir, "data", "first");
     try expectNoTempEntries(tmp.dir);
 }
 
 test "directory no-replace fallback refuses any existing destination, including an empty one" {
+    var ctx = testContext();
+    defer ctx.deinit();
     defer resetTestFaults();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1611,21 +1694,58 @@ test "directory no-replace fallback refuses any existing destination, including 
     const base = try tmpPath(&tmp, &buf);
 
     noreplace_unsupported_for_test = true;
-    const staged = try makeStagedTree(base, ".stage", "new");
+    const staged = try makeStagedTree(&ctx, base, ".stage", "new");
     defer testing.allocator.free(staged);
 
     const empty = try std.fs.path.join(testing.allocator, &.{ base, "empty" });
     defer testing.allocator.free(empty);
     try path_mod.ensureDirExists(empty);
-    try testing.expectEqual(Outcome.exists, try publishDirectory(testing.allocator, staged, empty, .{}));
+    try testing.expectEqual(Outcome.exists, try publishDirectory(&ctx, staged, empty, .{}));
 
-    const full = try makeStagedTree(base, "full", "old");
+    const full = try makeStagedTree(&ctx, base, "full", "old");
     defer testing.allocator.free(full);
-    try testing.expectEqual(Outcome.exists, try publishDirectory(testing.allocator, staged, full, .{}));
+    try testing.expectEqual(Outcome.exists, try publishDirectory(&ctx, staged, full, .{}));
     try expectTreeMarker(full, "old");
 
     const final = try std.fs.path.join(testing.allocator, &.{ base, "final" });
     defer testing.allocator.free(final);
-    try testing.expectEqual(Outcome.published, try publishDirectory(testing.allocator, staged, final, .{}));
+    try testing.expectEqual(Outcome.published, try publishDirectory(&ctx, staged, final, .{}));
     try expectTreeMarker(final, "new");
+}
+
+test "the cause of a non-durable publication is logged under --verbose" {
+    defer resetTestFaults();
+    var ctx = testContext();
+    defer ctx.deinit();
+    ctx.verbose = true;
+    var probe: @import("test_helpers.zig").LogProbe = .{ .needle = "failed with FileSystem while syncing its directory" };
+    ctx.setEmitter(&probe.emitter);
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    injected_sync_failure = .directory;
+    try testing.expectError(error.PublishedNotDurable, replaceFile(&ctx, tmp.dir, "data", "new", .{}));
+    try testing.expectEqual(@as(usize, 1), probe.seen);
+}
+
+test "a temporary file that cannot be removed is logged, one already renamed is not" {
+    if (linux.geteuid() == 0) return error.SkipZigTest;
+    defer resetTestFaults();
+    var ctx = testContext();
+    defer ctx.deinit();
+    ctx.verbose = true;
+    var probe: @import("test_helpers.zig").LogProbe = .{ .needle = "while removing the temporary file" };
+    ctx.setEmitter(&probe.emitter);
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // The no-replace rename consumes the temporary name before `abort` runs.
+    _ = try replaceFile(&ctx, tmp.dir, "data", "one", .{ .replace = false });
+    try testing.expectEqual(@as(usize, 0), probe.seen);
+
+    var staged = try beginFile(&ctx, tmp.dir, "other", .{});
+    try tmp.dir.setPermissions(testIo(), .fromMode(0o555));
+    staged.abort();
+    try tmp.dir.setPermissions(testIo(), .fromMode(0o755));
+    try testing.expectEqual(@as(usize, 1), probe.seen);
 }

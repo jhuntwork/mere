@@ -12,6 +12,8 @@ pub const PathError = Std.OutOfMemory || Std.FileSystem || Std.PermissionDenied 
 var runtime_io: ?std.Io = null;
 
 pub const TempDir = struct {
+    /// Must outlive this directory; `cleanup` reports through it.
+    ctx: *mere.Context,
     dir: std.Io.Dir,
     parent_dir: std.Io.Dir,
     sub_path: []const u8,
@@ -19,7 +21,7 @@ pub const TempDir = struct {
     pub fn cleanup(self: *TempDir) void {
         const io = currentIo();
         self.dir.close(io);
-        self.parent_dir.deleteTree(io, self.sub_path) catch {};
+        self.ctx.ignore(self.parent_dir.deleteTree(io, self.sub_path), "removing a temporary directory");
         self.parent_dir.close(io);
         std.heap.page_allocator.free(self.sub_path);
         self.* = undefined;
@@ -38,8 +40,8 @@ pub fn setRuntimeIo(io: std.Io) void {
     runtime_io = io;
 }
 
-pub fn createTempDir(prefix: []const u8) !TempDir {
-    return createTempDirWithPermissions(prefix, .default_dir);
+pub fn createTempDir(ctx: *mere.Context, prefix: []const u8) !TempDir {
+    return createTempDirWithPermissions(ctx, prefix, .default_dir);
 }
 
 fn privateTempParentIsSafe(owner: u32, mode: u32, euid: u32) bool {
@@ -51,7 +53,7 @@ fn privateTempParentIsSafe(owner: u32, mode: u32, euid: u32) bool {
 
 /// Create a private staging directory under /tmp. When /tmp is writable by
 /// other users, require the sticky bit so they cannot rename this directory.
-pub fn createPrivateTempDir(prefix: []const u8) !TempDir {
+pub fn createPrivateTempDir(ctx: *mere.Context, prefix: []const u8) !TempDir {
     const linux = std.os.linux;
     const tmp_path = try std.heap.c_allocator.dupeSentinel(u8, "/tmp", 0);
     defer std.heap.c_allocator.free(tmp_path);
@@ -65,10 +67,10 @@ pub fn createPrivateTempDir(prefix: []const u8) !TempDir {
     if (statx.mode & linux.S.IFMT != linux.S.IFDIR) return error.NotDir;
     const mode: u32 = @as(u32, statx.mode) & 0o7777;
     if (!privateTempParentIsSafe(statx.uid, mode, linux.geteuid())) return error.PermissionDenied;
-    return createTempDirWithPermissions(prefix, .fromMode(0o700));
+    return createTempDirWithPermissions(ctx, prefix, .fromMode(0o700));
 }
 
-fn createTempDirWithPermissions(prefix: []const u8, permissions: std.Io.File.Permissions) !TempDir {
+fn createTempDirWithPermissions(ctx: *mere.Context, prefix: []const u8, permissions: std.Io.File.Permissions) !TempDir {
     const io = currentIo();
     var random_bytes: [TempDir.random_bytes_count]u8 = undefined;
     io.random(&random_bytes);
@@ -84,7 +86,7 @@ fn createTempDirWithPermissions(prefix: []const u8, permissions: std.Io.File.Per
     errdefer parent_dir.close(io);
 
     try parent_dir.createDir(io, dir_name, permissions);
-    errdefer parent_dir.deleteTree(io, dir_name) catch {};
+    errdefer ctx.ignore(parent_dir.deleteTree(io, dir_name), "removing a temporary directory that failed to set up");
 
     var dir = try parent_dir.openDir(io, dir_name, .{ .iterate = true });
     errdefer dir.close(io);
@@ -92,6 +94,7 @@ fn createTempDirWithPermissions(prefix: []const u8, permissions: std.Io.File.Per
     const sub_path_copy = try std.heap.page_allocator.dupe(u8, dir_name);
 
     return TempDir{
+        .ctx = ctx,
         .dir = dir,
         .parent_dir = parent_dir,
         .sub_path = sub_path_copy,
@@ -346,7 +349,9 @@ test "ensureResolvedPathWithin rejects sibling-prefix escape" {
 }
 
 test "createTempDir generates separator-safe sub_path" {
-    var td = try createTempDir("mere-test");
+    var ctx = mere.Context.init(std.testing.allocator, "/");
+    defer ctx.deinit();
+    var td = try createTempDir(&ctx, "mere-test");
     defer td.cleanup();
 
     try std.testing.expect(std.mem.startsWith(u8, td.sub_path, "mere-test_"));
@@ -362,12 +367,37 @@ test "private staging parent requires a trusted owner or sticky shared-writable 
 }
 
 test "createPrivateTempDir creates an owner-only staging directory" {
-    var td = try createPrivateTempDir("mere-private-test");
+    var ctx = mere.Context.init(std.testing.allocator, "/");
+    defer ctx.deinit();
+    var td = try createPrivateTempDir(&ctx, "mere-private-test");
     defer td.cleanup();
 
     const stat = try td.dir.statFile(currentIo(), ".", .{ .follow_symlinks = false });
     const mode = stat.permissions.toMode() & 0o777;
     try std.testing.expectEqual(@as(u32, 0), mode & 0o077);
+}
+
+test "a temporary directory that cannot be removed is logged under --verbose" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    const io = currentIo();
+    var ctx = mere.Context.init(std.testing.allocator, "/");
+    defer ctx.deinit();
+    ctx.verbose = true;
+    var probe: @import("test_helpers.zig").LogProbe = .{ .needle = "while removing a temporary directory" };
+    ctx.setEmitter(&probe.emitter);
+
+    var td = try createTempDir(&ctx, "mere-test");
+    var path_buf: [128]u8 = undefined;
+    const td_path = try std.mem.print(&path_buf, "/tmp/{s}", .{td.sub_path});
+    try td.dir.createDirPath(io, "locked/child");
+    var locked = try td.dir.openDir(io, "locked", .{ .iterate = true });
+    defer locked.close(io);
+    try locked.setPermissions(io, .fromMode(0o555));
+
+    td.cleanup();
+    try locked.setPermissions(io, .fromMode(0o755));
+    try deleteTreeAbsolute(td_path);
+    try std.testing.expectEqual(@as(usize, 1), probe.seen);
 }
 
 test "Make an absolute path with leading dirs" {

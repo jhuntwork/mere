@@ -1272,10 +1272,10 @@ fn mapPublicationError(err: publish.Error) GenerationError {
     };
 }
 
-fn writeMetadataFileAtomically(destination: []const u8, content: []const u8) GenerationError!void {
+fn writeMetadataFileAtomically(ctx: *mere.Context, destination: []const u8, content: []const u8) GenerationError!void {
     var parent = publish.openParent(destination) catch |err| return mapPublicationError(err);
     defer parent.close();
-    _ = publish.replaceFile(parent.dir, parent.name, content, .{ .guarantee = .durable }) catch |err| return mapPublicationError(err);
+    _ = publish.replaceFile(ctx, parent.dir, parent.name, content, .{ .guarantee = .durable }) catch |err| return mapPublicationError(err);
 }
 
 test "readManifestAt refuses a link, FIFO, socket or oversized file without following or blocking" {
@@ -1316,28 +1316,30 @@ test "readManifestAt refuses a link, FIFO, socket or oversized file without foll
 test "generation metadata publication failures preserve visibility and map sync errors" {
     const faults = @import("fault_injection.zig");
     defer faults.clearForTest();
+    var ctx = mere.Context.init(std.testing.allocator, "/");
+    defer ctx.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const len = try tmp.dir.realPath(path_mod.currentIo(), &buffer);
     const destination = try std.fs.path.join(std.testing.allocator, &.{ buffer[0..len], "metadata" });
     defer std.testing.allocator.free(destination);
-    try writeMetadataFileAtomically(destination, "old");
+    try writeMetadataFileAtomically(&ctx, destination, "old");
 
     faults.setForTest(.publish_file_before_rename, .fail);
-    try std.testing.expectError(GenerationError.FileSystem, writeMetadataFileAtomically(destination, "before"));
+    try std.testing.expectError(GenerationError.FileSystem, writeMetadataFileAtomically(&ctx, destination, "before"));
     const old = try tmp.dir.readFileAlloc(path_mod.currentIo(), "metadata", std.testing.allocator, .limited(32));
     defer std.testing.allocator.free(old);
     try std.testing.expectEqualStrings("old", old);
 
     faults.setForTest(.publish_file_after_rename, .fail);
-    try std.testing.expectError(GenerationError.FileSystem, writeMetadataFileAtomically(destination, "after"));
+    try std.testing.expectError(GenerationError.FileSystem, writeMetadataFileAtomically(&ctx, destination, "after"));
     const after = try tmp.dir.readFileAlloc(path_mod.currentIo(), "metadata", std.testing.allocator, .limited(32));
     defer std.testing.allocator.free(after);
     try std.testing.expectEqualStrings("after", after);
 
     publish.failNextDirectorySyncForTest();
-    try std.testing.expectError(GenerationError.FileSystem, writeMetadataFileAtomically(destination, "synced-file"));
+    try std.testing.expectError(GenerationError.FileSystem, writeMetadataFileAtomically(&ctx, destination, "synced-file"));
     const visible = try tmp.dir.readFileAlloc(path_mod.currentIo(), "metadata", std.testing.allocator, .limited(32));
     defer std.testing.allocator.free(visible);
     try std.testing.expectEqualStrings("synced-file", visible);
@@ -1356,10 +1358,11 @@ fn mapStoreLockError(err: anyerror) GenerationError {
 pub fn writeManifest(ctx: *mere.Context, generation_dir: []const u8, manifest: *const GenerationManifest) GenerationError!void {
     ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
     defer ctx.releaseStoreLock();
-    return writeManifestLocked(ctx.allocator, generation_dir, manifest);
+    return writeManifestLocked(ctx, generation_dir, manifest);
 }
 
-fn writeManifestLocked(allocator: std.mem.Allocator, generation_dir: []const u8, manifest: *const GenerationManifest) GenerationError!void {
+fn writeManifestLocked(ctx: *mere.Context, generation_dir: []const u8, manifest: *const GenerationManifest) GenerationError!void {
+    const allocator = ctx.allocator;
     const manifest_path = std.fs.path.join(allocator, &.{ generation_dir, MANIFEST_FILENAME }) catch {
         return GenerationError.OutOfMemory;
     };
@@ -1368,7 +1371,7 @@ fn writeManifestLocked(allocator: std.mem.Allocator, generation_dir: []const u8,
     const content = try manifest.encode(allocator);
     defer allocator.free(content);
 
-    try writeMetadataFileAtomically(manifest_path, content);
+    try writeMetadataFileAtomically(ctx, manifest_path, content);
 }
 
 pub fn readRealization(allocator: std.mem.Allocator, generation_dir: []const u8) GenerationError!RealizationData {
@@ -1421,14 +1424,15 @@ pub fn writeRealization(
 ) GenerationError!void {
     ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
     defer ctx.releaseStoreLock();
-    return writeRealizationLocked(ctx.allocator, generation_dir, realization);
+    return writeRealizationLocked(ctx, generation_dir, realization);
 }
 
 fn writeRealizationLocked(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     generation_dir: []const u8,
     realization: *const RealizationData,
 ) GenerationError!void {
+    const allocator = ctx.allocator;
     const realization_path = std.fs.path.join(allocator, &.{ generation_dir, REALIZATION_FILENAME }) catch {
         return GenerationError.OutOfMemory;
     };
@@ -1437,7 +1441,7 @@ fn writeRealizationLocked(
     const content = try realization.encode(allocator);
     defer allocator.free(content);
 
-    try writeMetadataFileAtomically(realization_path, content);
+    try writeMetadataFileAtomically(ctx, realization_path, content);
 }
 
 // Tests
