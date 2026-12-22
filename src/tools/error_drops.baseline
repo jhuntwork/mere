@@ -21,7 +21,6 @@
 3 import.zig
 7 install.zig
 5 mere.zig
-11 namespace.zig
 2 package.zig
 1 profile.zig
 4 release.zig
