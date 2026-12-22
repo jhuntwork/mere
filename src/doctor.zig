@@ -544,7 +544,7 @@ test "a repository whose key is installed but has never been synced needs a sync
     const public = pair.public_key;
     const key_path = try std.fs.path.join(std.testing.allocator, &.{ env.path, "mere", "keys", "main.pub" });
     defer std.testing.allocator.free(key_path);
-    try public.saveToFile(key_path);
+    try public.saveToFile(&env.ctx, key_path);
     const fingerprint = try public.fingerprint(std.testing.allocator);
     defer std.testing.allocator.free(fingerprint);
     const cfg = try std.fmt.allocPrint(std.testing.allocator,
@@ -627,7 +627,7 @@ test "a local repository that verifies is ok, and a stray store entry is a probl
     const keypair = try sign.generateKeyPair();
     const key_path = try std.fs.path.join(std.testing.allocator, &.{ repo_dir, "repo.key" });
     defer std.testing.allocator.free(key_path);
-    try keypair.secret_key.saveToFile(key_path);
+    try keypair.secret_key.saveToFile(ctx, key_path);
     ctx.signing_key_path = key_path;
     {
         defer ctx.signing_key_path = null;
@@ -640,7 +640,7 @@ test "a local repository that verifies is ok, and a stray store entry is a probl
     try path_mod.ensureDirExists(keys_dir);
     const pub_path = try std.fs.path.join(std.testing.allocator, &.{ keys_dir, "local.pub" });
     defer std.testing.allocator.free(pub_path);
-    try keypair.public_key.saveToFile(pub_path);
+    try keypair.public_key.saveToFile(ctx, pub_path);
     const fingerprint = try keypair.public_key.fingerprint(std.testing.allocator);
     defer std.testing.allocator.free(fingerprint);
     const cfg = try std.fmt.allocPrint(std.testing.allocator,

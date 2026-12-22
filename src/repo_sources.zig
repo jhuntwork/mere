@@ -506,14 +506,14 @@ test "appendDiscoveredLocalRepoCaches finds valid repositories" {
     const keypair = try sign.generateKeyPair();
     const secret_key_path = try std.fs.path.join(test_env.ctx.allocator, &.{ test_env.path, "testrepo.key" });
     defer test_env.ctx.allocator.free(secret_key_path);
-    try keypair.secret_key.saveToFile(secret_key_path);
+    try keypair.secret_key.saveToFile(&test_env.ctx, secret_key_path);
 
     const user_keys_dir = try std.fs.path.join(test_env.ctx.allocator, &.{ test_env.path, ".mere", "keys" });
     defer test_env.ctx.allocator.free(user_keys_dir);
     try path_mod.ensureDirExists(user_keys_dir);
     const pubkey_path = try std.fs.path.join(test_env.ctx.allocator, &.{ user_keys_dir, "testrepo.pub" });
     defer test_env.ctx.allocator.free(pubkey_path);
-    try keypair.public_key.saveToFile(pubkey_path);
+    try keypair.public_key.saveToFile(&test_env.ctx, pubkey_path);
 
     const fingerprint = try keypair.public_key.fingerprint(test_env.ctx.allocator);
     defer test_env.ctx.allocator.free(fingerprint);

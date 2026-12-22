@@ -535,7 +535,7 @@ test "Packager creates package artifacts with metadata independently" {
     defer test_env.ctx.allocator.free(key_path);
 
     const key_pair = try sign.generateKeyPair();
-    try key_pair.secret_key.saveToFile(key_path);
+    try key_pair.secret_key.saveToFile(&test_env.ctx, key_path);
     test_env.ctx.signing_key_path = key_path;
 
     // Create a Packager
@@ -621,7 +621,7 @@ test "createPackageArtifact does not double-free archive_hash when the final all
     defer test_env.ctx.allocator.free(key_path);
 
     const key_pair = try sign.generateKeyPair();
-    try key_pair.secret_key.saveToFile(key_path);
+    try key_pair.secret_key.saveToFile(&test_env.ctx, key_path);
     test_env.ctx.signing_key_path = key_path;
 
     var packager = Packager{ .ctx = &test_env.ctx };
@@ -704,7 +704,7 @@ test "Packager handles signing and metadata generation" {
     defer test_env.ctx.allocator.free(key_path);
 
     const key_pair = try sign.generateKeyPair();
-    try key_pair.secret_key.saveToFile(key_path);
+    try key_pair.secret_key.saveToFile(&test_env.ctx, key_path);
     test_env.ctx.signing_key_path = key_path;
 
     var packager = Packager{ .ctx = &test_env.ctx };
@@ -795,7 +795,7 @@ test "Packager writes manifest.v1 and final archive" {
     defer test_env.ctx.allocator.free(key_path);
 
     const key_pair = try sign.generateKeyPair();
-    try key_pair.secret_key.saveToFile(key_path);
+    try key_pair.secret_key.saveToFile(&test_env.ctx, key_path);
     test_env.ctx.signing_key_path = key_path;
 
     var packager = Packager{ .ctx = &test_env.ctx };
@@ -863,7 +863,7 @@ test "Packager round-trips duplicate payload files as hard links" {
     defer test_env.ctx.allocator.free(key_path);
 
     const key_pair = try sign.generateKeyPair();
-    try key_pair.secret_key.saveToFile(key_path);
+    try key_pair.secret_key.saveToFile(&test_env.ctx, key_path);
     test_env.ctx.signing_key_path = key_path;
 
     var packager = Packager{ .ctx = &test_env.ctx };

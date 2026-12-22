@@ -533,7 +533,7 @@ test "Staged.commit writes db and sig to repo root" {
     const kp = try sign_mod.generateKeyPair();
     const key_path = try std.fs.path.join(test_env.ctx.allocator, &.{ key_dir, "test.key" });
     defer test_env.ctx.allocator.free(key_path);
-    try kp.secret_key.saveToFile(key_path);
+    try kp.secret_key.saveToFile(&test_env.ctx, key_path);
     test_env.ctx.signing_key_path = key_path;
 
     var staged = try stageNext(&test_env.ctx, repo_dir);

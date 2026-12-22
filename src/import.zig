@@ -1133,7 +1133,7 @@ test "packages with missing manifest.v1" {
     const key_pair = try sign.generateKeyPair();
     const secret_key_path = try std.fs.path.join(std.testing.allocator, &.{ key_dir, "test.key" });
     defer std.testing.allocator.free(secret_key_path);
-    try key_pair.secret_key.saveToFile(secret_key_path);
+    try key_pair.secret_key.saveToFile(&ctx, secret_key_path);
 
     // Set signing key in context (enables bootstrap)
     ctx.signing_key_path = secret_key_path;
@@ -1795,8 +1795,8 @@ test "signDb creates valid signature" {
     const public_key_path = try std.fs.path.join(std.testing.allocator, &.{ key_dir, "test.pub" });
     defer std.testing.allocator.free(public_key_path);
 
-    try key_pair.secret_key.saveToFile(secret_key_path);
-    try key_pair.public_key.saveToFile(public_key_path);
+    try key_pair.secret_key.saveToFile(&ctx, secret_key_path);
+    try key_pair.public_key.saveToFile(&ctx, public_key_path);
 
     // Sign the database file
     // Instead of using Repository.signDb, use sign.signFile directly

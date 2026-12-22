@@ -3342,10 +3342,10 @@ test "multi-repository install uses priority and resolves dependencies across re
     const key_path2 = try std.fs.path.join(std.testing.allocator, &.{ repo2_dir, "repo2.db.key" });
     defer std.testing.allocator.free(key_path2);
 
-    try keypair1.public_key.saveToFile(pub_path1);
-    try keypair1.secret_key.saveToFile(key_path1);
-    try keypair2.public_key.saveToFile(pub_path2);
-    try keypair2.secret_key.saveToFile(key_path2);
+    try keypair1.public_key.saveToFile(ctx, pub_path1);
+    try keypair1.secret_key.saveToFile(ctx, key_path1);
+    try keypair2.public_key.saveToFile(ctx, pub_path2);
+    try keypair2.secret_key.saveToFile(ctx, key_path2);
 
     // Sign the DB files with the corresponding secret keys
     // --- Insert packages and dependencies BEFORE signing the DBs ---
@@ -3533,11 +3533,11 @@ test "multi-repository install uses priority and resolves dependencies across re
 
     const user_pub1 = try std.fs.path.join(std.testing.allocator, &.{ user_keys_dir, "repo1.pub" });
     defer std.testing.allocator.free(user_pub1);
-    try keypair1.public_key.saveToFile(user_pub1);
+    try keypair1.public_key.saveToFile(ctx, user_pub1);
 
     const user_pub2 = try std.fs.path.join(std.testing.allocator, &.{ user_keys_dir, "repo2.pub" });
     defer std.testing.allocator.free(user_pub2);
-    try keypair2.public_key.saveToFile(user_pub2);
+    try keypair2.public_key.saveToFile(ctx, user_pub2);
 
     // Use file:// URLs for repo sync logic
     const repo_url1 = try std.testing.allocator.print("file://{s}", .{repo1_dir});
@@ -3905,8 +3905,8 @@ test "integration: full install pipeline publishes a named profile generation" {
     defer std.testing.allocator.free(pub_path);
     const key_path = try std.fs.path.join(std.testing.allocator, &.{ repo_dir, "repo.db.key" });
     defer std.testing.allocator.free(key_path);
-    try keypair.public_key.saveToFile(pub_path);
-    try keypair.secret_key.saveToFile(key_path);
+    try keypair.public_key.saveToFile(ctx, pub_path);
+    try keypair.secret_key.saveToFile(ctx, key_path);
 
     // Initialize repository
     var repo = try Repository.init(ctx, repo_dir, false);
@@ -4063,7 +4063,7 @@ test "integration: full install pipeline publishes a named profile generation" {
     try path.ensureDirExists(user_keys_dir);
     const user_pub = try std.fs.path.join(std.testing.allocator, &.{ user_keys_dir, "repo.pub" });
     defer std.testing.allocator.free(user_pub);
-    try keypair.public_key.saveToFile(user_pub);
+    try keypair.public_key.saveToFile(ctx, user_pub);
 
     // Use file:// URL
     const repo_url = try std.testing.allocator.print("file://{s}", .{repo_dir});
@@ -4206,8 +4206,8 @@ test "integration: named profile lifecycle adds generations additively" {
     defer std.testing.allocator.free(pub_path);
     const key_path = try std.fs.path.join(std.testing.allocator, &.{ repo_dir, "repo.db.key" });
     defer std.testing.allocator.free(key_path);
-    try keypair.public_key.saveToFile(pub_path);
-    try keypair.secret_key.saveToFile(key_path);
+    try keypair.public_key.saveToFile(ctx, pub_path);
+    try keypair.secret_key.saveToFile(ctx, key_path);
 
     // Initialize repository
     var repo = try Repository.init(ctx, repo_dir, false);
@@ -4358,7 +4358,7 @@ test "integration: named profile lifecycle adds generations additively" {
     try path.ensureDirExists(user_keys_dir);
     const user_pub = try std.fs.path.join(std.testing.allocator, &.{ user_keys_dir, "repo.pub" });
     defer std.testing.allocator.free(user_pub);
-    try keypair.public_key.saveToFile(user_pub);
+    try keypair.public_key.saveToFile(ctx, user_pub);
 
     const repo_url = try std.testing.allocator.print("file://{s}", .{repo_dir});
     defer std.testing.allocator.free(repo_url);
@@ -4489,8 +4489,8 @@ test "integration: symlink tree conflict detection" {
     defer std.testing.allocator.free(pub_path);
     const key_path = try std.fs.path.join(std.testing.allocator, &.{ repo_dir, "repo.db.key" });
     defer std.testing.allocator.free(key_path);
-    try keypair.public_key.saveToFile(pub_path);
-    try keypair.secret_key.saveToFile(key_path);
+    try keypair.public_key.saveToFile(ctx, pub_path);
+    try keypair.secret_key.saveToFile(ctx, key_path);
 
     var repo = try Repository.init(ctx, repo_dir, false);
     defer repo.deinit();
@@ -4680,7 +4680,7 @@ test "integration: symlink tree conflict detection" {
     try path.ensureDirExists(user_keys_dir);
     const user_pub = try std.fs.path.join(std.testing.allocator, &.{ user_keys_dir, "repo.pub" });
     defer std.testing.allocator.free(user_pub);
-    try keypair.public_key.saveToFile(user_pub);
+    try keypair.public_key.saveToFile(ctx, user_pub);
 
     const repo_url = try std.testing.allocator.print("file://{s}", .{repo_dir});
     defer std.testing.allocator.free(repo_url);
@@ -4772,12 +4772,12 @@ test "integration: multi-repository priority selection" {
     const keypair_high = try sign.generateKeyPair();
     const key_path_high = try std.fs.path.join(std.testing.allocator, &.{ high_repo_dir, "high_repo.key" });
     defer std.testing.allocator.free(key_path_high);
-    try keypair_high.secret_key.saveToFile(key_path_high);
+    try keypair_high.secret_key.saveToFile(ctx, key_path_high);
 
     const keypair_low = try sign.generateKeyPair();
     const key_path_low = try std.fs.path.join(std.testing.allocator, &.{ low_repo_dir, "low_repo.key" });
     defer std.testing.allocator.free(key_path_low);
-    try keypair_low.secret_key.saveToFile(key_path_low);
+    try keypair_low.secret_key.saveToFile(ctx, key_path_low);
 
     // Initialize repositories
     var repo_high = try Repository.init(ctx, high_repo_dir, false);
@@ -4938,11 +4938,11 @@ test "integration: multi-repository priority selection" {
 
     const user_pub_high = try std.fs.path.join(std.testing.allocator, &.{ user_keys_dir, "high_repo.pub" });
     defer std.testing.allocator.free(user_pub_high);
-    try keypair_high.public_key.saveToFile(user_pub_high);
+    try keypair_high.public_key.saveToFile(ctx, user_pub_high);
 
     const user_pub_low = try std.fs.path.join(std.testing.allocator, &.{ user_keys_dir, "low_repo.pub" });
     defer std.testing.allocator.free(user_pub_low);
-    try keypair_low.public_key.saveToFile(user_pub_low);
+    try keypair_low.public_key.saveToFile(ctx, user_pub_low);
 
     // Configure repos (high priority = lower number)
     const repo_url_high = try std.testing.allocator.print("file://{s}", .{high_repo_dir});
@@ -5073,7 +5073,7 @@ test "integration: garbage collection removes unreferenced store paths" {
     const keypair = try sign.generateKeyPair();
     const key_path = try std.fs.path.join(std.testing.allocator, &.{ repo_dir, "repo.key" });
     defer std.testing.allocator.free(key_path);
-    try keypair.secret_key.saveToFile(key_path);
+    try keypair.secret_key.saveToFile(ctx, key_path);
 
     var repo = try Repository.init(ctx, repo_dir, false);
     defer repo.deinit();
@@ -5186,7 +5186,7 @@ test "integration: garbage collection removes unreferenced store paths" {
     try path.ensureDirExists(user_keys_dir);
     const user_pub = try std.fs.path.join(std.testing.allocator, &.{ user_keys_dir, "repo.pub" });
     defer std.testing.allocator.free(user_pub);
-    try keypair.public_key.saveToFile(user_pub);
+    try keypair.public_key.saveToFile(ctx, user_pub);
 
     const repo_url = try std.testing.allocator.print("file://{s}", .{repo_dir});
     defer std.testing.allocator.free(repo_url);
@@ -5892,13 +5892,13 @@ pub const test_support = struct {
             try path.ensureDirExists(staging_root);
 
             const keypair = try sign.generateKeyPair();
-            try keypair.secret_key.saveToFile(key_path);
+            try keypair.secret_key.saveToFile(ctx, key_path);
             const keys_dir = try std.fs.path.join(allocator, &.{ home, ".mere", "keys" });
             defer allocator.free(keys_dir);
             try path.ensureDirExists(keys_dir);
             const pub_path = try std.fs.path.join(allocator, &.{ keys_dir, "fixture-repo.pub" });
             defer allocator.free(pub_path);
-            try keypair.public_key.saveToFile(pub_path);
+            try keypair.public_key.saveToFile(ctx, pub_path);
 
             var repo = try Repository.init(ctx, repo_dir, false);
             errdefer repo.deinit();
@@ -6192,7 +6192,7 @@ test "uninstallPackagesFromConfig cascade handles multiple independently-require
     const keypair = try sign.generateKeyPair();
     const key_path = try std.fs.path.join(allocator, &.{ repo_dir, "repo.key" });
     defer allocator.free(key_path);
-    try keypair.secret_key.saveToFile(key_path);
+    try keypair.secret_key.saveToFile(ctx, key_path);
 
     var repo = try Repository.init(ctx, repo_dir, false);
     defer repo.deinit();
@@ -6218,7 +6218,7 @@ test "uninstallPackagesFromConfig cascade handles multiple independently-require
     try path.ensureDirExists(user_keys_dir);
     const pubkey_path = try std.fs.path.join(allocator, &.{ user_keys_dir, "testrepo.pub" });
     defer allocator.free(pubkey_path);
-    try keypair.public_key.saveToFile(pubkey_path);
+    try keypair.public_key.saveToFile(ctx, pubkey_path);
 
     const fingerprint = try keypair.public_key.fingerprint(allocator);
     defer allocator.free(fingerprint);
@@ -6320,7 +6320,7 @@ test "resolveInstalledProfile reports how installed packages depend on one anoth
     const keypair = try sign.generateKeyPair();
     const key_path = try std.fs.path.join(allocator, &.{ repo_dir, "repo.key" });
     defer allocator.free(key_path);
-    try keypair.secret_key.saveToFile(key_path);
+    try keypair.secret_key.saveToFile(ctx, key_path);
 
     var repo = try Repository.init(ctx, repo_dir, false);
     defer repo.deinit();
@@ -6341,7 +6341,7 @@ test "resolveInstalledProfile reports how installed packages depend on one anoth
     try path.ensureDirExists(user_keys_dir);
     const pubkey_path = try std.fs.path.join(allocator, &.{ user_keys_dir, "testrepo.pub" });
     defer allocator.free(pubkey_path);
-    try keypair.public_key.saveToFile(pubkey_path);
+    try keypair.public_key.saveToFile(ctx, pubkey_path);
     const fingerprint = try keypair.public_key.fingerprint(allocator);
     defer allocator.free(fingerprint);
     var fps: std.ArrayList([]const u8) = .empty;

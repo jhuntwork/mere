@@ -235,7 +235,7 @@ test "Repository.signDb creates signature file" {
     const keypair = try sign.generateKeyPair();
     const secret_key_path = try std.fs.path.join(ctx.allocator, &.{ repo_dir, "test.key" });
     defer ctx.allocator.free(secret_key_path);
-    try keypair.secret_key.saveToFile(secret_key_path);
+    try keypair.secret_key.saveToFile(ctx, secret_key_path);
 
     // Ensure the repository signing uses the test key we just created.
     ctx.signing_key_path = secret_key_path;

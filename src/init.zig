@@ -1230,6 +1230,8 @@ test "store init installs the approved key before the official config and does n
     const root_len = try tmp.dir.realPath(path_mod.currentIo(), &root_buf);
     const root = try std.fs.path.join(testing.allocator, &.{ root_buf[0..root_len], "root" });
     defer testing.allocator.free(root);
+    var ctx = Context.init(testing.allocator, root);
+    defer ctx.deinit();
 
     var keypair = try sign_mod.generateKeyPair();
     defer keypair.secret_key.deinit();
@@ -1243,18 +1245,16 @@ test "store init installs the approved key before the official config and does n
 
     const key_source_path = try std.fs.path.join(testing.allocator, &.{ root_buf[0..root_len], "fixture.pub" });
     defer testing.allocator.free(key_source_path);
-    try keypair.public_key.saveToFile(key_source_path);
+    try keypair.public_key.saveToFile(&ctx, key_source_path);
 
     // A matching HOME key must not satisfy bootstrap for a separate selected root.
     const home_key_path = try std.fs.path.join(testing.allocator, &.{ root_buf[0..root_len], "home", ".mere", "keys", "mere.pub" });
     defer testing.allocator.free(home_key_path);
     try path_mod.ensureParent(home_key_path);
-    try keypair.public_key.saveToFile(home_key_path);
+    try keypair.public_key.saveToFile(&ctx, home_key_path);
 
     const home_path = try std.fs.path.join(testing.allocator, &.{ root_buf[0..root_len], "home" });
     defer testing.allocator.free(home_path);
-    var ctx = Context.init(testing.allocator, root);
-    defer ctx.deinit();
     ctx.home_dir = home_path;
     const cached_before = try ctx.getConfig();
     try testing.expectEqual(@as(usize, 0), cached_before.repos.items.len);
@@ -1432,6 +1432,8 @@ test "store init keeps a concurrently-created custom config and does not publish
     const root_len = try tmp.dir.realPath(path_mod.currentIo(), &root_buf);
     const root = try std.fs.path.join(testing.allocator, &.{ root_buf[0..root_len], "root" });
     defer testing.allocator.free(root);
+    var ctx = Context.init(testing.allocator, root);
+    defer ctx.deinit();
     try path_mod.ensureDirExists(root);
 
     var keypair = try sign_mod.generateKeyPair();
@@ -1447,10 +1449,8 @@ test "store init keeps a concurrently-created custom config and does not publish
     defer testing.allocator.free(custom_config);
     const key_source_path = try std.fs.path.join(testing.allocator, &.{ root, "fixture.pub" });
     defer testing.allocator.free(key_source_path);
-    try keypair.public_key.saveToFile(key_source_path);
+    try keypair.public_key.saveToFile(&ctx, key_source_path);
 
-    var ctx = Context.init(testing.allocator, root);
-    defer ctx.deinit();
     const config_path = try config_mod.getSystemConfigPath(&ctx);
     defer ctx.allocator.free(config_path);
     var transfer = InitTestTransfer{
@@ -1489,6 +1489,8 @@ test "store init rejects a public key whose fingerprint differs from the release
     const root_len = try tmp.dir.realPath(path_mod.currentIo(), &root_buf);
     const root = try std.fs.path.join(testing.allocator, &.{ root_buf[0..root_len], "root" });
     defer testing.allocator.free(root);
+    var ctx = Context.init(testing.allocator, root);
+    defer ctx.deinit();
     try path_mod.ensureDirExists(root);
 
     var keypair = try sign_mod.generateKeyPair();
@@ -1497,7 +1499,7 @@ test "store init rejects a public key whose fingerprint differs from the release
     defer testing.allocator.free(key_fingerprint);
     const key_source_path = try std.fs.path.join(testing.allocator, &.{ root, "fixture.pub" });
     defer testing.allocator.free(key_source_path);
-    try keypair.public_key.saveToFile(key_source_path);
+    try keypair.public_key.saveToFile(&ctx, key_source_path);
 
     const pinned_fingerprint = if (std.mem.eql(u8, key_fingerprint, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -1508,8 +1510,6 @@ test "store init rejects a public key whose fingerprint differs from the release
     const policy = testBootstrapPolicy(&fingerprints, repo_url);
     const config_bytes = try testBootstrapConfig(testing.allocator, repo_url, pinned_fingerprint);
     defer testing.allocator.free(config_bytes);
-    var ctx = Context.init(testing.allocator, root);
-    defer ctx.deinit();
     var transfer = InitTestTransfer{
         .allocator = testing.allocator,
         .policy = policy,
@@ -1532,6 +1532,8 @@ test "store init rechecks and preserves a custom mere.pub that appears during st
     const root_len = try tmp.dir.realPath(path_mod.currentIo(), &root_buf);
     const root = try std.fs.path.join(testing.allocator, &.{ root_buf[0..root_len], "root" });
     defer testing.allocator.free(root);
+    var ctx = Context.init(testing.allocator, root);
+    defer ctx.deinit();
     try path_mod.ensureDirExists(root);
 
     var custom_keypair = try sign_mod.generateKeyPair();
@@ -1551,18 +1553,16 @@ test "store init rechecks and preserves a custom mere.pub that appears during st
     defer testing.allocator.free(custom_key_path);
     const custom_key_source = try std.fs.path.join(testing.allocator, &.{ root, "custom-fixture.pub" });
     defer testing.allocator.free(custom_key_source);
-    try custom_keypair.public_key.saveToFile(custom_key_source);
+    try custom_keypair.public_key.saveToFile(&ctx, custom_key_source);
     const official_key_source = try std.fs.path.join(testing.allocator, &.{ root, "official-fixture.pub" });
     defer testing.allocator.free(official_key_source);
-    try official_keypair.public_key.saveToFile(official_key_source);
+    try official_keypair.public_key.saveToFile(&ctx, official_key_source);
 
     const fingerprints = [_][]const u8{official_fingerprint};
     const repo_url = "https://bootstrap.test/mere";
     const policy = testBootstrapPolicy(&fingerprints, repo_url);
     const config_bytes = try testBootstrapConfig(testing.allocator, repo_url, official_fingerprint);
     defer testing.allocator.free(config_bytes);
-    var ctx = Context.init(testing.allocator, root);
-    defer ctx.deinit();
     var transfer = InitTestTransfer{
         .allocator = testing.allocator,
         .policy = policy,
@@ -1599,6 +1599,8 @@ test "store init refuses when both key destinations hold other keys and preserve
     const root_len = try tmp.dir.realPath(path_mod.currentIo(), &root_buf);
     const root = try std.fs.path.join(testing.allocator, &.{ root_buf[0..root_len], "root" });
     defer testing.allocator.free(root);
+    var ctx = Context.init(testing.allocator, root);
+    defer ctx.deinit();
 
     var official_keypair = try sign_mod.generateKeyPair();
     defer official_keypair.secret_key.deinit();
@@ -1616,15 +1618,13 @@ test "store init refuses when both key destinations hold other keys and preserve
     defer testing.allocator.free(alternate_name);
     const alternate_path = try std.fs.path.join(testing.allocator, &.{ key_dir, alternate_name });
     defer testing.allocator.free(alternate_path);
-    try other_keypair.public_key.saveToFile(default_path);
+    try other_keypair.public_key.saveToFile(&ctx, default_path);
     var third_keypair = try sign_mod.generateKeyPair();
     defer third_keypair.secret_key.deinit();
-    try third_keypair.public_key.saveToFile(alternate_path);
+    try third_keypair.public_key.saveToFile(&ctx, alternate_path);
 
     const fingerprints = [_][]const u8{official_fingerprint};
     const policy = testBootstrapPolicy(&fingerprints, "https://bootstrap.test/mere");
-    var ctx = Context.init(testing.allocator, root);
-    defer ctx.deinit();
     var transfer = InitTestTransfer{
         .allocator = testing.allocator,
         .policy = policy,
@@ -1657,6 +1657,8 @@ test "store init rechecks and refuses to finish if the current key disappears du
     const root_len = try tmp.dir.realPath(path_mod.currentIo(), &root_buf);
     const root = try std.fs.path.join(testing.allocator, &.{ root_buf[0..root_len], "root" });
     defer testing.allocator.free(root);
+    var ctx = Context.init(testing.allocator, root);
+    defer ctx.deinit();
     try path_mod.ensureDirExists(root);
 
     var keypair = try sign_mod.generateKeyPair();
@@ -1671,10 +1673,8 @@ test "store init rechecks and refuses to finish if the current key disappears du
     const key_path = try std.fs.path.join(testing.allocator, &.{ root, "mere", "keys", "mere.pub" });
     defer testing.allocator.free(key_path);
     try path_mod.ensureParent(key_path);
-    try keypair.public_key.saveToFile(key_path);
+    try keypair.public_key.saveToFile(&ctx, key_path);
 
-    var ctx = Context.init(testing.allocator, root);
-    defer ctx.deinit();
     var transfer = InitTestTransfer{
         .allocator = testing.allocator,
         .policy = policy,
@@ -1698,6 +1698,8 @@ test "store init installs the current rotated key beside an approved older key" 
     const root_len = try tmp.dir.realPath(path_mod.currentIo(), &root_buf);
     const root = try std.fs.path.join(testing.allocator, &.{ root_buf[0..root_len], "root" });
     defer testing.allocator.free(root);
+    var ctx = Context.init(testing.allocator, root);
+    defer ctx.deinit();
     try path_mod.ensureDirExists(root);
 
     var old_keypair = try sign_mod.generateKeyPair();
@@ -1715,10 +1717,10 @@ test "store init installs the current rotated key beside an approved older key" 
     try path_mod.ensureDirExists(key_dir);
     const old_key_path = try std.fs.path.join(testing.allocator, &.{ key_dir, "mere.pub" });
     defer testing.allocator.free(old_key_path);
-    try old_keypair.public_key.saveToFile(old_key_path);
+    try old_keypair.public_key.saveToFile(&ctx, old_key_path);
     const current_key_source = try std.fs.path.join(testing.allocator, &.{ root, "current-fixture.pub" });
     defer testing.allocator.free(current_key_source);
-    try current_keypair.public_key.saveToFile(current_key_source);
+    try current_keypair.public_key.saveToFile(&ctx, current_key_source);
 
     const approved = [_][]const u8{ old_fingerprint, current_fingerprint };
     const repo_url = "https://bootstrap.test/mere";
@@ -1731,8 +1733,6 @@ test "store init installs the current rotated key beside an approved older key" 
     , .{ repo_url, old_fingerprint, current_fingerprint });
     defer testing.allocator.free(config_bytes);
 
-    var ctx = Context.init(testing.allocator, root);
-    defer ctx.deinit();
     var transfer = InitTestTransfer{
         .allocator = testing.allocator,
         .policy = policy,
@@ -1889,6 +1889,8 @@ test "store init retry repairs a visible key publication before publishing confi
     const root_len = try tmp.dir.realPath(path_mod.currentIo(), &root_buf);
     const root = try std.fs.path.join(testing.allocator, &.{ root_buf[0..root_len], "root" });
     defer testing.allocator.free(root);
+    var ctx = Context.init(testing.allocator, root);
+    defer ctx.deinit();
     try path_mod.ensureDirExists(root);
 
     var keypair = try sign_mod.generateKeyPair();
@@ -1902,10 +1904,8 @@ test "store init retry repairs a visible key publication before publishing confi
     defer testing.allocator.free(config_bytes);
     const key_source_path = try std.fs.path.join(testing.allocator, &.{ root, "fixture.pub" });
     defer testing.allocator.free(key_source_path);
-    try keypair.public_key.saveToFile(key_source_path);
+    try keypair.public_key.saveToFile(&ctx, key_source_path);
 
-    var ctx = Context.init(testing.allocator, root);
-    defer ctx.deinit();
     var transfer = InitTestTransfer{
         .allocator = testing.allocator,
         .policy = policy,
@@ -1945,6 +1945,8 @@ test "store init rerun repairs a visible but non-durable config" {
     const root_len = try tmp.dir.realPath(path_mod.currentIo(), &root_buf);
     const root = try std.fs.path.join(testing.allocator, &.{ root_buf[0..root_len], "root" });
     defer testing.allocator.free(root);
+    var ctx = Context.init(testing.allocator, root);
+    defer ctx.deinit();
     try path_mod.ensureDirExists(root);
 
     var keypair = try sign_mod.generateKeyPair();
@@ -1959,10 +1961,8 @@ test "store init rerun repairs a visible but non-durable config" {
     const key_path = try std.fs.path.join(testing.allocator, &.{ root, "mere", "keys", "mere.pub" });
     defer testing.allocator.free(key_path);
     try path_mod.ensureParent(key_path);
-    try keypair.public_key.saveToFile(key_path);
+    try keypair.public_key.saveToFile(&ctx, key_path);
 
-    var ctx = Context.init(testing.allocator, root);
-    defer ctx.deinit();
     var transfer = InitTestTransfer{
         .allocator = testing.allocator,
         .policy = policy,
