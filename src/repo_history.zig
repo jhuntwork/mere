@@ -349,7 +349,7 @@ pub fn pruneOldVersions(
     name: []const u8,
     arch: []const u8,
     keep_count: u32,
-) Error!u32 {
+) (Error || RepoDB.QueryError)!u32 {
     const sqlite_db = db.db orelse return Error.FileSystem;
     const c = @import("repodb.zig").c;
 
@@ -359,14 +359,11 @@ pub fn pruneOldVersions(
         \\WHERE name = ? AND arch = ?
     ;
 
-    var find_stmt: ?*c.sqlite3_stmt = null;
-    if (c.sqlite3_prepare_v2(sqlite_db, find_sql.ptr, @intCast(find_sql.len), &find_stmt, null) != c.SQLITE_OK or find_stmt == null) {
-        return Error.FileSystem;
-    }
-    defer _ = c.sqlite3_finalize(find_stmt.?);
+    const find_stmt = try db.prepareStatement(find_sql);
+    defer _ = c.sqlite3_finalize(find_stmt);
 
-    _ = c.sqlite3_bind_text(find_stmt.?, 1, name.ptr, @intCast(name.len), c.SQLITE_STATIC);
-    _ = c.sqlite3_bind_text(find_stmt.?, 2, arch.ptr, @intCast(arch.len), c.SQLITE_STATIC);
+    _ = c.sqlite3_bind_text(find_stmt, 1, name.ptr, @intCast(name.len), c.SQLITE_STATIC);
+    _ = c.sqlite3_bind_text(find_stmt, 2, arch.ptr, @intCast(arch.len), c.SQLITE_STATIC);
 
     const Candidate = struct {
         id: i64,
@@ -383,10 +380,10 @@ pub fn pruneOldVersions(
         candidates.deinit(db.ctx.allocator);
     }
 
-    while (c.sqlite3_step(find_stmt.?) == c.SQLITE_ROW) {
-        const pkg_id = c.sqlite3_column_int64(find_stmt.?, 0);
-        const ver_text = c.sqlite3_column_text(find_stmt.?, 1);
-        const rel: u32 = @intCast(c.sqlite3_column_int(find_stmt.?, 2));
+    while (try db.nextRow(find_stmt)) {
+        const pkg_id = c.sqlite3_column_int64(find_stmt, 0);
+        const ver_text = c.sqlite3_column_text(find_stmt, 1);
+        const rel: u32 = @intCast(c.sqlite3_column_int(find_stmt, 2));
         const version_str = if (ver_text != null) db.ctx.allocator.dupe(u8, std.mem.span(ver_text.?)) catch return Error.OutOfMemory else db.ctx.allocator.dupe(u8, "") catch return Error.OutOfMemory;
         candidates.append(db.ctx.allocator, .{
             .id = pkg_id,
@@ -434,48 +431,23 @@ pub fn pruneOldVersions(
 
     if (ids_to_delete.items.len == 0) return 0;
 
-    var err_msg: [*c]u8 = null;
-    if (c.sqlite3_exec(sqlite_db, "BEGIN TRANSACTION;", null, null, &err_msg) != c.SQLITE_OK) {
-        if (err_msg != null) c.sqlite3_free(err_msg);
-        return Error.FileSystem;
-    }
+    try db.exec("BEGIN TRANSACTION;");
+    errdefer _ = c.sqlite3_exec(sqlite_db, "ROLLBACK;", null, null, null);
 
     for (ids_to_delete.items) |pkg_id| {
-        const del_deps = "DELETE FROM dependencies WHERE source_package_id = ?";
-        var del_deps_stmt: ?*c.sqlite3_stmt = null;
-        if (c.sqlite3_prepare_v2(sqlite_db, del_deps.ptr, @intCast(del_deps.len), &del_deps_stmt, null) != c.SQLITE_OK or del_deps_stmt == null) {
-            _ = c.sqlite3_exec(sqlite_db, "ROLLBACK;", null, null, null);
-            return Error.FileSystem;
+        for ([_][]const u8{
+            "DELETE FROM dependencies WHERE source_package_id = ?",
+            "DELETE FROM provisions WHERE package_id = ?",
+            "DELETE FROM packages WHERE id = ?",
+        }) |sql| {
+            const stmt = try db.prepareStatement(sql);
+            defer _ = c.sqlite3_finalize(stmt);
+            _ = c.sqlite3_bind_int64(stmt, 1, pkg_id);
+            try db.execPrepared(stmt);
         }
-        _ = c.sqlite3_bind_int64(del_deps_stmt.?, 1, pkg_id);
-        _ = c.sqlite3_step(del_deps_stmt.?);
-        _ = c.sqlite3_finalize(del_deps_stmt.?);
-
-        const del_provs = "DELETE FROM provisions WHERE package_id = ?";
-        var del_provs_stmt: ?*c.sqlite3_stmt = null;
-        if (c.sqlite3_prepare_v2(sqlite_db, del_provs.ptr, @intCast(del_provs.len), &del_provs_stmt, null) != c.SQLITE_OK or del_provs_stmt == null) {
-            _ = c.sqlite3_exec(sqlite_db, "ROLLBACK;", null, null, null);
-            return Error.FileSystem;
-        }
-        _ = c.sqlite3_bind_int64(del_provs_stmt.?, 1, pkg_id);
-        _ = c.sqlite3_step(del_provs_stmt.?);
-        _ = c.sqlite3_finalize(del_provs_stmt.?);
-
-        const del_pkg = "DELETE FROM packages WHERE id = ?";
-        var del_pkg_stmt: ?*c.sqlite3_stmt = null;
-        if (c.sqlite3_prepare_v2(sqlite_db, del_pkg.ptr, @intCast(del_pkg.len), &del_pkg_stmt, null) != c.SQLITE_OK or del_pkg_stmt == null) {
-            _ = c.sqlite3_exec(sqlite_db, "ROLLBACK;", null, null, null);
-            return Error.FileSystem;
-        }
-        _ = c.sqlite3_bind_int64(del_pkg_stmt.?, 1, pkg_id);
-        _ = c.sqlite3_step(del_pkg_stmt.?);
-        _ = c.sqlite3_finalize(del_pkg_stmt.?);
     }
 
-    if (c.sqlite3_exec(sqlite_db, "COMMIT;", null, null, &err_msg) != c.SQLITE_OK) {
-        if (err_msg != null) c.sqlite3_free(err_msg);
-        return Error.FileSystem;
-    }
+    try db.exec("COMMIT;");
 
     return @intCast(ids_to_delete.items.len);
 }
@@ -814,4 +786,44 @@ test "pruneOldVersions does nothing when under keep count" {
 
     const deleted = try pruneOldVersions(repo.db, "mypkg", "x86_64", 3);
     try std.testing.expectEqual(@as(u32, 0), deleted);
+}
+
+test "pruneOldVersions removes nothing when a version cannot be read or deleted" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const c = @import("repodb.zig").c;
+    const db_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "prune.db" });
+    defer ctx.allocator.free(db_path);
+    var db = try RepoDB.init(ctx, db_path, false);
+    defer {
+        db.deinit();
+        ctx.allocator.destroy(db);
+    }
+    const rows =
+        "INSERT INTO packages (id, name, version, release, arch, signature, content_hash, archive_hash) VALUES " ++
+        "(1, 'jq', '1.0', 1, 'x86_64', x'aa', 'h', 'ah'), (2, 'jq', '1.1', 1, 'x86_64', x'aa', 'h', 'ah'), (3, 'jq', '1.2', 1, 'x86_64', x'aa', 'h', 'ah');" ++
+        "INSERT INTO provisions (package_id, resource, type) VALUES (1, '/bin/jq', 'bin');" ++
+        "CREATE TRIGGER refuse BEFORE DELETE ON packages BEGIN SELECT RAISE(ABORT, 'refused'); END;";
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(db.db, rows, null, null, null));
+
+    try std.testing.expectError(error.CorruptData, pruneOldVersions(db, "jq", "x86_64", 1));
+    try errors.expectExplained(ctx, error.CorruptData, .{ .subject = db_path, .details = "failed to change the repository database: refused" });
+    ctx.resetDiagnostics();
+    // The provision had been deleted by then, and is back.
+    var provided = try db.getPackagesByProvision(ctx.allocator, "/bin/jq");
+    defer {
+        for (provided.items) |*pkg| pkg.deinit();
+        provided.deinit(ctx.allocator);
+    }
+    try std.testing.expectEqual(@as(usize, 1), provided.items.len);
+
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(db.db, "DROP TRIGGER refuse;", null, null, null));
+    try th.breakRow(db, "packages", "3");
+    try std.testing.expectError(error.CorruptData, pruneOldVersions(db, "jq", "x86_64", 2));
+    try errors.expectExplained(ctx, error.CorruptData, .{ .subject = db_path, .details = th.broken_row_reason });
 }

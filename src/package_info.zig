@@ -134,7 +134,7 @@ pub fn lookup(ctx: *mere.Context, name: []const u8, client: download.TransferCli
         const found = findOffered(ctx, a, rc.name, &rc.repository.?, name) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                skip(ctx, info, rc.name, @errorName(err));
+                skip(ctx, info, rc.name, ctx.reasonFor(err));
                 continue;
             },
         };
@@ -609,4 +609,37 @@ test "storeObjectSize counts each file once and does not follow links" {
     const len = try tmp.dir.realPath(io, &buf);
     const size = try storeObjectSize(testing.allocator, buf[0..len]);
     try testing.expectEqual(@as(u64, 10 + 3 + "/dev/zero".len), size);
+}
+
+test "lookup says why a repository that cannot be read is skipped" {
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    try addTestRepo(test_env, "main", 10, &.{ .{ .version = "3.6.4" }, .{ .version = "3.6.5" } });
+    try addTestRepo(test_env, "extra", 20, &.{.{ .version = "3.6.4" }});
+    {
+        const repo_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "main" });
+        defer ctx.allocator.free(repo_dir);
+        const key_path = try std.fs.path.join(ctx.allocator, &.{ repo_dir, "repo.key" });
+        defer ctx.allocator.free(key_path);
+        ctx.signing_key_path = key_path;
+        defer ctx.signing_key_path = null;
+        var repo = try Repository.init(ctx, repo_dir, false);
+        defer repo.deinit();
+        try th.breakRow(repo.db, "packages", "2");
+        try repo.signDb();
+    }
+
+    var test_client: TestClient = .{ .dummy = th.DummyClient.init(ctx.allocator) };
+    defer test_client.dummy.deinit();
+    var probe: th.LogProbe = .{ .needle = "repository main is unavailable (failed to read the repository database: " ++ th.broken_row_reason ++ ")" };
+    ctx.setEmitter(&probe.emitter);
+    const info = try lookup(ctx, "openssl", test_client.client(), .{});
+    defer info.destroy(ctx.allocator);
+    try testing.expectEqual(@as(usize, 1), probe.seen);
+    try testing.expectEqual(@as(usize, 1), info.skipped_repositories);
+    try testing.expectEqualStrings("extra", info.offered.?.repository);
 }

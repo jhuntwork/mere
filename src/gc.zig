@@ -461,13 +461,10 @@ fn collectReferencedPackageArchivesFromDb(
     }
     defer _ = repodb.c.sqlite3_finalize(stmt.?);
 
-    while (true) {
-        const step = repodb.c.sqlite3_step(stmt.?);
-        if (step == repodb.c.SQLITE_DONE) break;
-        if (step != repodb.c.SQLITE_ROW) {
-            return ctx.fail(GCError.FileSystem, db_path, "failed to read package archive references");
-        }
-
+    while (db.nextRow(stmt) catch |err| return switch (err) {
+        error.OutOfMemory => GCError.OutOfMemory,
+        error.CorruptData => ctx.remapOrFail(err, GCError.FileSystem, db_path, "failed to read package archive references"),
+    }) {
         const name_c = repodb.c.sqlite3_column_text(stmt.?, 0);
         const version_c = repodb.c.sqlite3_column_text(stmt.?, 1);
         const release = repodb.c.sqlite3_column_int(stmt.?, 2);

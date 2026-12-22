@@ -73,6 +73,7 @@ fn selectPackagesWithRetention(ctx: *Context, db: *repodb.RepoDB, keep_count: u3
                 error.PermissionDenied => ReleaseError.PermissionDenied,
                 error.InvalidInput => ctx.remapOrFail(err, ReleaseError.InvalidInput, pair.name, "failed to select latest package versions"),
                 error.PackageNotFound => ctx.fail(ReleaseError.InvalidInput, pair.name, "package disappeared from dev repository during publish"),
+                error.CorruptData => ctx.remapOrFail(err, ReleaseError.CorruptData, pair.name, "failed to select latest package versions"),
                 else => ctx.fail(ReleaseError.FileSystem, pair.name, "failed to select latest package versions"),
             };
         };
@@ -169,13 +170,17 @@ fn clearAllPackages(db: *repodb.RepoDB) ReleaseError!void {
 
 /// Returns true if a package with the same (name, version, release, arch)
 /// tuple already exists in the given database.
-fn packageExistsInDb(db: *repodb.RepoDB, pkg: *const package.Package) bool {
+fn packageExistsInDb(ctx: *Context, db: *repodb.RepoDB, pkg: *const package.Package) ReleaseError!bool {
     var existing = db.getPackageExact(
         pkg.name orelse return false,
         pkg.version orelse return false,
         pkg.release orelse return false,
         pkg.arch orelse return false,
-    ) catch return false;
+    ) catch |err| return switch (err) {
+        error.PackageNotFound => false,
+        error.OutOfMemory => ReleaseError.OutOfMemory,
+        else => ctx.remapOrFail(err, ReleaseError.CorruptData, pkg.name.?, "failed to check whether the package is already published"),
+    };
     existing.deinit();
     return true;
 }
@@ -216,7 +221,7 @@ fn collectPruneCandidates(ctx: *Context, db: *repodb.RepoDB, name: []const u8, a
         candidates.deinit(ctx.allocator);
     }
 
-    while (c.sqlite3_step(stmt.?) == c.SQLITE_ROW) {
+    while (try db.nextRow(stmt)) {
         var pkg = package.Package.init(ctx);
         errdefer pkg.deinit();
 
@@ -290,8 +295,8 @@ fn collectPruneCandidates(ctx: *Context, db: *repodb.RepoDB, name: []const u8, a
 ///    everything already published).
 /// 5. Insert new packages (skip any that already exist in the output DB).
 /// 6. Apply retention across the full output DB (prune to keep-count per
-///    name+arch). Delete orphaned archive files for pruned rows.
-/// 7. Sign and commit.
+///    name+arch).
+/// 7. Sign and commit, then delete the archive files of pruned rows.
 pub fn publish(ctx: *Context, dev_repo_dir: []const u8, output_dir: []const u8) ReleaseError!void {
     var dev_repo = Repository.init(ctx, dev_repo_dir, true) catch |err| {
         return switch (err) {
@@ -356,7 +361,7 @@ pub fn publish(ctx: *Context, dev_repo_dir: []const u8, output_dir: []const u8) 
     // Insert new packages from the dev repo. Skip any that already exist
     // in the output DB (same name+version+release+arch tuple).
     for (selected.items, source_paths.items) |*pkg, source_path| {
-        const already_exists = packageExistsInDb(staged.db, pkg);
+        const already_exists = try packageExistsInDb(ctx, staged.db, pkg);
         if (already_exists) continue;
 
         const dest_path = import_mod.storeArtifactAtomically(ctx, pkg, source_path, output_dir) catch {
@@ -371,7 +376,10 @@ pub fn publish(ctx: *Context, dev_repo_dir: []const u8, output_dir: []const u8) 
             pkg.version orelse "",
             pkg.release orelse 0,
             pkg.arch orelse "",
-        ) catch null;
+        ) catch |err| return switch (err) {
+            error.OutOfMemory => ReleaseError.OutOfMemory,
+            else => ctx.remapOrFail(err, ReleaseError.CorruptData, pkg.name orelse "unknown", "failed to read the package's properties"),
+        };
         defer if (properties) |props| ctx.allocator.free(props);
 
         _ = staged.db.insertPackageTransaction(pkg, properties) catch |err| {
@@ -406,9 +414,17 @@ pub fn publish(ctx: *Context, dev_repo_dir: []const u8, output_dir: []const u8) 
         pairs.deinit(ctx.allocator);
     }
 
+    // Removed only after the commit: until then the published database still
+    // lists them.
+    var pruned_archives: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (pruned_archives.items) |archive_path| ctx.allocator.free(archive_path);
+        pruned_archives.deinit(ctx.allocator);
+    }
+
     for (pairs.items) |pair| {
         // Collect packages that will be pruned (beyond keep-count) so we
-        // can delete their archive files after removing the DB rows.
+        // can delete their archive files after the commit.
         var to_prune = try collectPruneCandidates(ctx, staged.db, pair.name, pair.arch, repo_history.DEFAULT_KEEP_VERSIONS);
         defer {
             for (to_prune.items) |*pkg| pkg.deinit();
@@ -430,13 +446,18 @@ pub fn publish(ctx: *Context, dev_repo_dir: []const u8, output_dir: []const u8) 
             };
         };
 
-        // Delete orphaned archive files for pruned packages.
         for (to_prune.items) |*pruned_pkg| {
-            const canonical_name = pruned_pkg.canonicalArchiveName() catch continue;
+            const canonical_name = pruned_pkg.canonicalArchiveName() catch |err| {
+                if (err == error.OutOfMemory) return ReleaseError.OutOfMemory;
+                ctx.debug("not removing the archive of a pruned version of {s}, which has no valid archive name: {s}", .{ pair.name, @errorName(err) });
+                continue;
+            };
             defer ctx.allocator.free(canonical_name);
-            const archive_path = std.fs.path.join(ctx.allocator, &.{ output_packages_dir, canonical_name }) catch continue;
-            defer ctx.allocator.free(archive_path);
-            ctx.ignore(std.Io.Dir.deleteFileAbsolute(p.currentIo(), archive_path), "removing the archive of a pruned package version, which is no longer listed");
+            const archive_path = std.fs.path.join(ctx.allocator, &.{ output_packages_dir, canonical_name }) catch return ReleaseError.OutOfMemory;
+            pruned_archives.append(ctx.allocator, archive_path) catch {
+                ctx.allocator.free(archive_path);
+                return ReleaseError.OutOfMemory;
+            };
         }
     }
 
@@ -445,6 +466,10 @@ pub fn publish(ctx: *Context, dev_repo_dir: []const u8, output_dir: []const u8) 
     staged.commit() catch |err| {
         return ctx.remapOrFail(err, ReleaseError.SigningFailed, output_dir, "failed to sign and activate release output database");
     };
+
+    for (pruned_archives.items) |archive_path| {
+        ctx.ignore(std.Io.Dir.deleteFileAbsolute(p.currentIo(), archive_path), "removing the archive of a pruned package version, which is no longer listed");
+    }
 }
 
 /// Test helper: insert a package row directly into a dev repo's DB (bypassing
@@ -821,4 +846,98 @@ test "publish carries properties from dev repo through to release output" {
 
     try std.testing.expect(got_props != null);
     try std.testing.expectEqualStrings(properties_json, got_props.?);
+}
+
+test "publish fails when a package in the dev repo cannot be read" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const dev_repo_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "dev-repo" });
+    defer ctx.allocator.free(dev_repo_dir);
+    try insertFakeDevPackage(ctx, dev_repo_dir, "widget", "1.0", "x86_64", "one");
+    try insertFakeDevPackage(ctx, dev_repo_dir, "widget", "1.1", "x86_64", "two");
+
+    var repo = try Repository.init(ctx, dev_repo_dir, false);
+    defer repo.deinit();
+    try th.breakRow(repo.db, "packages", "2");
+
+    const output_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "release-output" });
+    defer ctx.allocator.free(output_dir);
+    const expected: errors.Explanation = .{ .details = th.broken_row_reason };
+    try std.testing.expectError(error.CorruptData, publish(ctx, dev_repo_dir, output_dir));
+    try errors.expectExplained(ctx, error.CorruptData, expected);
+    ctx.resetDiagnostics();
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(p.currentIo(), output_dir, .{}));
+
+    // The same for the published packages, which publish checks and prunes.
+    try std.testing.expectError(error.CorruptData, collectPruneCandidates(ctx, repo.db, "widget", "x86_64", 1));
+    try errors.expectExplained(ctx, error.CorruptData, expected);
+    ctx.resetDiagnostics();
+    var pkg = package.Package.init(ctx);
+    defer pkg.deinit();
+    pkg.name = try ctx.allocator.dupe(u8, "widget");
+    pkg.version = try ctx.allocator.dupe(u8, "1.1");
+    pkg.release = 1;
+    pkg.arch = try ctx.allocator.dupe(u8, "x86_64");
+    try std.testing.expectError(error.CorruptData, packageExistsInDb(ctx, repo.db, &pkg));
+    try errors.expectExplained(ctx, error.CorruptData, expected);
+}
+
+test "publish keeps every published archive when it fails to prune" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const output_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "release-output" });
+    defer ctx.allocator.free(output_dir);
+    const names = [_][]const u8{ "gadget", "widget" };
+
+    const old_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "old" });
+    defer ctx.allocator.free(old_dir);
+    for (names) |name| {
+        for ([_][]const u8{ "1.0", "1.1", "1.2" }) |version| {
+            try insertFakeDevPackage(ctx, old_dir, name, version, "x86_64", version);
+        }
+    }
+    try publish(ctx, old_dir, output_dir);
+    {
+        // The next publish brings 8 packages and prunes one of each name:
+        // the first is deleted, the second refused.
+        var out_repo = try Repository.init(ctx, output_dir, false);
+        defer out_repo.deinit();
+        const trigger = "CREATE TRIGGER refuse BEFORE DELETE ON packages WHEN (SELECT count(*) FROM packages) < 8 " ++
+            "BEGIN SELECT RAISE(ABORT, 'refused'); END;";
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(out_repo.db.db, trigger, null, null, null));
+    }
+
+    const new_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "new" });
+    defer ctx.allocator.free(new_dir);
+    for (names) |name| try insertFakeDevPackage(ctx, new_dir, name, "1.3", "x86_64", "1.3");
+    try std.testing.expectError(error.FileSystem, publish(ctx, new_dir, output_dir));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .details = "refused" });
+
+    var out_repo = try Repository.init(ctx, output_dir, true);
+    defer out_repo.deinit();
+    for (names) |name| {
+        var published = try out_repo.db.getPackagesByName(ctx.allocator, name);
+        defer {
+            for (published.items) |*pkg| pkg.deinit();
+            published.deinit(ctx.allocator);
+        }
+        try std.testing.expectEqual(@as(usize, 3), published.items.len);
+        for (published.items) |*pkg| {
+            const canonical_name = try pkg.canonicalArchiveName();
+            defer ctx.allocator.free(canonical_name);
+            const archive_path = try std.fs.path.join(ctx.allocator, &.{ output_dir, "packages", canonical_name });
+            defer ctx.allocator.free(archive_path);
+            try std.Io.Dir.accessAbsolute(p.currentIo(), archive_path, .{});
+        }
+    }
 }
