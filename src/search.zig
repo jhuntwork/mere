@@ -96,17 +96,18 @@ pub fn searchPackagesWithPolicy(
             continue;
         }
         const rc = outcome.cache.?;
-        searchable_repositories += 1;
 
         const repo = &(rc.repository.?);
-        var matches = repo.db.searchByName(ctx.allocator, term) catch {
-            ctx.debug("skipping repo {s}: search query failed", .{rc.name});
+        var matches = repo.db.searchByName(ctx.allocator, term) catch |err| {
+            if (err == error.OutOfMemory) return SearchError.OutOfMemory;
+            ui.emit.logFmtSeverity(ctx, .search, .warn, "repository {s} cannot be searched ({s}); skipping it", .{ rc.name, ctx.reasonFor(err) });
             continue;
         };
         defer {
             for (matches.items) |*pkg| pkg.deinit();
             matches.deinit(ctx.allocator);
         }
+        searchable_repositories += 1;
 
         for (matches.items) |*pkg| {
             const pkg_arch = pkg.arch orelse continue;
@@ -271,4 +272,32 @@ test "search auto-syncs when no cached repo DB exists" {
 
     try testing.expectEqual(@as(usize, 1), results.items.len);
     try testing.expectEqualStrings("curl", results.items[0].name);
+}
+
+test "search says when a repository cannot be read, instead of showing fewer packages" {
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    var setup = try setupSearchTestRepo(test_env);
+    defer setup.deinit();
+    {
+        var repo = try Repository.init(ctx, setup.repo_dir, false);
+        defer repo.deinit();
+        try th.breakRow(repo.db, "packages", "2");
+        try repo.signDb();
+    }
+
+    var dummy = th.DummyClient.init(ctx.allocator);
+    defer dummy.deinit();
+    var vtable = download.TransferClient.VTable{ .download_file = th.dummy_download_file };
+    const client = download.TransferClient{ .ptr = @ptrCast(&dummy), .vtable = &vtable };
+
+    var probe = th.LogProbe{ .needle = "repository test cannot be searched (failed to read the repository database: " ++ th.broken_row_reason ++ ")" };
+    ctx.setEmitter(&probe.emitter);
+    try testing.expectError(error.FileSystem, searchPackages(ctx, "python", client));
+    try testing.expectEqual(@as(usize, 1), probe.seen);
+    try errors.expectExplained(ctx, error.FileSystem, .{ .code = .no_metadata });
 }

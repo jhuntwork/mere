@@ -1,4 +1,5 @@
 const std = @import("std");
+const repodb = @import("repodb.zig");
 const repeat = @import("repeat.zig").repeat;
 const builtin = @import("builtin");
 const archive = @import("archive.zig");
@@ -812,9 +813,27 @@ pub const LogProbe = struct {
 
     fn onEmit(emitter: *ui.Emitter, event: ui.Event) void {
         const self: *LogProbe = @fieldParentPtr("emitter", emitter);
-        if (event.kind != .log_segments) return;
-        for (event.data.log_segments) |segment| {
-            if (std.mem.indexOf(u8, segment.text, self.needle) != null) self.seen += 1;
+        switch (event.kind) {
+            .log_line => self.count(event.message orelse return),
+            .log_segments => for (event.data.log_segments) |segment| self.count(segment.text),
+            else => {},
         }
     }
+
+    fn count(self: *LogProbe, text: []const u8) void {
+        if (std.mem.indexOf(u8, text, self.needle) != null) self.seen += 1;
+    }
 };
+
+/// What sqlite says about a row that `breakRow` made unreadable.
+pub const broken_row_reason = "integer overflow";
+
+/// Makes every query on `table` fail when it reaches the row `id`, as a
+/// damaged database can after giving the rows before it. The table becomes a
+/// view, so the database can no longer be written to or opened for writing.
+pub fn breakRow(db: *repodb.RepoDB, comptime table: []const u8, comptime id: []const u8) !void {
+    const sql = "ALTER TABLE " ++ table ++ " RENAME TO " ++ table ++ "_rows;" ++
+        "CREATE VIEW " ++ table ++ " AS SELECT * FROM " ++ table ++ "_rows " ++
+        "WHERE abs(-9223372036854775807 - (id = " ++ id ++ ")) > 0;";
+    try std.testing.expectEqual(repodb.c.SQLITE_OK, repodb.c.sqlite3_exec(db.db, sql, null, null, null));
+}

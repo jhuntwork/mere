@@ -502,6 +502,15 @@ pub const Context = struct {
         return self.fail(to, subject, details);
     }
 
+    /// Why `failure` happened, for a warning about something that is then
+    /// skipped: the details of the record explaining it, or its name.
+    pub fn reasonFor(self: *const Context, failure: anyerror) []const u8 {
+        if (self.diagnostic_context) |record| {
+            if (record.err != null and record.explains(failure)) return record.details orelse @errorName(failure);
+        }
+        return @errorName(failure);
+    }
+
     fn bindDiagnostic(self: *Context, failure: anyerror, code: ?errors.Code, hint: ?[]const u8) void {
         const record = if (self.diagnostic_context) |*d| d else return;
         record.err = failure;

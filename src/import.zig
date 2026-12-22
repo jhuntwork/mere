@@ -551,10 +551,7 @@ fn packageTupleExists(db: *repodb.RepoDB, pkg: *const package.Package) !bool {
     _ = c.sqlite3_bind_int(stmt.?, 3, @intCast(pkg.release.?));
     _ = c.sqlite3_bind_text(stmt.?, 4, pkg.arch.?.ptr, @intCast(pkg.arch.?.len), null);
 
-    const step = c.sqlite3_step(stmt.?);
-    if (step == c.SQLITE_ROW) return true;
-    if (step == c.SQLITE_DONE) return false;
-    return repodb.RepoDBError.CorruptData;
+    return db.nextRow(stmt);
 }
 
 fn attachManifestSignature(ctx: *Context, temp_dir: []const u8, pkg: *package.Package, format: manifest.Format) !void {
@@ -756,7 +753,7 @@ fn insertPackageWithForce(
                 pkg_ptr.arch.?,
             ) catch |del_err| {
                 ctx.debug("failed to delete existing package: {}", .{del_err});
-                return ctx.fail(del_err, pkg_ptr.name.?, "failed to delete existing package from database");
+                return ctx.remapOrFail(del_err, del_err, pkg_ptr.name.?, "failed to delete existing package from database");
             };
             _ = db.insertPackageTransaction(pkg_ptr, properties) catch |retry_err| {
                 const diag = ctx.getDiagnosticContext();
@@ -839,6 +836,7 @@ fn insertPruneAndCommit(
             repo_history.DEFAULT_KEEP_VERSIONS,
         ) catch |prune_err| {
             ctx.debug("auto-prune failed: {}", .{prune_err});
+            if (prune_err == error.OutOfMemory) return ImportError.OutOfMemory;
             return ctx.remapOrFail(prune_err, ImportError.FileSystem, pair.name, "failed to auto-prune old package versions");
         };
         pruned_total += pruned;
@@ -919,7 +917,7 @@ fn preflightAndPersistArtifacts(
         const pkg_ptr = &record.prepared.manifest.pkg;
         if (!force) {
             const exists = packageTupleExists(repo.db, pkg_ptr) catch |err| {
-                return ctx.fail(err, pkg_ptr.name.?, "failed to check if package already exists");
+                return ctx.remapOrFail(err, err, pkg_ptr.name.?, "failed to check if package already exists");
             };
             if (exists) {
                 ctx.setDiagnosticContextFmt(pkg_ptr.name.?, "{s}@{s}-{d}:{s} already exists in repository", .{

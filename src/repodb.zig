@@ -166,12 +166,12 @@ pub const RepoDB = struct {
     /// Records why an sqlite call failed and returns `err`, or OutOfMemory
     /// when that is the reason. sqlite keeps only the last call's reason, so
     /// this comes before any other call on the connection.
-    fn sqliteFailure(self: *RepoDB, err: RepoDBError, comptime what: []const u8) RepoDBError {
+    fn sqliteFailure(self: *RepoDB, err: anytype, comptime what: []const u8) (@TypeOf(err) || error{OutOfMemory}) {
         return self.sqliteFailureWith(err, what, c.sqlite3_errcode(self.db), c.sqlite3_errmsg(self.db));
     }
 
-    fn sqliteFailureWith(self: *RepoDB, err: RepoDBError, comptime what: []const u8, rc: c_int, reason: [*c]const u8) RepoDBError {
-        if (rc == c.SQLITE_NOMEM) return RepoDBError.OutOfMemory;
+    fn sqliteFailureWith(self: *RepoDB, err: anytype, comptime what: []const u8, rc: c_int, reason: [*c]const u8) (@TypeOf(err) || error{OutOfMemory}) {
+        if (rc == c.SQLITE_NOMEM) return error.OutOfMemory;
         return self.ctx.failFmt(err, self.db_path, what ++ ": {s}", .{std.mem.span(reason)});
     }
 
@@ -278,13 +278,40 @@ pub const RepoDB = struct {
         return self.sqliteFailure(RepoDBError.CorruptData, "failed to initialize repository schema");
     }
 
-    pub fn prepareStatement(self: *RepoDB, sql: []const u8) !?*c.sqlite3_stmt {
+    pub const QueryError = error{ OutOfMemory, CorruptData };
+
+    pub fn prepareStatement(self: *RepoDB, sql: []const u8) QueryError!?*c.sqlite3_stmt {
         var stmt: ?*c.sqlite3_stmt = null;
         const prepare_rc = c.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null);
         if (prepare_rc != c.SQLITE_OK) {
-            return self.sqliteFailure(RepoDBError.CorruptData, "failed to query the repository database");
+            return self.sqliteFailure(error.CorruptData, "failed to query the repository database");
         }
         return stmt;
+    }
+
+    /// Runs statements that take no values and return no rows.
+    pub fn exec(self: *RepoDB, sql: [:0]const u8) QueryError!void {
+        if (c.sqlite3_exec(self.db, sql.ptr, null, null, null) != c.SQLITE_OK) {
+            return self.sqliteFailure(error.CorruptData, "failed to change the repository database");
+        }
+    }
+
+    /// Runs a prepared statement that changes the database and returns no rows.
+    pub fn execPrepared(self: *RepoDB, stmt: ?*c.sqlite3_stmt) QueryError!void {
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) {
+            return self.sqliteFailure(error.CorruptData, "failed to change the repository database");
+        }
+    }
+
+    /// Moves `stmt` to its next row; false when there are no more. Fails when
+    /// sqlite cannot go on, so that rows it could not read are not taken for
+    /// rows that do not exist.
+    pub fn nextRow(self: *RepoDB, stmt: ?*c.sqlite3_stmt) QueryError!bool {
+        return switch (c.sqlite3_step(stmt)) {
+            c.SQLITE_ROW => true,
+            c.SQLITE_DONE => false,
+            else => self.sqliteFailure(error.CorruptData, "failed to read the repository database"),
+        };
     }
 
     pub fn deinit(self: *RepoDB) void {
@@ -338,7 +365,7 @@ pub const RepoDB = struct {
             candidates.deinit(allocator);
         }
 
-        while (c.sqlite3_step(stmt.?) == c.SQLITE_ROW) {
+        while (try self.nextRow(stmt.?)) {
             const pkg = try self.parsePackageFromRow(stmt.?);
             candidates.append(allocator, pkg) catch |err| {
                 var pkg_mut = pkg;
@@ -409,7 +436,7 @@ pub const RepoDB = struct {
             candidates.deinit(allocator);
         }
 
-        while (c.sqlite3_step(stmt.?) == c.SQLITE_ROW) {
+        while (try self.nextRow(stmt.?)) {
             const pkg_id = c.sqlite3_column_int64(stmt.?, 0);
             const pkg = try self.parsePackageFromRowOffset(stmt.?, 1);
             candidates.append(allocator, .{ .id = pkg_id, .pkg = pkg }) catch |err| {
@@ -429,9 +456,10 @@ pub const RepoDB = struct {
             if (try self.isNewer(listed(&candidate.pkg), listed(&best))) best_idx = idx;
         }
 
-        var result = candidates.items[best_idx].pkg;
-        try self.loadPackageRelations(candidates.items[best_idx].id, &result);
-        candidates.items[best_idx].pkg = package.Package.init(self.ctx);
+        const best = &candidates.items[best_idx];
+        try self.loadPackageRelations(best.id, &best.pkg);
+        const result = best.pkg;
+        best.pkg = package.Package.init(self.ctx);
         return result;
     }
 
@@ -470,7 +498,7 @@ pub const RepoDB = struct {
             candidates.deinit(allocator);
         }
 
-        while (c.sqlite3_step(stmt.?) == c.SQLITE_ROW) {
+        while (try self.nextRow(stmt.?)) {
             const pkg_id = c.sqlite3_column_int64(stmt.?, 0);
             const pkg = try self.parsePackageFromRowOffset(stmt.?, 1);
             candidates.append(allocator, .{ .id = pkg_id, .pkg = pkg }) catch |err| {
@@ -504,10 +532,10 @@ pub const RepoDB = struct {
                 if (try self.isNewer(listed(&candidate.pkg), listed(&best))) best_idx = idx;
             }
 
-            var result = candidates.items[best_idx].pkg;
-            try self.loadPackageRelations(candidates.items[best_idx].id, &result);
-            candidates.items[best_idx].pkg = package.Package.init(self.ctx);
-            try selected.append(allocator, result);
+            const chosen = &candidates.items[best_idx];
+            try self.loadPackageRelations(chosen.id, &chosen.pkg);
+            try selected.append(allocator, chosen.pkg);
+            chosen.pkg = package.Package.init(self.ctx);
         }
 
         return selected;
@@ -539,7 +567,7 @@ pub const RepoDB = struct {
         _ = c.sqlite3_bind_int(stmt.?, 3, @intCast(pkg_release));
         _ = c.sqlite3_bind_text(stmt.?, 4, pkg_arch.ptr, @intCast(pkg_arch.len), null);
 
-        if (c.sqlite3_step(stmt.?) != c.SQLITE_ROW) {
+        if (!try self.nextRow(stmt.?)) {
             return self.ctx.fail(RepoDBError.PackageNotFound, pkg_name, null);
         }
 
@@ -578,7 +606,7 @@ pub const RepoDB = struct {
         _ = c.sqlite3_bind_int(stmt.?, 3, @intCast(pkg_release));
         _ = c.sqlite3_bind_text(stmt.?, 4, pkg_arch.ptr, @intCast(pkg_arch.len), null);
 
-        if (c.sqlite3_step(stmt.?) != c.SQLITE_ROW) {
+        if (!try self.nextRow(stmt.?)) {
             return null;
         }
 
@@ -617,7 +645,7 @@ pub const RepoDB = struct {
 
         _ = c.sqlite3_bind_text(stmt.?, 1, term.ptr, @intCast(term.len), null);
 
-        while (c.sqlite3_step(stmt.?) == c.SQLITE_ROW) {
+        while (try self.nextRow(stmt.?)) {
             const pkg = try self.parsePackageFromRow(stmt.?);
             results.append(allocator, pkg) catch |err| {
                 var pkg_mut = pkg;
@@ -637,7 +665,10 @@ pub const RepoDB = struct {
     ///   - InvalidInput: When dependency data is invalid
     pub fn getDependenciesForPackage(self: *RepoDB, allocator: std.mem.Allocator, pkg_name: []const u8) !std.array_list.AlignedManaged(package.Dependency, null) {
         var deps = std.array_list.AlignedManaged(package.Dependency, null).init(allocator);
-        errdefer deps.deinit();
+        errdefer {
+            for (deps.items) |*dep| dep.deinit(allocator);
+            deps.deinit();
+        }
 
         // Find the package ID for the given name (latest version using vercmp)
         const sql_pkg =
@@ -661,7 +692,7 @@ pub const RepoDB = struct {
             candidates.deinit(allocator);
         }
 
-        while (c.sqlite3_step(stmt_pkg.?) == c.SQLITE_ROW) {
+        while (try self.nextRow(stmt_pkg.?)) {
             const id = c.sqlite3_column_int(stmt_pkg.?, 0);
             const ver_ptr = c.sqlite3_column_text(stmt_pkg.?, 1);
             const rel = @as(u32, @intCast(c.sqlite3_column_int(stmt_pkg.?, 2)));
@@ -710,7 +741,7 @@ pub const RepoDB = struct {
 
         _ = c.sqlite3_bind_int(stmt_deps.?, 1, pkg_id);
 
-        while (c.sqlite3_step(stmt_deps.?) == c.SQLITE_ROW) {
+        while (try self.nextRow(stmt_deps.?)) {
             const dep_type_ptr = c.sqlite3_column_text(stmt_deps.?, 0);
             const dep_resource_ptr = c.sqlite3_column_text(stmt_deps.?, 1);
             const dep_version_ptr = c.sqlite3_column_text(stmt_deps.?, 2);
@@ -772,7 +803,7 @@ pub const RepoDB = struct {
         _ = c.sqlite3_bind_int(stmt.?, 3, @intCast(pkg_release));
         _ = c.sqlite3_bind_text(stmt.?, 4, pkg_arch.ptr, @intCast(pkg_arch.len), null);
 
-        while (c.sqlite3_step(stmt.?) == c.SQLITE_ROW) {
+        while (try self.nextRow(stmt.?)) {
             const dep_type_ptr = c.sqlite3_column_text(stmt.?, 0);
             const dep_resource_ptr = c.sqlite3_column_text(stmt.?, 1);
             const target_type_ptr = c.sqlite3_column_text(stmt.?, 2);
@@ -828,7 +859,7 @@ pub const RepoDB = struct {
             candidates.deinit(allocator);
         }
 
-        while (c.sqlite3_step(stmt.?) == c.SQLITE_ROW) {
+        while (try self.nextRow(stmt.?)) {
             const pkg = try self.parsePackageFromRow(stmt.?);
             candidates.append(allocator, pkg) catch |err| {
                 var pkg_mut = pkg;
@@ -914,7 +945,7 @@ pub const RepoDB = struct {
             candidates.deinit(allocator);
         }
 
-        while (c.sqlite3_step(stmt.?) == c.SQLITE_ROW) {
+        while (try self.nextRow(stmt.?)) {
             const pkg = try self.parsePackageFromRow(stmt.?);
             candidates.append(allocator, pkg) catch |err| {
                 var pkg_mut = pkg;
@@ -1288,7 +1319,7 @@ pub const RepoDB = struct {
         defer _ = c.sqlite3_finalize(dep_stmt.?);
 
         _ = c.sqlite3_bind_int64(dep_stmt.?, 1, pkg_id);
-        while (c.sqlite3_step(dep_stmt.?) == c.SQLITE_ROW) {
+        while (try self.nextRow(dep_stmt.?)) {
             const dep_type_ptr = c.sqlite3_column_text(dep_stmt.?, 0);
             const dep_resource_ptr = c.sqlite3_column_text(dep_stmt.?, 1);
             const dep_version_ptr = c.sqlite3_column_text(dep_stmt.?, 2);
@@ -1316,7 +1347,7 @@ pub const RepoDB = struct {
         defer _ = c.sqlite3_finalize(prov_stmt.?);
 
         _ = c.sqlite3_bind_int64(prov_stmt.?, 1, pkg_id);
-        while (c.sqlite3_step(prov_stmt.?) == c.SQLITE_ROW) {
+        while (try self.nextRow(prov_stmt.?)) {
             const prov_resource_ptr = c.sqlite3_column_text(prov_stmt.?, 0);
             const prov_type_ptr = c.sqlite3_column_text(prov_stmt.?, 1);
             if (prov_resource_ptr == null or prov_type_ptr == null) continue;
@@ -1513,7 +1544,7 @@ pub const RepoDB = struct {
         const stmt = try self.prepareStatement(sql);
         defer _ = c.sqlite3_finalize(stmt);
 
-        while (c.sqlite3_step(stmt) == c.SQLITE_ROW) {
+        while (try self.nextRow(stmt)) {
             const name_ptr = c.sqlite3_column_text(stmt, 0);
             const name_len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
             const arch_ptr = c.sqlite3_column_text(stmt, 1);
@@ -1569,7 +1600,7 @@ pub const RepoDB = struct {
         _ = c.sqlite3_bind_int(find_stmt.?, 3, @intCast(release));
         _ = c.sqlite3_bind_text(find_stmt.?, 4, arch.ptr, @intCast(arch.len), c.SQLITE_STATIC);
 
-        if (c.sqlite3_step(find_stmt.?) != c.SQLITE_ROW) {
+        if (!try self.nextRow(find_stmt.?)) {
             return RepoDBError.PackageNotFound;
         }
 
@@ -2552,5 +2583,91 @@ test "RepoDB vercmp handles tilde pre-release correctly" {
         var pkg = try db.getLatestPackageByName(allocator, "tildepkg");
         defer pkg.deinit();
         try std.testing.expectEqualStrings("1.0", pkg.version.?);
+    }
+}
+
+/// Two versions of jq, each with two dependencies and two provisions.
+fn insertRowsForTest(db: *RepoDB) !void {
+    const rows =
+        "INSERT INTO packages (id, name, version, release, arch, signature, content_hash, archive_hash) VALUES " ++
+        "(1, 'jq', '1.0', 1, 'x86_64', x'aa', 'h', 'ah'), (2, 'jq', '1.1', 1, 'x86_64', x'aa', 'h', 'ah');" ++
+        "INSERT INTO dependencies (id, source_package_id, dependency_type, target_resource, target_type) VALUES " ++
+        "(1, 2, 'elf-needed', 'liba.so', 'elf-needed'), (2, 2, 'elf-needed', 'libb.so', 'elf-needed');" ++
+        "INSERT INTO provisions (id, package_id, resource, type) VALUES " ++
+        "(1, 1, '/bin/jq', 'bin'), (2, 2, '/bin/jq', 'bin'), (3, 2, 'libjq.so', 'elf-soname');";
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(db.db, rows, null, null, null));
+}
+
+fn expectUnreadable(db: *RepoDB, result: anytype) !void {
+    try std.testing.expectError(error.CorruptData, result);
+    try errors.expectExplained(db.ctx, error.CorruptData, .{ .subject = db.db_path, .details = @import("test_helpers.zig").broken_row_reason });
+    db.ctx.resetDiagnostics();
+}
+
+test "RepoDB fails when a package cannot be read, instead of leaving it out" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const db_path = try std.fs.path.join(allocator, &.{ test_env.path, "broken_package.db" });
+    defer allocator.free(db_path);
+    var db = try RepoDB.init(ctx, db_path, false);
+    defer {
+        db.deinit();
+        allocator.destroy(db);
+    }
+    try insertRowsForTest(db);
+    try th.breakRow(db, "packages", "2");
+
+    // The row before it can still be read, so the queries do get that far.
+    var older = try db.getPackageExact("jq", "1.0", 1, "x86_64");
+    older.deinit();
+
+    try expectUnreadable(db, db.getPackagesByName(allocator, "jq"));
+    try expectUnreadable(db, db.getLatestPackageByName(allocator, "jq"));
+    try expectUnreadable(db, db.getLatestPackageByNameArch(allocator, "jq", "x86_64"));
+    try expectUnreadable(db, db.getLatestPackagesByNameArch(allocator, "jq", "x86_64", 2));
+    try expectUnreadable(db, db.getPackageExact("jq", "1.1", 1, "x86_64"));
+    try expectUnreadable(db, db.getPackageProperties(allocator, "jq", "1.1", 1, "x86_64"));
+    try expectUnreadable(db, db.searchByName(allocator, "jq"));
+    try expectUnreadable(db, db.getDependenciesForPackage(allocator, "jq"));
+    try expectUnreadable(db, db.getDependenciesForPackageExact(allocator, "jq", "1.1", 1, "x86_64"));
+    try expectUnreadable(db, db.getPackagesByProvision(allocator, "/bin/jq"));
+    try expectUnreadable(db, db.getPackagesByBinBasename(allocator, "jq"));
+    try expectUnreadable(db, db.getDistinctPackageNameArch(allocator));
+    try expectUnreadable(db, db.deletePackage("jq", "1.1", 1, "x86_64"));
+}
+
+test "RepoDB fails when a dependency or provision cannot be read" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    inline for (.{ .{ "dependencies", "2" }, .{ "provisions", "3" } }) |broken| {
+        const db_path = try std.fs.path.join(allocator, &.{ test_env.path, broken[0] ++ ".db" });
+        defer allocator.free(db_path);
+        var db = try RepoDB.init(ctx, db_path, false);
+        defer {
+            db.deinit();
+            allocator.destroy(db);
+        }
+        try insertRowsForTest(db);
+        try th.breakRow(db, broken[0], broken[1]);
+
+        try expectUnreadable(db, db.getPackageExact("jq", "1.1", 1, "x86_64"));
+        try expectUnreadable(db, db.getLatestPackageByNameArch(allocator, "jq", "x86_64"));
+        try expectUnreadable(db, db.getLatestPackagesByNameArch(allocator, "jq", "x86_64", 2));
+        if (comptime std.mem.eql(u8, broken[0], "dependencies")) {
+            try expectUnreadable(db, db.getDependenciesForPackage(allocator, "jq"));
+            try expectUnreadable(db, db.getDependenciesForPackageExact(allocator, "jq", "1.1", 1, "x86_64"));
+        }
     }
 }

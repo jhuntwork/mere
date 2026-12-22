@@ -12,7 +12,7 @@ const builtin = @import("builtin");
 const Std = errors.StandardErrors;
 const max_requirement_depth: usize = 512;
 
-pub const ResolverError = Std.OutOfMemory || Std.FileSystem || Std.PermissionDenied || Std.InvalidInput || error{
+pub const ResolverError = Std.OutOfMemory || Std.FileSystem || Std.PermissionDenied || Std.InvalidInput || Std.CorruptData || error{
     PackageNotFound,
     ConflictingProvisions,
     UnsatisfiableDependencies,
@@ -788,6 +788,24 @@ fn formatDependencyFailureReason(
     };
 }
 
+/// Reports that `repocache` could not be asked about `pkg_name`, keeping the
+/// repository database's own record of why when it left one. CorruptData
+/// means the database could not be read; an entry that was read but makes no
+/// sense is a FileSystem error, and rules out only the package it is for.
+fn lookupFailure(ctx: *Context, repocache: *const RepoCache, pkg_name: []const u8, comptime what: []const u8, err: anyerror) ResolverError {
+    const failure = switch (err) {
+        error.OutOfMemory => return ResolverError.OutOfMemory,
+        error.CorruptData => ResolverError.CorruptData,
+        else => ResolverError.FileSystem,
+    };
+    if (ctx.diagnostic_context) |record| {
+        if (record.err != null and record.explains(err)) {
+            return ctx.addContext(ctx.remap(err, failure), "looking up {s} in repository '{s}'", .{ pkg_name, repocache.name });
+        }
+    }
+    return ctx.failFmt(failure, pkg_name, "repository '{s}' " ++ what ++ " failed: {s}", .{ repocache.name, @errorName(err) });
+}
+
 /// Collect all candidates for a package from all repositories
 fn collectCandidates(
     ctx: *Context,
@@ -828,14 +846,7 @@ fn collectCandidates(
                 if (appended_by_name) continue;
             } else |err| switch (err) {
                 error.PackageNotFound => {},
-                else => {
-                    return ctx.failFmt(
-                        ResolverError.FileSystem,
-                        pkg_name,
-                        "repository '{s}' candidate lookup by name failed: {s}",
-                        .{ repocache.name, @errorName(err) },
-                    );
-                },
+                else => return lookupFailure(ctx, repocache, pkg_name, "candidate lookup by name", err),
             }
 
             // Try by provision
@@ -860,14 +871,7 @@ fn collectCandidates(
                 if (appended_by_provision) continue;
             } else |err| switch (err) {
                 error.PackageNotFound => {},
-                else => {
-                    return ctx.failFmt(
-                        ResolverError.FileSystem,
-                        pkg_name,
-                        "repository '{s}' candidate lookup by provision failed: {s}",
-                        .{ repocache.name, @errorName(err) },
-                    );
-                },
+                else => return lookupFailure(ctx, repocache, pkg_name, "candidate lookup by provision", err),
             }
 
             // Try by bin provision basename match (e.g., "python3" -> "/usr/bin/python3")
@@ -891,14 +895,7 @@ fn collectCandidates(
                     }
                 } else |err| switch (err) {
                     error.PackageNotFound => {},
-                    else => {
-                        return ctx.failFmt(
-                            ResolverError.FileSystem,
-                            pkg_name,
-                            "repository '{s}' candidate lookup by bin basename failed: {s}",
-                            .{ repocache.name, @errorName(err) },
-                        );
-                    },
+                    else => return lookupFailure(ctx, repocache, pkg_name, "candidate lookup by bin basename", err),
                 }
             }
         }
@@ -1009,14 +1006,7 @@ fn loadPreferredCandidate(
                 preferred.arch,
             ) catch |err| switch (err) {
                 error.PackageNotFound => continue,
-                else => {
-                    return ctx.failFmt(
-                        ResolverError.FileSystem,
-                        preferred.name,
-                        "repository '{s}' exact preferred lookup failed: {s}",
-                        .{ repocache.name, @errorName(err) },
-                    );
-                },
+                else => return lookupFailure(ctx, repocache, preferred.name, "exact preferred lookup", err),
             };
 
             if (!std.mem.eql(u8, pkg.content_hash, preferred.content_hash)) {
@@ -1174,6 +1164,7 @@ fn tryResolveCandidate(
 
     var txn = GraphTxn.init(allocator);
     defer txn.deinit();
+    errdefer txn.rollback(graph, resolved_requirements);
 
     const admitted_key = try admitCandidateNode(ctx, graph, candidate, pkg_key, &txn);
 
@@ -1255,7 +1246,7 @@ fn resolveCandidateDependencies(
         if (err == error.PackageNotFound) {
             return ctx.fail(ResolverError.PackageNotFound, pkg_name, "dependencies not found");
         }
-        return ResolverError.FileSystem;
+        return lookupFailure(ctx, repocache, pkg_name, "dependency lookup", err);
     };
     defer {
         for (deps.items) |*dep| {
@@ -1270,6 +1261,9 @@ fn resolveCandidateDependencies(
             .constraint_expr = dep.version_constraint,
         };
         const dep_key = resolveRequirement(ctx, graph, resolved_requirements, repocaches, pins, preferred_selections, requirement, allocator, depth + 1, txn) catch |err| {
+            // A repository that cannot be read says nothing about this
+            // candidate, so it is no reason to try an older one.
+            if (err == error.CorruptData or err == error.OutOfMemory) return err;
             const dep_diag = ctx.getDiagnosticContext();
             const reason = try formatDependencyFailureReason(allocator, requirement.name, err, dep_diag);
             try appendDecision(allocator, decisions, candidate_label, reason);
@@ -1389,7 +1383,10 @@ fn resolveRequirement(
                     allocator,
                     false,
                     null,
-                ) catch break :skip_preferred;
+                ) catch |err| switch (err) {
+                    error.CorruptData, error.OutOfMemory => return err,
+                    else => break :skip_preferred,
+                };
                 defer {
                     for (all_candidates.items) |*c| c.deinit();
                     all_candidates.deinit(allocator);
@@ -1999,7 +1996,7 @@ test "resolve surfaces repository lookup corruption diagnostics" {
 
     var repocaches = [_]*RepoCache{&repocache};
     try std.testing.expectError(
-        ResolverError.FileSystem,
+        ResolverError.CorruptData,
         resolve(ctx, &.{"A"}, repocaches[0..], ctx.allocator),
     );
 
@@ -2969,4 +2966,46 @@ test "resolve handles larger SCC cycle" {
     try std.testing.expectEqual(cycle_len, result.packages.len);
     try std.testing.expectEqual(@as(usize, 1), result.sccs.len);
     try std.testing.expectEqual(cycle_len, result.sccs[0].len);
+}
+
+test "resolve fails when a package cannot be read, instead of choosing another" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const repo_url = try ctx.allocator.print("file://{s}/repo", .{test_env.path});
+    defer ctx.allocator.free(repo_url);
+    var repocache = try RepoCache.init(ctx, "repo", repo_url, &.{}, 100);
+    defer repocache.deinit();
+    try initTestRepository(&repocache);
+
+    // App 2.0 needs lib, which cannot be read; app 1.0 needs nothing.
+    try insertVersionedTestPackage(ctx, &repocache, "app", "1.0", &.{});
+    var dep = try package.Dependency.init(ctx.allocator, "lib", .elf_needed);
+    defer dep.deinit(ctx.allocator);
+    try insertVersionedTestPackage(ctx, &repocache, "app", "2.0", &.{dep});
+    try insertVersionedTestPackage(ctx, &repocache, "lib", "1.0", &.{});
+    const db = repocache.repository.?.db;
+    var repocaches = [_]*RepoCache{&repocache};
+
+    // An entry that can be read but not understood rules out only lib, and
+    // so app 2.0.
+    try db.exec("INSERT INTO dependencies (source_package_id, dependency_type, target_resource, target_type) VALUES (3, 'future-kind', 'x', 'x');");
+    {
+        var result = try resolve(ctx, &.{"app"}, repocaches[0..], ctx.allocator);
+        defer result.deinit();
+        try std.testing.expectEqual(@as(usize, 1), result.packages.len);
+        try std.testing.expectEqualStrings("1.0", result.packages[0].pkg.version.?);
+    }
+    ctx.resetDiagnostics();
+
+    try th.breakRow(db, "packages", "3");
+    for ([_][]const u8{ "lib", "app" }) |name| {
+        try std.testing.expectError(error.CorruptData, resolve(ctx, &.{name}, repocaches[0..], ctx.allocator));
+        try errors.expectExplained(ctx, error.CorruptData, .{ .details = th.broken_row_reason, .frame = "looking up lib in repository 'repo'" });
+        ctx.resetDiagnostics();
+    }
 }
