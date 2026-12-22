@@ -139,15 +139,16 @@ fn emitBuildPhaseCacheDigest(
     restored_from_cache: bool,
     digest_hex: []const u8,
 ) void {
-    var detail_buf: [160]u8 = undefined;
-    const detail = std.mem.print(&detail_buf, "{s} ({s})", .{ phase_name, digest_hex }) catch return;
-    emitBuildStatusDetail(
-        ctx,
-        .info,
-        "phase",
-        if (restored_from_cache) "restored from cache" else "cached",
-        detail,
-    );
+    const segments = [_]ui.Segment{
+        .{ .text = "phase ", .kind = .normal },
+        .{ .text = if (restored_from_cache) "restored from cache" else "cached", .kind = .success },
+        .{ .text = ": ", .kind = .normal },
+        .{ .text = phase_name, .kind = .detail },
+        .{ .text = " (", .kind = .detail },
+        .{ .text = digest_hex, .kind = .detail },
+        .{ .text = ")", .kind = .detail },
+    };
+    emit.logSegmentsSeverity(ctx, .build, .info, &segments);
 }
 
 const SplitConflict = struct {
@@ -378,11 +379,11 @@ fn emitSplitStagingReport(
     }
 }
 
-fn buildLogPath(allocator: std.mem.Allocator, recipe_root: []const u8) ![]const u8 {
+fn buildLogPath(allocator: std.mem.Allocator, recipe_root: []const u8) error{OutOfMemory}![]const u8 {
     return std.fs.path.join(allocator, &.{ recipe_root, BuildLogFilename });
 }
 
-fn buildReportPath(allocator: std.mem.Allocator, recipe_root: []const u8) ![]const u8 {
+fn buildReportPath(allocator: std.mem.Allocator, recipe_root: []const u8) error{OutOfMemory}![]const u8 {
     return std.fs.path.join(allocator, &.{ recipe_root, BuildReportFilename });
 }
 
@@ -474,18 +475,18 @@ fn writeBuildReport(
 fn emitFinalBuildArtifactPaths(
     ctx: *mere.Context,
     workspace: *const workspace_manager.Workspace,
-) void {
+) error{OutOfMemory}!void {
     const allocator = ctx.allocator;
     const io = path_mod.currentIo();
     emitBuildResultDetail(ctx, "workspace", workspace.recipe_root);
 
-    const log_path = buildLogPath(allocator, workspace.recipe_root) catch return;
+    const log_path = try buildLogPath(allocator, workspace.recipe_root);
     defer allocator.free(log_path);
     if (std.Io.Dir.accessAbsolute(io, log_path, .{})) |_| {
         emitBuildResultDetail(ctx, "build log", log_path);
     } else |_| {}
 
-    const report_path = buildReportPath(allocator, workspace.recipe_root) catch return;
+    const report_path = try buildReportPath(allocator, workspace.recipe_root);
     defer allocator.free(report_path);
     if (std.Io.Dir.accessAbsolute(io, report_path, .{})) |_| {
         emitBuildResultDetail(ctx, "build report", report_path);
@@ -1603,8 +1604,9 @@ fn installDependenciesToBuildProfile(
         return ctx.fail(BuildError.InvalidInput, "config", "no configuration loaded for dependency installation");
     };
 
-    config.validate() catch {
-        return BuildError.InvalidInput;
+    config.validate() catch |err| {
+        if (err == error.OutOfMemory) return BuildError.OutOfMemory;
+        return ctx.remapOrFail(err, BuildError.InvalidInput, "config", @errorName(err));
     };
 
     // Install all dependency roots in one pass to avoid repeated repo sync churn.
@@ -1807,8 +1809,10 @@ fn prepareNamespaceExecution(
         };
     errdefer allocator.free(profile_root);
 
-    std.Io.Dir.accessAbsolute(path_mod.currentIo(), profile_root, .{}) catch {
-        return ctx.fail(BuildError.InvalidInput, profile_root, "profile not found");
+    std.Io.Dir.accessAbsolute(path_mod.currentIo(), profile_root, .{}) catch |err| return switch (err) {
+        error.FileNotFound => ctx.fail(BuildError.InvalidInput, profile_root, "profile not found"),
+        error.AccessDenied => ctx.fail(BuildError.PermissionDenied, profile_root, "no permission to read the profile"),
+        else => ctx.failFmt(BuildError.FileSystem, profile_root, "failed to read the profile: {s}", .{@errorName(err)}),
     };
 
     ctx.debug("using profile for namespace: {s}", .{profile_root});
@@ -1818,9 +1822,12 @@ fn prepareNamespaceExecution(
     };
     errdefer allocator.free(ns_working_dir);
 
-    const build_log_path = std.fs.path.join(allocator, &.{ workspace.recipe_root, "build.log" }) catch null;
-    if (build_log_path) |log_path| {
-        defer allocator.free(log_path);
+    const log_path = buildLogPath(allocator, workspace.recipe_root) catch {
+        return ctx.fail(BuildError.OutOfMemory, workspace.recipe_root, "failed to build the build log path");
+    };
+    defer allocator.free(log_path);
+    const output_capture = ScriptOutputCapture.init(ctx, log_path);
+    if (output_capture.log_file != null) {
         const log_segments = [_]ui.Segment{
             .{ .text = "log ", .kind = .normal },
             .{ .text = "writing", .kind = .success },
@@ -1829,8 +1836,6 @@ fn prepareNamespaceExecution(
         };
         emit.logSegmentsSeverity(ctx, .build, .info, &log_segments);
     }
-
-    const output_capture = ScriptOutputCapture.init(ctx, allocator, workspace.recipe_root);
 
     return NamespaceExecutionContext{
         .allocator = allocator,
@@ -1952,6 +1957,15 @@ fn emitNetworkDeniedHint(ctx: *mere.Context) void {
     emit.logSegmentsSeverity(ctx, .build, .warn, &segments);
 }
 
+/// Show the nodes the build ran or restored, under --verbose.
+fn logExecutionTrace(state: *const BuildExecutionState, ctx: *mere.Context) void {
+    if (!ctx.verbose) return;
+    if (state.execution.formatSummaryAlloc(state.allocator)) |summary| {
+        defer state.allocator.free(summary);
+        ctx.debug("execution trace: {s}", .{summary});
+    } else |err| ctx.debug("no execution trace: {s}", .{@errorName(err)});
+}
+
 fn handlePhaseFailure(
     state: *BuildExecutionState,
     workspace: *const workspace_manager.Workspace,
@@ -1961,11 +1975,7 @@ fn handlePhaseFailure(
 ) BuildError {
     emit.stepEnd(ctx, .build, phase_name, false);
 
-    const trace_summary = state.execution.formatSummaryAlloc(state.allocator) catch null;
-    defer if (trace_summary) |summary| state.allocator.free(summary);
-    if (trace_summary) |summary| {
-        ctx.debug("execution trace: {s}", .{summary});
-    }
+    logExecutionTrace(state, ctx);
 
     if (state.build_profile_instance) |*profile| {
         profile.preserve();
@@ -2004,14 +2014,12 @@ const ScriptOutputCapture = struct {
     ctx: *mere.Context,
     log_file: ?std.Io.File = null,
 
-    fn init(ctx: *mere.Context, allocator: std.mem.Allocator, recipe_root: []const u8) ScriptOutputCapture {
+    fn init(ctx: *mere.Context, log_path: []const u8) ScriptOutputCapture {
         var self = ScriptOutputCapture{
             .ctx = ctx,
             .log_file = null,
         };
 
-        const log_path = std.fs.path.join(allocator, &.{ recipe_root, "build.log" }) catch return self;
-        defer allocator.free(log_path);
         const created = std.Io.Dir.createFileAbsolute(path_mod.currentIo(), log_path, .{ .truncate = true });
         ctx.ignore(created, "creating the build log, which then is not written");
         if (created) |file| self.log_file = file else |_| {}
@@ -2172,31 +2180,44 @@ pub fn clearBuildOutputs(ctx: *mere.Context) !usize {
     return removed;
 }
 
+fn failReadOutputs(ctx: *mere.Context, dir_path: []const u8, err: anyerror) error{ PermissionDenied, FileSystem, OutOfMemory } {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.AccessDenied => ctx.fail(error.PermissionDenied, dir_path, "no permission to read the build outputs"),
+        else => ctx.failFmt(error.FileSystem, dir_path, "failed to read the build outputs: {s}", .{@errorName(err)}),
+    };
+}
+
+/// Find every package archive under the build outputs directory. A
+/// directory that cannot be read is an error: leaving it out would import
+/// only some of the packages.
 pub fn collectBuildOutputPackageArchives(ctx: *mere.Context, out_paths: *std.ArrayList([]const u8)) !void {
     const outputs_dir = try buildOutputsRoot(ctx);
     defer ctx.allocator.free(outputs_dir);
     const io = path_mod.currentIo();
 
-    var dir = std.Io.Dir.openDirAbsolute(io, outputs_dir, .{ .iterate = true }) catch |err| {
-        return switch (err) {
-            error.FileNotFound => error.InvalidInput,
-            error.AccessDenied => error.PermissionDenied,
-            else => error.FileSystem,
-        };
+    var dir = std.Io.Dir.openDirAbsolute(io, outputs_dir, .{ .iterate = true }) catch |err| return switch (err) {
+        error.FileNotFound => ctx.fail(error.InvalidInput, outputs_dir, "there are no build outputs"),
+        else => failReadOutputs(ctx, outputs_dir, err),
     };
     defer dir.close(io);
 
     var iter = dir.iterate();
-    while (try iter.next(io)) |entry| {
+    while (iter.next(io) catch |err| return failReadOutputs(ctx, outputs_dir, err)) |entry| {
         if (entry.kind == .directory) {
             const subdir_path = try std.fs.path.join(ctx.allocator, &.{ outputs_dir, entry.name });
             defer ctx.allocator.free(subdir_path);
 
-            var subdir = std.Io.Dir.openDirAbsolute(io, subdir_path, .{ .iterate = true }) catch continue;
+            var subdir = std.Io.Dir.openDirAbsolute(io, subdir_path, .{ .iterate = true }) catch |err| switch (err) {
+                // Removed since it was listed: a new build of the package
+                // clears its directory.
+                error.FileNotFound => continue,
+                else => return failReadOutputs(ctx, subdir_path, err),
+            };
             defer subdir.close(io);
 
             var sub_iter = subdir.iterate();
-            while (try sub_iter.next(io)) |sub_entry| {
+            while (sub_iter.next(io) catch |err| return failReadOutputs(ctx, subdir_path, err)) |sub_entry| {
                 if (sub_entry.kind != .file) continue;
                 if (!std.mem.endsWith(u8, sub_entry.name, ".pkg.tar.zst")) continue;
 
@@ -2212,7 +2233,7 @@ pub fn collectBuildOutputPackageArchives(ctx: *mere.Context, out_paths: *std.Arr
         }
     }.lessThan);
 
-    if (out_paths.items.len == 0) return error.InvalidInput;
+    if (out_paths.items.len == 0) return ctx.fail(error.InvalidInput, outputs_dir, "there are no build outputs");
 }
 
 fn exportPackagedArchives(
@@ -2310,11 +2331,7 @@ fn finalizeResult(state: *BuildExecutionState, workspace: *const workspace_manag
     const encountered_error = state.split_staging_errors_encountered or state.packaging_errors_encountered;
     const final_status = if (encountered_error) BuildStatus.partial_failure else BuildStatus.success;
 
-    const trace_summary = state.execution.formatSummaryAlloc(state.allocator) catch null;
-    defer if (trace_summary) |summary| state.allocator.free(summary);
-    if (trace_summary) |summary| {
-        state.ctx.debug("execution trace: {s}", .{summary});
-    }
+    logExecutionTrace(state, state.ctx);
 
     if (final_status == .success) {
         const r = parsed_recipe;
@@ -2350,7 +2367,7 @@ fn finalizeResult(state: *BuildExecutionState, workspace: *const workspace_manag
     };
     // What the build produced and where its log and report are, whether or
     // not every artifact succeeded, is the build's result.
-    emitFinalBuildArtifactPaths(state.ctx, workspace);
+    try emitFinalBuildArtifactPaths(state.ctx, workspace);
     emit.resultSegments(state.ctx, .build, &segments);
 
     var result = BuildResult{
@@ -2425,30 +2442,20 @@ const CaptureEmitter = struct {
 
     fn onEmit(emitter: *ui.Emitter, event: ui.Event) void {
         const self: *CaptureEmitter = @fieldParentPtr("emitter", emitter);
+        self.capture(event) catch |err| std.debug.panic("failed to capture output: {s}", .{@errorName(err)});
+    }
+
+    fn capture(self: *CaptureEmitter, event: ui.Event) !void {
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(self.allocator);
         switch (event.kind) {
-            .log_line => {
-                const msg = event.message orelse return;
-                const dup = self.allocator.dupe(u8, msg) catch return;
-                self.lines.append(self.allocator, dup) catch {
-                    self.allocator.free(dup);
-                };
-            },
-            .log_segments => {
-                const segments = event.data.log_segments;
-                var buf: std.ArrayList(u8) = .empty;
-                defer buf.deinit(self.allocator);
-
-                for (segments) |seg| {
-                    buf.appendSlice(self.allocator, seg.text) catch return;
-                }
-
-                const owned = buf.toOwnedSlice(self.allocator) catch return;
-                self.lines.append(self.allocator, owned) catch {
-                    self.allocator.free(owned);
-                };
-            },
-            else => {},
+            .log_line => try line.appendSlice(self.allocator, event.message orelse return),
+            .log_segments => for (event.data.log_segments) |seg| try line.appendSlice(self.allocator, seg.text),
+            else => return,
         }
+        const owned = try line.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned);
+        try self.lines.append(self.allocator, owned);
     }
 
     pub fn contains(self: *const CaptureEmitter, needle: []const u8) bool {
@@ -3294,6 +3301,63 @@ test "collectBuildOutputPackageArchives returns sorted package outputs" {
     try std.testing.expectEqual(@as(usize, 2), package_paths.items.len);
     try std.testing.expectStringEndsWith(package_paths.items[0], "a.pkg.tar.zst");
     try std.testing.expectStringEndsWith(package_paths.items[1], "b.pkg.tar.zst");
+}
+
+test "collectBuildOutputPackageArchives fails on an output directory it cannot read" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+
+    var package_paths: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (package_paths.items) |pkg_path| ctx.allocator.free(pkg_path);
+        package_paths.deinit(ctx.allocator);
+    }
+    const outputs_dir = try buildOutputsRoot(ctx);
+    defer ctx.allocator.free(outputs_dir);
+    try std.testing.expectError(error.InvalidInput, collectBuildOutputPackageArchives(ctx, &package_paths));
+    try errors.expectExplained(ctx, error.InvalidInput, .{ .subject = outputs_dir, .details = "there are no build outputs" });
+
+    const readable = try std.fs.path.join(ctx.allocator, &.{ outputs_dir, "a-1.0-1-x86_64" });
+    defer ctx.allocator.free(readable);
+    var readable_dir = try path_mod.makePathAndOpenDir(readable);
+    defer readable_dir.close(io);
+    ctx.resetDiagnostics();
+    try std.testing.expectError(error.InvalidInput, collectBuildOutputPackageArchives(ctx, &package_paths));
+    try errors.expectExplained(ctx, error.InvalidInput, .{ .subject = outputs_dir, .details = "there are no build outputs" });
+    try readable_dir.writeFile(io, .{ .sub_path = "a.pkg.tar.zst", .data = "a" });
+
+    const locked = try std.fs.path.join(ctx.allocator, &.{ outputs_dir, "b-1.0-1-x86_64" });
+    defer ctx.allocator.free(locked);
+    var created = try path_mod.makePathAndOpenDir(locked);
+    created.close(io);
+    var locked_dir = try std.Io.Dir.openDirAbsolute(io, locked, .{ .iterate = true });
+    defer locked_dir.close(io);
+    try locked_dir.setPermissions(io, .fromMode(0));
+    defer locked_dir.setPermissions(io, .fromMode(0o755)) catch |err| std.debug.panic("failed to unlock the directory: {s}", .{@errorName(err)});
+
+    try std.testing.expectError(error.PermissionDenied, collectBuildOutputPackageArchives(ctx, &package_paths));
+    try errors.expectExplained(ctx, error.PermissionDenied, .{ .subject = locked, .details = "no permission to read the build outputs" });
+}
+
+test "ScriptOutputCapture goes on without a log it cannot create" {
+    const th = @import("test_helpers.zig");
+    var ctx = mere.Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    ctx.verbose = true;
+    var probe: th.LogProbe = .{ .needle = "creating the build log" };
+    ctx.setEmitter(&probe.emitter);
+
+    var output = ScriptOutputCapture.init(&ctx, "/nonexistent-dir/build.log");
+    defer output.deinit();
+    try std.testing.expect(output.log_file == null);
+    try std.testing.expectEqual(@as(usize, 1), probe.seen);
 }
 
 test "finalizeResult reports partial failure and fires progress callback" {

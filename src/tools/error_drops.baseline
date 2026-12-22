@@ -5,7 +5,6 @@
 # A count may only go down. After removing sites, run
 #   zig build update-error-drops
 1 build_cache.zig
-10 build_orchestrator.zig
 5 cli/cli.zig
 1 cli/commands/install.zig
 1 cli/commands/search.zig
