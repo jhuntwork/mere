@@ -51,6 +51,7 @@ test {
     _ = @import("profile_layout.zig");
     _ = @import("publish.zig");
     _ = @import("recipe.zig");
+    _ = @import("release.zig");
     _ = @import("repodb.zig");
     _ = @import("repo_history.zig");
     _ = @import("repo_sync.zig");

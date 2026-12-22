@@ -115,20 +115,12 @@ pub const RepoDB = struct {
             .read_only = read_only,
         };
 
-        self.open() catch {
-            return ctx.fail(RepoDBError.FileSystem, db_path, "failed to open repository db");
-        };
+        try self.open();
 
         // Only initialize schema for read-write databases (import, repo remove, bootstrap).
         // Read-only consumers (install, build, resolve) must not write to the DB.
         if (!read_only) {
-            self.initSchema() catch |err| {
-                return switch (err) {
-                    error.OutOfMemory => ctx.fail(RepoDBError.OutOfMemory, db_path, "failed to initialize repository schema"),
-                    error.InvalidInput => ctx.fail(RepoDBError.InvalidInput, db_path, "repository database schema is outdated or invalid"),
-                    else => ctx.fail(RepoDBError.CorruptData, db_path, "failed to initialize repository schema"),
-                };
-            };
+            try self.initSchema();
         }
 
         return self;
@@ -166,21 +158,35 @@ pub const RepoDB = struct {
             .read_only = true,
         };
 
-        self.openFromBytes(bytes) catch {
-            return ctx.fail(RepoDBError.CorruptData, db_path, "failed to open repository db from verified bytes");
-        };
+        try self.openFromBytes(bytes);
 
         return self;
     }
 
+    /// Records why an sqlite call failed and returns `err`, or OutOfMemory
+    /// when that is the reason. sqlite keeps only the last call's reason, so
+    /// this comes before any other call on the connection.
+    fn sqliteFailure(self: *RepoDB, err: RepoDBError, comptime what: []const u8) RepoDBError {
+        return self.sqliteFailureWith(err, what, c.sqlite3_errcode(self.db), c.sqlite3_errmsg(self.db));
+    }
+
+    fn sqliteFailureWith(self: *RepoDB, err: RepoDBError, comptime what: []const u8, rc: c_int, reason: [*c]const u8) RepoDBError {
+        if (rc == c.SQLITE_NOMEM) return RepoDBError.OutOfMemory;
+        return self.ctx.failFmt(err, self.db_path, what ++ ": {s}", .{std.mem.span(reason)});
+    }
+
     fn openFromBytes(self: *RepoDB, bytes: []const u8) !void {
+        // Asking sqlite for no memory at all looks like running out of it.
+        if (bytes.len == 0) return self.ctx.fail(RepoDBError.CorruptData, self.db_path, "the repository database is empty");
+
         const rc_open = c.sqlite3_open_v2(":memory:", &self.db, c.SQLITE_OPEN_READWRITE, null);
         if (rc_open != c.SQLITE_OK) {
+            const failure = self.sqliteFailure(RepoDBError.CorruptData, "failed to open repository db from verified bytes");
             if (self.db != null) {
                 _ = c.sqlite3_close(self.db);
             }
             self.db = null;
-            return RepoDBError.FileSystem;
+            return failure;
         }
 
         const buf_size: c.sqlite3_int64 = @intCast(bytes.len);
@@ -200,7 +206,7 @@ pub const RepoDB = struct {
             // already freed sqlite_buf itself.
             _ = c.sqlite3_close(self.db);
             self.db = null;
-            return RepoDBError.FileSystem;
+            return self.sqliteFailureWith(RepoDBError.CorruptData, "failed to open repository db from verified bytes", rc, c.sqlite3_errstr(rc));
         }
     }
 
@@ -219,20 +225,19 @@ pub const RepoDB = struct {
         const rc = c.sqlite3_open_v2(@as([*c]const u8, c_path.ptr), &self.db, flags, null);
 
         if (rc != c.SQLITE_OK) {
+            const failure = self.sqliteFailure(RepoDBError.FileSystem, "failed to open repository db");
             if (self.db != null) {
                 _ = c.sqlite3_close(self.db);
             }
             self.db = null;
-            return RepoDBError.FileSystem;
+            return failure;
         }
     }
 
     fn initSchema(self: *RepoDB) !void {
-        var err_msg: [*c]u8 = null;
-        const exec_rc = c.sqlite3_exec(self.db, schema, null, null, &err_msg);
+        const exec_rc = c.sqlite3_exec(self.db, schema, null, null, null);
         if (exec_rc != c.SQLITE_OK) {
-            if (err_msg != null) c.sqlite3_free(err_msg);
-            return RepoDBError.CorruptData;
+            return self.sqliteFailure(RepoDBError.CorruptData, "failed to initialize repository schema");
         }
 
         // Normalize databases created before schema_version had a uniqueness
@@ -246,11 +251,11 @@ pub const RepoDB = struct {
             "ON schema_version(version);" ++
             "INSERT OR IGNORE INTO schema_version (version) VALUES (1);" ++
             "COMMIT;";
-        const version_rc = c.sqlite3_exec(self.db, schema_version_migration, null, null, &err_msg);
+        const version_rc = c.sqlite3_exec(self.db, schema_version_migration, null, null, null);
         if (version_rc != c.SQLITE_OK) {
-            if (err_msg != null) c.sqlite3_free(err_msg);
+            const failure = self.sqliteFailure(RepoDBError.CorruptData, "failed to initialize repository schema");
             _ = c.sqlite3_exec(self.db, "ROLLBACK;", null, null, null);
-            return RepoDBError.CorruptData;
+            return failure;
         }
 
         try self.validateRequiredSchema();
@@ -263,21 +268,21 @@ pub const RepoDB = struct {
         var stmt: ?*c.sqlite3_stmt = null;
         const rc = c.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null);
         if (rc != c.SQLITE_OK or stmt == null) {
-            return RepoDBError.CorruptData;
+            return self.sqliteFailure(RepoDBError.CorruptData, "failed to initialize repository schema");
         }
         defer _ = c.sqlite3_finalize(stmt.?);
 
         const step = c.sqlite3_step(stmt.?);
         if (step == c.SQLITE_ROW) return;
-        if (step == c.SQLITE_DONE) return RepoDBError.InvalidInput;
-        return RepoDBError.CorruptData;
+        if (step == c.SQLITE_DONE) return self.ctx.fail(RepoDBError.InvalidInput, self.db_path, "repository database schema is outdated or invalid");
+        return self.sqliteFailure(RepoDBError.CorruptData, "failed to initialize repository schema");
     }
 
     pub fn prepareStatement(self: *RepoDB, sql: []const u8) !?*c.sqlite3_stmt {
         var stmt: ?*c.sqlite3_stmt = null;
         const prepare_rc = c.sqlite3_prepare_v2(self.db, sql.ptr, @intCast(sql.len), &stmt, null);
         if (prepare_rc != c.SQLITE_OK) {
-            return RepoDBError.CorruptData;
+            return self.sqliteFailure(RepoDBError.CorruptData, "failed to query the repository database");
         }
         return stmt;
     }
@@ -289,6 +294,22 @@ pub const RepoDB = struct {
         }
         self.ctx.allocator.free(self.db_path);
         // Do not destroy(self) here; owner is responsible for freeing memory.
+    }
+
+    pub const Listed = struct { name: []const u8, version: []const u8, release: u32 };
+
+    pub fn listed(pkg: *const package.Package) Listed {
+        return .{ .name = pkg.name orelse "", .version = pkg.version orelse "", .release = pkg.release orelse 0 };
+    }
+
+    /// Whether `a` is a newer version than `b`. Fails, naming the package and
+    /// its version, when one of them cannot be compared.
+    pub fn isNewer(self: *RepoDB, a: Listed, b: Listed) error{InvalidInput}!bool {
+        const order = ver.comparePackageVersions(a.version, a.release, b.version, b.release) catch |err| {
+            const malformed = if (ver.parseEpoch(a.version)) |_| b else |_| a;
+            return self.ctx.failFmt(err, malformed.name, "the repository lists it with a malformed version: {s}", .{malformed.version});
+        };
+        return order == .greater;
     }
 
     pub fn getPackagesByName(self: *RepoDB, allocator: std.mem.Allocator, pkg_name: []const u8) !std.ArrayList(package.Package) {
@@ -344,15 +365,7 @@ pub const RepoDB = struct {
         var best_idx: usize = 0;
         for (candidates.items[1..], 1..) |candidate, idx| {
             const best = candidates.items[best_idx];
-            const cmp = ver.comparePackageVersions(
-                candidate.version orelse "",
-                candidate.release orelse 0,
-                best.version orelse "",
-                best.release orelse 0,
-            ) catch return RepoDBError.InvalidInput;
-            if (cmp == .greater) {
-                best_idx = idx;
-            }
+            if (try self.isNewer(listed(&candidate), listed(&best))) best_idx = idx;
         }
 
         // Move the best package out of the list before cleanup
@@ -413,13 +426,7 @@ pub const RepoDB = struct {
         var best_idx: usize = 0;
         for (candidates.items[1..], 1..) |candidate, idx| {
             const best = candidates.items[best_idx].pkg;
-            const cmp = ver.comparePackageVersions(
-                candidate.pkg.version orelse "",
-                candidate.pkg.release orelse 0,
-                best.version orelse "",
-                best.release orelse 0,
-            ) catch return RepoDBError.InvalidInput;
-            if (cmp == .greater) best_idx = idx;
+            if (try self.isNewer(listed(&candidate.pkg), listed(&best))) best_idx = idx;
         }
 
         var result = candidates.items[best_idx].pkg;
@@ -436,7 +443,7 @@ pub const RepoDB = struct {
         keep_count: u32,
     ) !std.ArrayList(package.Package) {
         if (self.db == null) return RepoDBError.FileSystem;
-        if (keep_count == 0) return RepoDBError.InvalidInput;
+        if (keep_count == 0) return self.ctx.fail(RepoDBError.InvalidInput, pkg_name, "asked for none of its versions");
 
         const sql =
             \\SELECT id, name, version, release, arch, signature, content_hash, archive_hash
@@ -494,13 +501,7 @@ pub const RepoDB = struct {
                     best_idx = idx;
                     continue;
                 }
-                const cmp = ver.comparePackageVersions(
-                    candidate.pkg.version orelse "",
-                    candidate.pkg.release orelse 0,
-                    best.version orelse "",
-                    best.release orelse 0,
-                ) catch return RepoDBError.InvalidInput;
-                if (cmp == .greater) best_idx = idx;
+                if (try self.isNewer(listed(&candidate.pkg), listed(&best))) best_idx = idx;
             }
 
             var result = candidates.items[best_idx].pkg;
@@ -685,10 +686,11 @@ pub const RepoDB = struct {
         var best_idx: usize = 0;
         for (candidates.items[1..], 1..) |cand, idx| {
             const best = candidates.items[best_idx];
-            const cmp = ver.comparePackageVersions(cand.version_str, cand.rel, best.version_str, best.rel) catch return RepoDBError.InvalidInput;
-            if (cmp == .greater) {
-                best_idx = idx;
-            }
+            const newer = try self.isNewer(
+                .{ .name = pkg_name, .version = cand.version_str, .release = cand.rel },
+                .{ .name = pkg_name, .version = best.version_str, .release = best.rel },
+            );
+            if (newer) best_idx = idx;
         }
 
         const pkg_id = candidates.items[best_idx].id;
@@ -717,9 +719,7 @@ pub const RepoDB = struct {
             const dep_type = std.mem.span(dep_type_ptr);
             const dep_resource = std.mem.span(dep_resource_ptr);
 
-            const dep_type_obj = package.DependencyType.fromString(dep_type) catch {
-                return RepoDBError.InvalidInput;
-            };
+            const dep_type_obj = try self.dependencyType(pkg_name, dep_type);
 
             const dep_version = if (dep_version_ptr != null) std.mem.span(dep_version_ptr) else null;
             var dep = package.Dependency.initWithConstraint(allocator, dep_resource, dep_type_obj, dep_version) catch {
@@ -779,9 +779,7 @@ pub const RepoDB = struct {
             const version_constraint_ptr = c.sqlite3_column_text(stmt.?, 3);
             if (dep_type_ptr == null or dep_resource_ptr == null or target_type_ptr == null) continue;
 
-            const dep_type = package.DependencyType.fromString(std.mem.span(dep_type_ptr)) catch {
-                return RepoDBError.InvalidInput;
-            };
+            const dep_type = try self.dependencyType(pkg_name, std.mem.span(dep_type_ptr));
             const dep_resource = try allocator.dupe(u8, std.mem.span(dep_resource_ptr));
             errdefer allocator.free(dep_resource);
             const target_type = try allocator.dupe(u8, std.mem.span(target_type_ptr));
@@ -857,15 +855,7 @@ pub const RepoDB = struct {
         var best_idx: usize = 0;
         for (candidates.items[1..], 1..) |candidate, idx| {
             const best = candidates.items[best_idx];
-            const cmp = ver.comparePackageVersions(
-                candidate.version orelse "",
-                candidate.release orelse 0,
-                best.version orelse "",
-                best.release orelse 0,
-            ) catch return RepoDBError.InvalidInput;
-            if (cmp == .greater) {
-                best_idx = idx;
-            }
+            if (try self.isNewer(listed(&candidate), listed(&best))) best_idx = idx;
         }
 
         // Move the best package out of the list before cleanup
@@ -951,15 +941,7 @@ pub const RepoDB = struct {
         var best_idx: usize = 0;
         for (candidates.items[1..], 1..) |candidate, idx| {
             const best = candidates.items[best_idx];
-            const cmp = ver.comparePackageVersions(
-                candidate.version orelse "",
-                candidate.release orelse 0,
-                best.version orelse "",
-                best.release orelse 0,
-            ) catch return RepoDBError.InvalidInput;
-            if (cmp == .greater) {
-                best_idx = idx;
-            }
+            if (try self.isNewer(listed(&candidate), listed(&best))) best_idx = idx;
         }
 
         // Move the best package out of the list before cleanup
@@ -1206,12 +1188,22 @@ pub const RepoDB = struct {
         return pkg_id;
     }
 
+    fn dependencyType(self: *RepoDB, pkg_name: []const u8, text: []const u8) RepoDBError!package.DependencyType {
+        return package.DependencyType.fromString(text) catch
+            self.ctx.failFmt(RepoDBError.InvalidInput, pkg_name, "the repository lists a dependency of an unknown type: {s}", .{text});
+    }
+
+    fn incompleteRow(self: *RepoDB, name_ptr: [*c]const u8) RepoDBError {
+        const subject = if (name_ptr != null) std.mem.span(name_ptr) else self.db_path;
+        return self.ctx.fail(RepoDBError.InvalidInput, subject, "the repository's entry for the package is incomplete");
+    }
+
     fn parsePackageFromRowOffset(self: *RepoDB, stmt: *c.sqlite3_stmt, base_col: c_int) !package.Package {
         const name_ptr = c.sqlite3_column_text(stmt, base_col + 0);
         const version_ptr = c.sqlite3_column_text(stmt, base_col + 1);
         const release = c.sqlite3_column_int(stmt, base_col + 2);
         if (release < 0) {
-            return RepoDBError.InvalidInput;
+            return self.incompleteRow(name_ptr);
         }
         const arch_ptr = c.sqlite3_column_text(stmt, base_col + 3);
         const signature_blob = c.sqlite3_column_blob(stmt, base_col + 4);
@@ -1219,7 +1211,7 @@ pub const RepoDB = struct {
         const archive_hash_ptr = c.sqlite3_column_text(stmt, base_col + 6);
 
         if (name_ptr == null or version_ptr == null or arch_ptr == null or signature_blob == null) {
-            return RepoDBError.InvalidInput;
+            return self.incompleteRow(name_ptr);
         }
 
         const name = self.ctx.allocator.dupe(u8, std.mem.span(name_ptr)) catch {
@@ -1241,7 +1233,7 @@ pub const RepoDB = struct {
         const sig_len_c = c.sqlite3_column_bytes(stmt, base_col + 4);
         const sig_len = @as(usize, @intCast(sig_len_c));
         if (sig_len == 0) {
-            return RepoDBError.InvalidInput;
+            return self.incompleteRow(name_ptr);
         }
         const sig_buf = self.ctx.allocator.alloc(u8, sig_len) catch {
             return RepoDBError.OutOfMemory;
@@ -1253,14 +1245,14 @@ pub const RepoDB = struct {
         const signature = sig_buf[0..sig_len];
 
         if (content_hash_ptr == null) {
-            return RepoDBError.InvalidInput;
+            return self.incompleteRow(name_ptr);
         }
         const content_hash = self.ctx.allocator.dupe(u8, std.mem.span(content_hash_ptr)) catch {
             return RepoDBError.OutOfMemory;
         };
         errdefer self.ctx.allocator.free(content_hash);
         if (archive_hash_ptr == null) {
-            return RepoDBError.InvalidInput;
+            return self.incompleteRow(name_ptr);
         }
         const archive_hash = self.ctx.allocator.dupe(u8, std.mem.span(archive_hash_ptr)) catch {
             return RepoDBError.OutOfMemory;
@@ -1302,9 +1294,7 @@ pub const RepoDB = struct {
             const dep_version_ptr = c.sqlite3_column_text(dep_stmt.?, 2);
             if (dep_type_ptr == null or dep_resource_ptr == null) continue;
 
-            const dep_type = package.DependencyType.fromString(std.mem.span(dep_type_ptr)) catch {
-                return RepoDBError.InvalidInput;
-            };
+            const dep_type = try self.dependencyType(pkg.name orelse self.db_path, std.mem.span(dep_type_ptr));
             const dep_resource = std.mem.span(dep_resource_ptr);
 
             const dep_version = if (dep_version_ptr != null) std.mem.span(dep_version_ptr) else null;
@@ -1332,7 +1322,7 @@ pub const RepoDB = struct {
             if (prov_resource_ptr == null or prov_type_ptr == null) continue;
 
             const prov_type = package.ProvisionType.fromString(std.mem.span(prov_type_ptr)) catch {
-                return RepoDBError.InvalidInput;
+                return self.ctx.failFmt(RepoDBError.InvalidInput, pkg.name orelse self.db_path, "the repository lists a provision of an unknown type: {s}", .{std.mem.span(prov_type_ptr)});
             };
             const prov_resource = std.mem.span(prov_resource_ptr);
 
@@ -1520,7 +1510,7 @@ pub const RepoDB = struct {
         if (self.db == null) return RepoDBError.FileSystem;
 
         const sql = "SELECT DISTINCT name, arch FROM packages";
-        const stmt = self.prepareStatement(sql) catch return RepoDBError.CorruptData;
+        const stmt = try self.prepareStatement(sql);
         defer _ = c.sqlite3_finalize(stmt);
 
         while (c.sqlite3_step(stmt) == c.SQLITE_ROW) {
@@ -1856,6 +1846,121 @@ test "RepoDB init rejects outdated packages schema missing archive_hash" {
     }
 
     try std.testing.expectError(RepoDBError.InvalidInput, RepoDB.init(&test_env.ctx, db_path, false));
+    try errors.expectExplained(&test_env.ctx, error.InvalidInput, .{ .subject = db_path, .details = "schema is outdated" });
+}
+
+test "RepoDB says why a database cannot be opened, set up or queried" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+
+    const missing = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "missing.db" });
+    defer ctx.allocator.free(missing);
+    try std.testing.expectError(error.FileSystem, RepoDB.init(ctx, missing, true));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = missing, .details = "unable to open database file" });
+
+    try std.testing.expectError(error.CorruptData, RepoDB.initFromVerifiedBytes(ctx, "repo.db", ""));
+    try errors.expectExplained(ctx, error.CorruptData, .{ .subject = "repo.db", .details = "database is empty" });
+
+    const garbage = "this is not a database, only text that is long enough for sqlite to read a whole database header from it and see that it is not one";
+    const text = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "text.db" });
+    defer ctx.allocator.free(text);
+    {
+        var f = try path.makePathAndOpenFile(text);
+        defer f.close(path.currentIo());
+        try f.writeStreamingAll(path.currentIo(), garbage);
+    }
+    try std.testing.expectError(error.CorruptData, RepoDB.init(ctx, text, false));
+    try errors.expectExplained(ctx, error.CorruptData, .{ .subject = text, .details = "file is not a database" });
+
+    var db = try RepoDB.init(ctx, text, true);
+    defer {
+        db.deinit();
+        ctx.allocator.destroy(db);
+    }
+    try std.testing.expectError(error.CorruptData, db.getDistinctPackageNameArch(ctx.allocator));
+    try errors.expectExplained(ctx, error.CorruptData, .{ .subject = text, .details = "file is not a database" });
+}
+
+test "RepoDB names the package that has a dependency of an unknown type" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const db_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "unknown_type.db" });
+    defer ctx.allocator.free(db_path);
+    var db = try RepoDB.init(ctx, db_path, false);
+    defer {
+        db.deinit();
+        ctx.allocator.destroy(db);
+    }
+    const rows =
+        "INSERT INTO packages (id, name, version, release, arch, signature, content_hash, archive_hash) " ++
+        "VALUES (1, 'jq', '1.0', 1, 'x86_64', x'aa', 'h', 'ah');" ++
+        "INSERT INTO dependencies (source_package_id, dependency_type, target_resource, target_type) " ++
+        "VALUES (1, 'future-kind', 'libfoo', 'lib');";
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(db.db, rows, null, null, null));
+
+    const expected: errors.Explanation = .{ .subject = "jq", .details = "unknown type: future-kind" };
+    try std.testing.expectError(error.InvalidInput, db.getPackageExact("jq", "1.0", 1, "x86_64"));
+    try errors.expectExplained(ctx, error.InvalidInput, expected);
+    ctx.resetDiagnostics();
+    try std.testing.expectError(error.InvalidInput, db.getDependenciesForPackage(ctx.allocator, "jq"));
+    try errors.expectExplained(ctx, error.InvalidInput, expected);
+    ctx.resetDiagnostics();
+    try std.testing.expectError(error.InvalidInput, db.getDependenciesForPackageExact(ctx.allocator, "jq", "1.0", 1, "x86_64"));
+    try errors.expectExplained(ctx, error.InvalidInput, expected);
+}
+
+test "RepoDB names the package whose version cannot be compared" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const db_path = try std.fs.path.join(allocator, &.{ test_env.path, "malformed.db" });
+    defer allocator.free(db_path);
+    var db = try RepoDB.init(ctx, db_path, false);
+    defer {
+        db.deinit();
+        allocator.destroy(db);
+    }
+
+    // Once as the later row and once as the earlier one.
+    for ([_][2][]const u8{ .{ "1.0", "x:2.0" }, .{ "x:2.0", "1.0" } }, [_][]const u8{ "last", "first" }) |versions, name| {
+        for (versions) |version| {
+            var pkg = package.Package.init(ctx);
+            defer pkg.deinit();
+            pkg.name = try allocator.dupe(u8, name);
+            pkg.version = try allocator.dupe(u8, version);
+            pkg.release = 1;
+            pkg.arch = try allocator.dupe(u8, "x86_64");
+            pkg.signature = try allocator.dupe(u8, "sig");
+            pkg.content_hash = try allocator.dupe(u8, "h");
+            pkg.archive_hash = try allocator.dupe(u8, "ah");
+            _ = try db.insertPackage(&pkg, null);
+        }
+        const expected: errors.Explanation = .{ .subject = name, .details = "malformed version: x:2.0" };
+        try std.testing.expectError(error.InvalidInput, db.getLatestPackageByNameArch(allocator, name, "x86_64"));
+        try errors.expectExplained(ctx, error.InvalidInput, expected);
+        ctx.resetDiagnostics();
+        try std.testing.expectError(error.InvalidInput, db.getLatestPackagesByNameArch(allocator, name, "x86_64", 2));
+        try errors.expectExplained(ctx, error.InvalidInput, expected);
+        ctx.resetDiagnostics();
+        try std.testing.expectError(error.InvalidInput, db.getDependenciesForPackage(allocator, name));
+        try errors.expectExplained(ctx, error.InvalidInput, expected);
+        ctx.resetDiagnostics();
+    }
 }
 
 test "RepoDB deletePackage cascades to dependencies and provisions" {

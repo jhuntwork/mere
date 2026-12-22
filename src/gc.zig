@@ -444,7 +444,7 @@ fn collectReferencedPackageArchivesFromDb(
         return switch (err) {
             error.OutOfMemory => ctx.fail(GCError.OutOfMemory, db_path, "failed to open repository database"),
             error.PermissionDenied => ctx.fail(GCError.PermissionDenied, db_path, "permission denied opening repository database"),
-            else => ctx.fail(GCError.FileSystem, db_path, "failed to open repository database"),
+            else => ctx.remapOrFail(err, GCError.FileSystem, db_path, "failed to open repository database"),
         };
     };
     defer {
