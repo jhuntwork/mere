@@ -320,9 +320,8 @@ pub fn stageNext(
         return switch (err) {
             error.OutOfMemory => ctx.fail(Error.OutOfMemory, dst_db_path, "failed to open staged database"),
             error.PermissionDenied => ctx.fail(Error.PermissionDenied, dst_db_path, "permission denied opening staged database"),
-            error.InvalidInput => ctx.fail(Error.InvalidInput, dst_db_path, "repository database schema is outdated or invalid"),
-            error.CorruptData => ctx.fail(Error.InvalidInput, dst_db_path, "repository database schema is outdated or invalid"),
-            else => ctx.fail(Error.FileSystem, dst_db_path, "failed to open staged database"),
+            error.InvalidInput, error.CorruptData => ctx.remapOrFail(err, Error.InvalidInput, dst_db_path, "repository database schema is outdated or invalid"),
+            else => ctx.remapOrFail(err, Error.FileSystem, dst_db_path, "failed to open staged database"),
         };
     };
 
@@ -353,7 +352,6 @@ pub fn pruneOldVersions(
 ) Error!u32 {
     const sqlite_db = db.db orelse return Error.FileSystem;
     const c = @import("repodb.zig").c;
-    const ver = @import("version.zig");
 
     // Fetch all package IDs with their version+release for this (name, arch).
     const find_sql =
@@ -413,13 +411,11 @@ pub fn pruneOldVersions(
                 continue;
             }
             const best = candidates.items[best_idx.?];
-            const cmp = ver.comparePackageVersions(
-                cand.version,
-                cand.release,
-                best.version,
-                best.release,
-            ) catch return Error.InvalidInput;
-            if (cmp == .greater) best_idx = idx;
+            const newer = try db.isNewer(
+                .{ .name = name, .version = cand.version, .release = cand.release },
+                .{ .name = name, .version = best.version, .release = best.release },
+            );
+            if (newer) best_idx = idx;
         }
         if (best_idx) |idx| {
             candidates.items[idx].keep = true;
@@ -507,6 +503,25 @@ test "stageNextState uses .next and copies current db" {
     const staged_db_path = try std.fs.path.join(test_env.ctx.allocator, &.{ staged.state_path, REPO_DB_FILENAME });
     defer test_env.ctx.allocator.free(staged_db_path);
     try std.Io.Dir.accessAbsolute(path_mod.currentIo(), staged_db_path, .{});
+}
+
+test "stageNext says why the current database cannot be staged" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const db_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "repo", REPO_DB_FILENAME });
+    defer ctx.allocator.free(db_path);
+    {
+        var f = try path_mod.makePathAndOpenFile(db_path);
+        defer f.close(path_mod.currentIo());
+        try f.writeStreamingAll(path_mod.currentIo(), "this is not a database, only text that is long enough for sqlite to read a whole database header from it and see that it is not one");
+    }
+    try std.testing.expectError(error.InvalidInput, stageNext(ctx, std.fs.path.dirname(db_path).?));
+    try @import("errors.zig").expectExplained(ctx, error.InvalidInput, .{ .details = "file is not a database" });
 }
 
 test "Staged.commit writes db and sig to repo root" {

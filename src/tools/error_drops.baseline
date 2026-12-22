@@ -21,10 +21,8 @@
 5 mere.zig
 2 package.zig
 1 profile.zig
-4 release.zig
-1 repo_history.zig
+3 release.zig
 2 repo_sources.zig
-7 repodb.zig
 2 resolver.zig
 1 scratch.zig
 3 sign.zig

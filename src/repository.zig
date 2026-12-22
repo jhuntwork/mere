@@ -120,6 +120,7 @@ pub const Repository = struct {
                 error.InvalidInput => Error.InvalidInput,
                 error.CorruptData => Error.CorruptData,
                 error.SignatureInvalid => Error.SignatureInvalid,
+                error.FileSystem => Error.FileSystem,
                 else => ctx.fail(Error.FileSystem, active_paths.db_path, "failed to open repository database"),
             };
         };

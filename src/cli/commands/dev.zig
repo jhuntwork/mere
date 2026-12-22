@@ -444,7 +444,7 @@ fn performRepoRemove(ctx: *mere.Context, repo_name: []const u8, pkg_name: []cons
         return switch (err) {
             error.OutOfMemory => RepoError.OutOfMemory,
             error.PermissionDenied => RepoError.PermissionDenied,
-            else => RepoError.FileSystem,
+            else => ctx.remapOrFail(err, RepoError.FileSystem, repo_dir, "failed to stage the repository database"),
         };
     };
     defer staged.deinit();

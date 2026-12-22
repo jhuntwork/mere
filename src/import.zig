@@ -122,13 +122,10 @@ pub fn bootstrapRepoSource(ctx: *Context, repo_path: []const u8) !void {
         return ctx.fail(ImportError.FileSystem, packages_dir, "failed to create repo packages directory");
     };
 
-    var repo = Repository.init(ctx, repo_path, false) catch {
-        const diag = ctx.getDiagnosticContext();
-        if (diag.details == null) {
-            ctx.setDiagnosticContext(repo_path, "failed to initialize repository");
-        }
+    var repo = Repository.init(ctx, repo_path, false) catch |err| {
         if (!existed) ctx.ignore(std.Io.Dir.cwd().deleteTree(io, repo_path), "removing a new repository that failed to initialize");
-        return ImportError.FileSystem;
+        if (err == error.OutOfMemory) return ImportError.OutOfMemory;
+        return ctx.remapOrFail(err, ImportError.FileSystem, repo_path, "failed to initialize repository");
     };
     repo.deinit();
 
@@ -800,9 +797,9 @@ fn insertPruneAndCommit(
     var staged = repo_history.stageNext(ctx, repo_dir) catch |err| {
         return switch (err) {
             error.OutOfMemory => ctx.fail(ImportError.OutOfMemory, repo_dir, "failed to stage next state"),
-            error.PermissionDenied => ctx.fail(ImportError.FileSystem, repo_dir, "permission denied staging next state"),
-            error.InvalidInput => ctx.fail(ImportError.InvalidInput, repo_dir, "repository database schema is outdated or invalid"),
-            else => ctx.fail(ImportError.FileSystem, repo_dir, "failed to stage next state"),
+            error.PermissionDenied => ctx.remapOrFail(err, ImportError.FileSystem, repo_dir, "permission denied staging next state"),
+            error.InvalidInput => ctx.remapOrFail(err, ImportError.InvalidInput, repo_dir, "repository database schema is outdated or invalid"),
+            else => ctx.remapOrFail(err, ImportError.FileSystem, repo_dir, "failed to stage next state"),
         };
     };
     defer staged.deinit();
@@ -842,7 +839,7 @@ fn insertPruneAndCommit(
             repo_history.DEFAULT_KEEP_VERSIONS,
         ) catch |prune_err| {
             ctx.debug("auto-prune failed: {}", .{prune_err});
-            return ctx.fail(ImportError.FileSystem, pair.name, "failed to auto-prune old package versions");
+            return ctx.remapOrFail(prune_err, ImportError.FileSystem, pair.name, "failed to auto-prune old package versions");
         };
         pruned_total += pruned;
         if (pruned > 0) {
@@ -2298,4 +2295,23 @@ test "buildPropertiesJson releases its allocations on every failure point" {
     try data.populateRecipeMetadata("desc with \"quotes\"", "https://example.org", &.{ "MIT", "GPL-2.0" }, &.{ "https://example.org/a.tar.xz", "https://example.org/b" });
     try meta.writeFile(a, dir, &data);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, sweepPropertiesJson, .{ dir, env.path });
+}
+
+test "importing says why the repository database cannot be staged" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const db_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "repo", "repo.db" });
+    defer ctx.allocator.free(db_path);
+    {
+        var f = try p.makePathAndOpenFile(db_path);
+        defer f.close(p.currentIo());
+        try f.writeStreamingAll(p.currentIo(), "this is not a database, only text that is long enough for sqlite to read a whole database header from it and see that it is not one");
+    }
+    try std.testing.expectError(error.InvalidInput, insertPruneAndCommit(ctx, std.fs.path.dirname(db_path).?, &.{}, false));
+    try @import("errors.zig").expectExplained(ctx, error.InvalidInput, .{ .details = "file is not a database" });
 }

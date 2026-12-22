@@ -48,6 +48,7 @@ fn selectPackagesWithRetention(ctx: *Context, db: *repodb.RepoDB, keep_count: u3
             error.PermissionDenied => ReleaseError.PermissionDenied,
             error.InvalidInput => ReleaseError.InvalidInput,
             error.SignatureInvalid => ReleaseError.SignatureInvalid,
+            error.CorruptData => ctx.remapOrFail(err, ReleaseError.CorruptData, "dev repo", "failed to enumerate packages in dev repository"),
             else => ctx.fail(ReleaseError.FileSystem, "dev repo", "failed to enumerate packages in dev repository"),
         };
     };
@@ -70,6 +71,7 @@ fn selectPackagesWithRetention(ctx: *Context, db: *repodb.RepoDB, keep_count: u3
             return switch (err) {
                 error.OutOfMemory => ReleaseError.OutOfMemory,
                 error.PermissionDenied => ReleaseError.PermissionDenied,
+                error.InvalidInput => ctx.remapOrFail(err, ReleaseError.InvalidInput, pair.name, "failed to select latest package versions"),
                 error.PackageNotFound => ctx.fail(ReleaseError.InvalidInput, pair.name, "package disappeared from dev repository during publish"),
                 else => ctx.fail(ReleaseError.FileSystem, pair.name, "failed to select latest package versions"),
             };
@@ -186,7 +188,6 @@ fn collectPruneCandidates(ctx: *Context, db: *repodb.RepoDB, name: []const u8, a
     // Fetch all packages for this (name, arch), then use version comparison
     // to identify which ones will be pruned (same logic as pruneOldVersions).
     const sqlite_db = db.db orelse return ReleaseError.FileSystem;
-    const ver = @import("version.zig");
 
     const sql =
         \\SELECT name, version, release, arch, archive_hash
@@ -210,10 +211,8 @@ fn collectPruneCandidates(ctx: *Context, db: *repodb.RepoDB, name: []const u8, a
 
     var candidates: std.ArrayList(Candidate) = .empty;
     defer {
-        for (candidates.items) |*cand| {
-            if (!cand.keep) continue; // kept ones transferred to result
-            cand.pkg.deinit();
-        }
+        // One moved to the result has left an empty package behind.
+        for (candidates.items) |*cand| cand.pkg.deinit();
         candidates.deinit(ctx.allocator);
     }
 
@@ -236,16 +235,7 @@ fn collectPruneCandidates(ctx: *Context, db: *repodb.RepoDB, name: []const u8, a
         candidates.append(ctx.allocator, .{ .pkg = pkg, .keep = false }) catch return ReleaseError.OutOfMemory;
     }
 
-    if (candidates.items.len <= keep_count) {
-        // Nothing to prune — mark all as kept so defer doesn't deinit them,
-        // then return empty.
-        for (candidates.items) |*cand| cand.keep = true;
-        // Actually we need to deinit them since we're not returning them.
-        for (candidates.items) |*cand| {
-            cand.keep = false; // let defer handle cleanup
-        }
-        return .empty;
-    }
+    if (candidates.items.len <= keep_count) return .empty;
 
     // Mark the top keep_count by version.
     var kept: u32 = 0;
@@ -258,13 +248,7 @@ fn collectPruneCandidates(ctx: *Context, db: *repodb.RepoDB, name: []const u8, a
                 continue;
             }
             const best = candidates.items[best_idx.?];
-            const cmp = ver.comparePackageVersions(
-                cand.pkg.version orelse "",
-                cand.pkg.release orelse 0,
-                best.pkg.version orelse "",
-                best.pkg.release orelse 0,
-            ) catch return ReleaseError.InvalidInput;
-            if (cmp == .greater) best_idx = idx;
+            if (try db.isNewer(repodb.RepoDB.listed(&cand.pkg), repodb.RepoDB.listed(&best.pkg))) best_idx = idx;
         }
         if (best_idx) |idx| {
             candidates.items[idx].keep = true;
@@ -281,9 +265,7 @@ fn collectPruneCandidates(ctx: *Context, db: *repodb.RepoDB, name: []const u8, a
     for (candidates.items) |*cand| {
         if (!cand.keep) {
             result.append(ctx.allocator, cand.pkg) catch return ReleaseError.OutOfMemory;
-            // Prevent defer from deiniting transferred packages
             cand.pkg = package.Package.init(ctx);
-            cand.keep = true;
         }
     }
 
@@ -318,7 +300,7 @@ pub fn publish(ctx: *Context, dev_repo_dir: []const u8, output_dir: []const u8) 
             error.InvalidInput => ctx.fail(ReleaseError.InvalidInput, dev_repo_dir, "dev repo has no repo.db; nothing to publish"),
             error.CorruptData => ReleaseError.CorruptData,
             error.SignatureInvalid => ReleaseError.SignatureInvalid,
-            else => ctx.fail(ReleaseError.FileSystem, dev_repo_dir, "failed to open dev repository"),
+            else => ctx.remapOrFail(err, ReleaseError.FileSystem, dev_repo_dir, "failed to open dev repository"),
         };
     };
     defer dev_repo.deinit();
@@ -353,8 +335,9 @@ pub fn publish(ctx: *Context, dev_repo_dir: []const u8, output_dir: []const u8) 
 
     // Bootstrap the output directory (idempotent: creates repo.db +
     // packages/ with schema if missing, no-ops if already present).
-    import_mod.bootstrapRepoSource(ctx, output_dir) catch {
-        return ctx.fail(ReleaseError.FileSystem, output_dir, "failed to initialize release output directory");
+    import_mod.bootstrapRepoSource(ctx, output_dir) catch |err| {
+        if (err == error.OutOfMemory) return ReleaseError.OutOfMemory;
+        return ctx.remapOrFail(err, ReleaseError.FileSystem, output_dir, "failed to initialize release output directory");
     };
 
     // Acquire the output repo's exclusive lock and stage the next db state.
@@ -365,7 +348,7 @@ pub fn publish(ctx: *Context, dev_repo_dir: []const u8, output_dir: []const u8) 
             error.OutOfMemory => ReleaseError.OutOfMemory,
             error.PermissionDenied => ReleaseError.PermissionDenied,
             error.InvalidInput => ReleaseError.InvalidInput,
-            else => ctx.fail(ReleaseError.FileSystem, output_dir, "failed to stage release output state"),
+            else => ctx.remapOrFail(err, ReleaseError.FileSystem, output_dir, "failed to stage release output state"),
         };
     };
     defer staged.deinit();
@@ -411,6 +394,7 @@ pub fn publish(ctx: *Context, dev_repo_dir: []const u8, output_dir: []const u8) 
     var pairs = staged.db.getDistinctPackageNameArch(ctx.allocator) catch |err| {
         return switch (err) {
             error.OutOfMemory => ReleaseError.OutOfMemory,
+            error.CorruptData => ctx.remapOrFail(err, ReleaseError.CorruptData, output_dir, "failed to enumerate packages for retention"),
             else => ctx.fail(ReleaseError.FileSystem, output_dir, "failed to enumerate packages for retention"),
         };
     };
@@ -442,7 +426,7 @@ pub fn publish(ctx: *Context, dev_repo_dir: []const u8, output_dir: []const u8) 
         ) catch |err| {
             return switch (err) {
                 error.OutOfMemory => ReleaseError.OutOfMemory,
-                else => ctx.fail(ReleaseError.FileSystem, pair.name, "failed to prune old package versions"),
+                else => ctx.remapOrFail(err, ReleaseError.FileSystem, pair.name, "failed to prune old package versions"),
             };
         };
 
@@ -539,6 +523,9 @@ test "publish carries real imported packages through to a signed release output"
         const result = try th.setupTestImport(ctx, &pkg, test_env, archive_name);
         ctx.allocator.free(result.db_path);
         ctx.allocator.free(result.pkg_path);
+        // The context borrows this path; without it, publish uses the same
+        // key from its default place.
+        ctx.signing_key_path = null;
         ctx.allocator.free(result.secret_key_path);
     }
 
@@ -633,6 +620,58 @@ test "publish applies its own keep-count retention independent of dev-repo impor
         gadgets.deinit(ctx.allocator);
     }
     try std.testing.expectEqual(@as(usize, 1), gadgets.items.len);
+}
+
+test "publish names a package whose version cannot be compared with the published ones" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const output_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "release-output" });
+    defer ctx.allocator.free(output_dir);
+
+    const good_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "good" });
+    defer ctx.allocator.free(good_dir);
+    for ([_][]const u8{ "1.0", "1.1", "1.2" }) |version| {
+        try insertFakeDevPackage(ctx, good_dir, "widget", version, "x86_64", version);
+    }
+    try publish(ctx, good_dir, output_dir);
+
+    // The only build in this repository, so nothing compares it until the
+    // retention pass over the output.
+    const bad_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "bad" });
+    defer ctx.allocator.free(bad_dir);
+    try insertFakeDevPackage(ctx, bad_dir, "widget", "x:2.0", "x86_64", "bad");
+    try std.testing.expectError(error.InvalidInput, publish(ctx, bad_dir, output_dir));
+    try @import("errors.zig").expectExplained(ctx, error.InvalidInput, .{ .subject = "widget", .details = "malformed version: x:2.0" });
+}
+
+test "publish says why the output database cannot be opened" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const dev_repo_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "dev-repo" });
+    defer ctx.allocator.free(dev_repo_dir);
+    try insertFakeDevPackage(ctx, dev_repo_dir, "widget", "1.0", "x86_64", "widget");
+
+    const output_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "release-output" });
+    defer ctx.allocator.free(output_dir);
+    const db_path = try std.fs.path.join(ctx.allocator, &.{ output_dir, "repo.db" });
+    defer ctx.allocator.free(db_path);
+    {
+        var f = try p.makePathAndOpenFile(db_path);
+        defer f.close(p.currentIo());
+        try f.writeStreamingAll(p.currentIo(), "this is not a database, only text that is long enough for sqlite to read a whole database header from it and see that it is not one");
+    }
+    try std.testing.expectError(error.FileSystem, publish(ctx, dev_repo_dir, output_dir));
+    try @import("errors.zig").expectExplained(ctx, error.FileSystem, .{ .subject = db_path, .details = "file is not a database" });
 }
 
 test "publish fails loudly when a selected archive is missing from the dev repo pool" {
@@ -739,7 +778,7 @@ test "publish carries properties from dev repo through to release output" {
         pkg.name = try ctx.allocator.dupe(u8, "proptest");
         pkg.version = try ctx.allocator.dupe(u8, "2.0.0");
         pkg.release = 1;
-        pkg.arch = try ctx.allocator.dupe(u8, @import("builtin").cpu.arch.genericName());
+        pkg.arch = try ctx.allocator.dupe(u8, @import("test_helpers.zig").host_arch);
         pkg.content_hash = try ctx.allocator.dupe(u8, "deadbeef");
         pkg.archive_hash = try ctx.allocator.dupe(u8, archive_hash_hex);
         pkg.signature = try ctx.allocator.dupe(u8, repeat("aa", 64));
@@ -755,7 +794,11 @@ test "publish carries properties from dev repo through to release output" {
         defer ctx.allocator.free(canonical_name);
         const archive_path = try std.fs.path.join(ctx.allocator, &.{ packages_dir, canonical_name });
         defer ctx.allocator.free(archive_path);
-        try p.writeFileAbsolute(archive_path, content);
+        {
+            var f = try std.Io.Dir.createFileAbsolute(p.currentIo(), archive_path, .{});
+            defer f.close(p.currentIo());
+            try f.writeStreamingAll(p.currentIo(), content);
+        }
     }
 
     const output_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "release-output" });
@@ -772,7 +815,7 @@ test "publish carries properties from dev repo through to release output" {
         "proptest",
         "2.0.0",
         1,
-        @import("builtin").cpu.arch.genericName(),
+        @import("test_helpers.zig").host_arch,
     );
     defer if (got_props) |gp| ctx.allocator.free(gp);
 
