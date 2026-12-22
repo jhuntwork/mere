@@ -4,6 +4,7 @@ const errors = @import("errors.zig");
 const path_mod = @import("path.zig");
 const scratch = @import("scratch.zig");
 const Context = @import("mere.zig").Context;
+const ui = @import("ui/mod.zig");
 const posix = std.posix;
 
 const linux = std.os.linux;
@@ -40,13 +41,13 @@ fn buildEnvBasePath(allocator: std.mem.Allocator, xdg_runtime: ?[]const u8) ![]c
 // refuse to use it. Anything already at that path that is a symlink, is owned
 // by someone else, or grants group/other access is treated as hostile rather
 // than reused.
-fn ensurePrivateBaseDir(base: []const u8) EnvError!void {
+fn ensurePrivateBaseDir(ctx: *Context, base: []const u8) EnvError!void {
     const base_c = toCString(base) catch return EnvError.OutOfMemory;
     defer std.heap.page_allocator.free(base_c);
 
     switch (linux.errno(linux.mkdir(base_c.ptr, 0o700))) {
         .SUCCESS, .EXIST => {},
-        else => return EnvError.SessionSetupError,
+        else => |e| return failNamespaceSetup(ctx, EnvError.SessionSetupError, base, "creating the session directory", errnoName(e), false),
     }
 
     // AT_SYMLINK_NOFOLLOW: a symlink planted at this path must be rejected,
@@ -61,14 +62,15 @@ fn ensurePrivateBaseDir(base: []const u8) EnvError!void {
         want,
         &stx,
     );
-    if (std.posix.errno(rc) != .SUCCESS) return EnvError.SessionSetupError;
+    const stat_errno = linux.errno(rc);
+    if (stat_errno != .SUCCESS) return failNamespaceSetup(ctx, EnvError.SessionSetupError, base, "checking the session directory", errnoName(stat_errno), false);
     // Support varies by filesystem, so confirm the kernel actually filled the
     // fields we are about to make a trust decision on.
-    if (!stx.mask.TYPE or !stx.mask.MODE or !stx.mask.UID) return EnvError.SessionSetupError;
+    if (!stx.mask.TYPE or !stx.mask.MODE or !stx.mask.UID) return ctx.fail(EnvError.SessionSetupError, base, "its filesystem does not report its type, owner and mode");
 
-    if (stx.mode & std.os.linux.S.IFMT != std.os.linux.S.IFDIR) return EnvError.SessionSetupError;
-    if (stx.uid != linux.geteuid()) return EnvError.SessionSetupError;
-    if (stx.mode & 0o077 != 0) return EnvError.SessionSetupError;
+    if (stx.mode & std.os.linux.S.IFMT != std.os.linux.S.IFDIR) return ctx.fail(EnvError.SessionSetupError, base, "it must be a directory, not a link or another kind of file");
+    if (stx.uid != linux.geteuid()) return ctx.failFmt(EnvError.SessionSetupError, base, "it must be a directory you own, but it belongs to uid {d}", .{stx.uid});
+    if (stx.mode & 0o077 != 0) return ctx.failFmt(EnvError.SessionSetupError, base, "it must have no group or other access, but its mode is {o:0>4}", .{stx.mode & 0o7777});
 }
 
 pub const EnvMode = enum {
@@ -216,8 +218,7 @@ pub const EnvError = Std.OutOfMemory || Std.FileSystem || Std.PermissionDenied |
 };
 
 pub fn enterEnv(ctx: *Context, mode: EnvMode, opts: EnvOptions) EnvError!void {
-    const allocator = ctx.allocator;
-    try validateInputs(opts, mode);
+    try validateInputs(ctx, opts, mode);
     try checkCapabilities(mode, opts.no_etc_overlay);
 
     const original_uid = linux.getuid();
@@ -232,7 +233,7 @@ pub fn enterEnv(ctx: *Context, mode: EnvMode, opts: EnvOptions) EnvError!void {
     }
     try createMountNamespace(ctx);
     try createPidNamespace(ctx);
-    try makeMountsPrivate();
+    try makeMountsPrivate(ctx);
 
     // A private procfs can only be mounted by a process that is itself inside
     // the new PID namespace, and unshare(CLONE_NEWPID) moves only *children*
@@ -254,21 +255,21 @@ pub fn enterEnv(ctx: *Context, mode: EnvMode, opts: EnvOptions) EnvError!void {
         std.process.exit(waitForExitStatus(child_pid));
     }
 
-    var session = try createSession(allocator, mode);
+    var session = try createSession(ctx, mode);
     defer session.deinit();
 
-    try buildSyntheticRoot(allocator, &session, opts.profile_root, opts.mere_root);
+    try buildSyntheticRoot(ctx, &session, opts.profile_root, opts.mere_root);
 
     switch (mode) {
-        .shell => try applyShellMounts(allocator, &session, opts),
-        .build => try applyBuildMounts(allocator, &session, opts),
+        .shell => try applyShellMounts(ctx, &session, opts),
+        .build => try applyBuildMounts(ctx, &session, opts),
     }
 
-    try mountProc(allocator, session.root_path);
-    try mountTmpfsInRoot(allocator, session.root_path, "tmp");
-    try chrootAndChdir(session.root_path, opts.cwd);
-    try dropPrivileges(identity.uid, identity.gid);
-    try execCommand(allocator, opts.command, opts.env);
+    try mountProc(ctx, session.root_path);
+    try mountTmpfsInRoot(ctx, session.root_path, "tmp");
+    try chrootAndChdir(ctx, session.root_path, opts.cwd);
+    try dropPrivileges(ctx, identity.uid, identity.gid);
+    try execCommand(ctx, opts.command, opts.env);
 }
 
 /// Largest setup-failure report the forked child sends to the parent. The
@@ -324,6 +325,43 @@ pub fn reportedDetails(ctx: *Context, before: ?[]const u8) bool {
     return now.ptr != prior.ptr or now.len != prior.len;
 }
 
+/// Writes the forked child's log lines straight to its stderr. The emitter
+/// it inherits can hold a line back until the next event, and exec would
+/// lose it; it can also hold a line that the parent is going to print.
+const ChildLog = struct {
+    emitter: ui.Emitter = .{ .emitFn = onEmit },
+
+    fn onEmit(_: *ui.Emitter, event: ui.Event) void {
+        // Cut rather than allocate: the line only informs.
+        var buf: [4096]u8 = undefined;
+        var len: usize = 0;
+        switch (event.kind) {
+            .log_segments => for (event.data.log_segments) |segment| append(&buf, &len, segment.text),
+            .log_line => append(&buf, &len, event.message orelse return),
+            else => return,
+        }
+        if (len == 0) return;
+        buf[len] = '\n';
+        len += 1;
+        var offset: usize = 0;
+        while (offset < len) {
+            const n = linux.write(linux.STDERR_FILENO, buf[offset..].ptr, len - offset);
+            switch (linux.errno(n)) {
+                .SUCCESS => offset += n,
+                .INTR => {},
+                else => return,
+            }
+        }
+    }
+
+    fn append(buf: *[4096]u8, len: *usize, text: []const u8) void {
+        // Leave room for the newline.
+        const n = @min(text.len, buf.len - 1 - len.*);
+        @memcpy(buf[len.*..][0..n], text[0..n]);
+        len.* += n;
+    }
+};
+
 pub fn forkAndEnterEnv(ctx: *Context, mode: EnvMode, opts: EnvOptions) EnvError!u8 {
     return forkAndEnterEnvWith(ctx, mode, opts, enterEnv);
 }
@@ -370,6 +408,8 @@ fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn:
         // The child inherited the parent's diagnostics. Clear them so only what
         // setup itself reports is sent back, not stale context from before the fork.
         ctx.resetDiagnostics();
+        var child_log: ChildLog = .{};
+        ctx.setEmitter(&child_log.emitter);
         enter_fn(ctx, mode, opts) catch |err| {
             const diag = ctx.getDiagnosticContext();
             var report_buf: [setup_report_max]u8 = undefined;
@@ -485,13 +525,14 @@ fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn:
     return status;
 }
 
-fn validateInputs(opts: EnvOptions, mode: EnvMode) EnvError!void {
+fn validateInputs(ctx: *Context, opts: EnvOptions, mode: EnvMode) EnvError!void {
     std.Io.Dir.accessAbsolute(path_mod.currentIo(), opts.profile_root, .{}) catch |err| {
-        return switch (err) {
+        const mapped = switch (err) {
             error.FileNotFound => EnvError.ProfileNotFound,
             error.AccessDenied => EnvError.PermissionDenied,
             else => EnvError.FileSystem,
         };
+        return failNamespaceSetup(ctx, mapped, opts.profile_root, "checking the profile", @errorName(err), false);
     };
 
     if (opts.cwd) |cwd| {
@@ -506,11 +547,12 @@ fn validateInputs(opts: EnvOptions, mode: EnvMode) EnvError!void {
     if (mode == .build) {
         if (opts.workspace) |ws| {
             std.Io.Dir.accessAbsolute(path_mod.currentIo(), ws, .{}) catch |err| {
-                return switch (err) {
+                const mapped = switch (err) {
                     error.FileNotFound => EnvError.WorkspaceNotFound,
                     error.AccessDenied => EnvError.PermissionDenied,
                     else => EnvError.FileSystem,
                 };
+                return failNamespaceSetup(ctx, mapped, ws, "checking the workspace", @errorName(err), false);
             };
         }
     }
@@ -563,6 +605,28 @@ fn failNamespaceSetup(ctx: *Context, err: EnvError, subject: []const u8, operati
     return ctx.failFmt(err, subject, "{s} failed: {s}", .{ operation, cause });
 }
 
+fn errnoName(errno_value: linux.E) []const u8 {
+    return std.enums.tagName(linux.E, errno_value) orelse "unknown errno";
+}
+
+/// Create a directory of the environment, and any missing parents.
+fn createSetupDir(ctx: *Context, err_tag: EnvError, dir_path: []const u8) EnvError!void {
+    std.Io.Dir.cwd().createDirPath(path_mod.currentIo(), dir_path) catch |e| {
+        return failNamespaceSetup(ctx, err_tag, dir_path, "creating the directory", @errorName(e), false);
+    };
+}
+
+/// Record a mount(2) failure against its target. `what` and `args` name the
+/// mount. The namespace grants the right to mount, so EPERM and EACCES are
+/// put down to a policy outside it.
+fn failMount(ctx: *Context, err: EnvError, target: []const u8, comptime what: []const u8, args: anytype, errno_value: linux.E) EnvError {
+    const hint = switch (errno_value) {
+        .PERM, .ACCES => "; sandbox or kernel policy is blocking mount(2)",
+        else => "",
+    };
+    return ctx.failFmt(err, target, what ++ " failed: {s}{s}", args ++ .{ errnoName(errno_value), hint });
+}
+
 /// Whether an unshare errno means the environment forbids or caps the
 /// namespace: refused outright (EPERM, EACCES) or the namespace limit is zero
 /// or exhausted (ENOSPC, as under `max_user_namespaces=0`).
@@ -571,7 +635,7 @@ fn unshareRestricted(errno_value: std.posix.E) bool {
 }
 
 fn reportUnshareFailure(ctx: *Context, name: []const u8, errno_value: std.posix.E) EnvError {
-    return failNamespaceSetup(ctx, EnvError.UnshareError, name, "unshare", std.enums.tagName(std.posix.E, errno_value) orelse "unknown errno", unshareRestricted(errno_value));
+    return failNamespaceSetup(ctx, EnvError.UnshareError, name, "unshare", errnoName(errno_value), unshareRestricted(errno_value));
 }
 
 fn unshareNamespace(ctx: *Context, flags: usize, name: []const u8) EnvError!void {
@@ -633,7 +697,7 @@ fn createNetworkNamespace(ctx: *Context) EnvError!void {
 }
 
 fn reportLoopbackFailure(ctx: *Context, operation: []const u8, errno_value: std.posix.E) EnvError {
-    return failNamespaceSetup(ctx, EnvError.NetworkSetupError, "lo", operation, std.enums.tagName(std.posix.E, errno_value) orelse "unknown errno", false);
+    return failNamespaceSetup(ctx, EnvError.NetworkSetupError, "lo", operation, errnoName(errno_value), false);
 }
 
 /// Bring `lo` up so a phase can still talk to itself (test suites, build
@@ -694,9 +758,10 @@ fn decodeWaitStatus(wait_status: i32) u8 {
     return 128;
 }
 
-fn makeMountsPrivate() EnvError!void {
-    if (linux.errno(linux.mount(null, "/", null, MS.REC | MS.PRIVATE, 0)) != .SUCCESS) {
-        return EnvError.MountPrivateError;
+fn makeMountsPrivate(ctx: *Context) EnvError!void {
+    switch (linux.errno(linux.mount(null, "/", null, MS.REC | MS.PRIVATE, 0))) {
+        .SUCCESS => {},
+        else => |e| return failMount(ctx, EnvError.MountPrivateError, "/", "making mounts private", .{}, e),
     }
 }
 
@@ -713,12 +778,11 @@ fn generateSessionId() [32]u8 {
     return hex;
 }
 
-fn createSessionAtBase(allocator: std.mem.Allocator, mode: EnvMode, env_base: []const u8) EnvError!SessionInfo {
-    const io = path_mod.currentIo();
-
+fn createSessionAtBase(ctx: *Context, mode: EnvMode, env_base: []const u8) EnvError!SessionInfo {
+    const allocator = ctx.allocator;
     // Validate the base before deriving anything under it, so a hostile or
     // wrongly-owned base is rejected rather than populated.
-    try ensurePrivateBaseDir(env_base);
+    try ensurePrivateBaseDir(ctx, env_base);
 
     // Reclaim sessions whose owner is gone (spec §4.3). Doing it here keeps the
     // base self-limiting without a separate command: every new session pays a
@@ -750,9 +814,7 @@ fn createSessionAtBase(allocator: std.mem.Allocator, mode: EnvMode, env_base: []
         else
             dir;
 
-        std.Io.Dir.cwd().createDirPath(io, clean_dir) catch {
-            return EnvError.SessionSetupError;
-        };
+        try createSetupDir(ctx, EnvError.SessionSetupError, clean_dir);
     }
 
     // Claim the session (spec §4.3). Inheritable, because the session stays in
@@ -760,8 +822,9 @@ fn createSessionAtBase(allocator: std.mem.Allocator, mode: EnvMode, env_base: []
     // replaces us via execve - the kernel drops the lock when it exits, which
     // is exactly when the tree becomes garbage.
     const session_dir = base_path[0 .. base_path.len - 1]; // drop trailing '/'
-    var session_claim = scratch.claim(allocator, session_dir, true) catch {
-        return EnvError.SessionSetupError;
+    var session_claim = scratch.claim(allocator, session_dir, true) catch |err| {
+        if (err == error.OutOfMemory) return EnvError.OutOfMemory;
+        return failNamespaceSetup(ctx, EnvError.SessionSetupError, session_dir, "claiming the session", @errorName(err), false);
     };
     errdefer session_claim.release();
 
@@ -776,15 +839,15 @@ fn createSessionAtBase(allocator: std.mem.Allocator, mode: EnvMode, env_base: []
         };
         defer allocator.free(etc_work);
 
-        std.Io.Dir.cwd().createDirPath(io, etc_upper) catch return EnvError.SessionSetupError;
-        std.Io.Dir.cwd().createDirPath(io, etc_work) catch return EnvError.SessionSetupError;
+        try createSetupDir(ctx, EnvError.SessionSetupError, etc_upper);
+        try createSetupDir(ctx, EnvError.SessionSetupError, etc_work);
     } else {
         const etc_gen = allocator.print("{s}etc-gen", .{base_path}) catch {
             return EnvError.OutOfMemory;
         };
         defer allocator.free(etc_gen);
 
-        std.Io.Dir.cwd().createDirPath(io, etc_gen) catch return EnvError.SessionSetupError;
+        try createSetupDir(ctx, EnvError.SessionSetupError, etc_gen);
     }
 
     return SessionInfo{
@@ -797,17 +860,23 @@ fn createSessionAtBase(allocator: std.mem.Allocator, mode: EnvMode, env_base: []
     };
 }
 
-fn createSession(allocator: std.mem.Allocator, mode: EnvMode) EnvError!SessionInfo {
+fn createSession(ctx: *Context, mode: EnvMode) EnvError!SessionInfo {
+    const allocator = ctx.allocator;
     if (std.c.getenv("XDG_RUNTIME_DIR")) |xdg_runtime| {
         const xdg_base = buildEnvBasePath(allocator, std.mem.span(xdg_runtime)) catch {
             return EnvError.OutOfMemory;
         };
         defer allocator.free(xdg_base);
 
-        if (createSessionAtBase(allocator, mode, xdg_base)) |session| {
+        const record = ctx.diagnostic_context;
+        if (createSessionAtBase(ctx, mode, xdg_base)) |session| {
             return session;
         } else |err| switch (err) {
-            EnvError.SessionSetupError => {},
+            EnvError.SessionSetupError => {
+                ctx.debug("no session under {s} ({s}); trying /tmp", .{ xdg_base, ctx.getDiagnosticContext().details orelse @errorName(err) });
+                // Handled here, so it must not explain a later failure.
+                ctx.diagnostic_context = record;
+            },
             else => return err,
         }
     }
@@ -817,10 +886,11 @@ fn createSession(allocator: std.mem.Allocator, mode: EnvMode) EnvError!SessionIn
     };
     defer allocator.free(tmp_base);
 
-    return createSessionAtBase(allocator, mode, tmp_base);
+    return createSessionAtBase(ctx, mode, tmp_base);
 }
 
-fn buildSyntheticRoot(allocator: std.mem.Allocator, session: *const SessionInfo, profile_root: []const u8, mere_root: []const u8) EnvError!void {
+fn buildSyntheticRoot(ctx: *Context, session: *const SessionInfo, profile_root: []const u8, mere_root: []const u8) EnvError!void {
+    const allocator = ctx.allocator;
     const io = path_mod.currentIo();
     const root = if (session.root_path.len > 0 and session.root_path[session.root_path.len - 1] == '/')
         session.root_path[0 .. session.root_path.len - 1]
@@ -836,7 +906,7 @@ fn buildSyntheticRoot(allocator: std.mem.Allocator, session: *const SessionInfo,
         };
         defer allocator.free(full_path);
 
-        std.Io.Dir.cwd().createDirPath(io, full_path) catch return EnvError.SyntheticRootSetupError;
+        try createSetupDir(ctx, EnvError.SyntheticRootSetupError, full_path);
     }
 
     if (session.mode == .build) {
@@ -845,7 +915,7 @@ fn buildSyntheticRoot(allocator: std.mem.Allocator, session: *const SessionInfo,
         };
         defer allocator.free(work_path);
 
-        std.Io.Dir.cwd().createDirPath(io, work_path) catch return EnvError.SyntheticRootSetupError;
+        try createSetupDir(ctx, EnvError.SyntheticRootSetupError, work_path);
     }
 
     // Bind-mount profile directories (bin, sbin, lib, usr) if they exist in the profile
@@ -860,9 +930,9 @@ fn buildSyntheticRoot(allocator: std.mem.Allocator, session: *const SessionInfo,
         defer allocator.free(source_path);
 
         // Check if this directory exists in the profile
-        std.Io.Dir.accessAbsolute(io, source_path, .{}) catch {
-            // Directory doesn't exist in profile, skip it
-            continue;
+        std.Io.Dir.accessAbsolute(io, source_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return failNamespaceSetup(ctx, EnvError.SyntheticRootSetupError, source_path, "reading the profile directory", @errorName(err), false),
         };
 
         const target_path = std.fs.path.join(allocator, &.{ root, dir }) catch {
@@ -871,10 +941,10 @@ fn buildSyntheticRoot(allocator: std.mem.Allocator, session: *const SessionInfo,
         defer allocator.free(target_path);
 
         // Create the mount point directory
-        std.Io.Dir.cwd().createDirPath(io, target_path) catch return EnvError.SyntheticRootSetupError;
+        try createSetupDir(ctx, EnvError.SyntheticRootSetupError, target_path);
 
         // Bind-mount the profile directory (read-only for safety)
-        try mountBind(source_path, target_path, true);
+        try mountBind(ctx, source_path, target_path, true);
     }
 
     // Bind-mount the mere directory so store symlinks resolve.
@@ -886,7 +956,7 @@ fn buildSyntheticRoot(allocator: std.mem.Allocator, session: *const SessionInfo,
     defer allocator.free(mere_target);
 
     const read_only_mere = session.mode == .build;
-    try mountBind(mere_root, mere_target, read_only_mere);
+    try mountBind(ctx, mere_root, mere_target, read_only_mere);
 }
 
 const BindMountOptions = struct {
@@ -924,7 +994,8 @@ const shell_bind_mounts = [_]ShellBindMount{
     } },
 };
 
-fn applyShellMounts(allocator: std.mem.Allocator, session: *const SessionInfo, opts: EnvOptions) EnvError!void {
+fn applyShellMounts(ctx: *Context, session: *const SessionInfo, opts: EnvOptions) EnvError!void {
+    const allocator = ctx.allocator;
     const root = if (session.root_path.len > 0 and session.root_path[session.root_path.len - 1] == '/')
         session.root_path[0 .. session.root_path.len - 1]
     else
@@ -937,8 +1008,8 @@ fn applyShellMounts(allocator: std.mem.Allocator, session: *const SessionInfo, o
         defer allocator.free(target);
 
         // /sys is shell-only; buildSyntheticRoot deliberately does not expose it.
-        std.Io.Dir.cwd().createDirPath(path_mod.currentIo(), target) catch return EnvError.SyntheticRootSetupError;
-        try mountBindWithOptions(mount_info.source, target, mount_info.options);
+        try createSetupDir(ctx, EnvError.SyntheticRootSetupError, target);
+        try mountBindWithOptions(ctx, mount_info.source, target, mount_info.options);
     }
 
     const etc_target = std.fs.path.join(allocator, &.{ root, "etc" }) catch {
@@ -947,7 +1018,7 @@ fn applyShellMounts(allocator: std.mem.Allocator, session: *const SessionInfo, o
     defer allocator.free(etc_target);
 
     if (opts.no_etc_overlay) {
-        try mountBind("/etc", etc_target, true);
+        try mountBind(ctx, "/etc", etc_target, true);
     } else {
         const base = if (session.base_path.len > 0 and session.base_path[session.base_path.len - 1] == '/')
             session.base_path[0 .. session.base_path.len - 1]
@@ -964,13 +1035,19 @@ fn applyShellMounts(allocator: std.mem.Allocator, session: *const SessionInfo, o
         };
         defer allocator.free(workdir);
 
-        mountOverlay(etc_target, "/etc", upperdir, workdir) catch {
-            try mountBind("/etc", etc_target, true);
+        const record = ctx.diagnostic_context;
+        mountOverlay(ctx, etc_target, "/etc", upperdir, workdir) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            ctx.debug("{s}; using a read-only /etc", .{ctx.getDiagnosticContext().details orelse @errorName(err)});
+            // Handled here, so it must not explain a later failure.
+            ctx.diagnostic_context = record;
+            try mountBind(ctx, "/etc", etc_target, true);
         };
     }
 }
 
-fn applyBuildMounts(allocator: std.mem.Allocator, session: *const SessionInfo, opts: EnvOptions) EnvError!void {
+fn applyBuildMounts(ctx: *Context, session: *const SessionInfo, opts: EnvOptions) EnvError!void {
+    const allocator = ctx.allocator;
     const root = if (session.root_path.len > 0 and session.root_path[session.root_path.len - 1] == '/')
         session.root_path[0 .. session.root_path.len - 1]
     else
@@ -987,45 +1064,46 @@ fn applyBuildMounts(allocator: std.mem.Allocator, session: *const SessionInfo, o
         };
         defer allocator.free(work_target);
 
-        try mountBind(ws, work_target, false);
+        try mountBind(ctx, ws, work_target, false);
     }
 
-    try mountTmpfsInRoot(allocator, root, "var");
-    try mountTmpfsInRoot(allocator, root, "run");
+    try mountTmpfsInRoot(ctx, root, "var");
+    try mountTmpfsInRoot(ctx, root, "run");
 
     const etc_gen = std.fs.path.join(allocator, &.{ base, "etc-gen" }) catch {
         return EnvError.OutOfMemory;
     };
     defer allocator.free(etc_gen);
 
-    try generateMinimalEtc(allocator, etc_gen);
+    try generateMinimalEtc(ctx, etc_gen);
 
     const etc_target = std.fs.path.join(allocator, &.{ root, "etc" }) catch {
         return EnvError.OutOfMemory;
     };
     defer allocator.free(etc_target);
 
-    try mountBind(etc_gen, etc_target, false);
+    try mountBind(ctx, etc_gen, etc_target, false);
 
     const dev_target = std.fs.path.join(allocator, &.{ root, "dev" }) catch {
         return EnvError.OutOfMemory;
     };
     defer allocator.free(dev_target);
 
-    try setupMinimalDev(allocator, dev_target);
+    try setupMinimalDev(ctx, dev_target);
 }
 
-fn mountBind(source: []const u8, target: []const u8, read_only: bool) EnvError!void {
-    return mountBindWithOptions(source, target, .{ .read_only = read_only });
+fn mountBind(ctx: *Context, source: []const u8, target: []const u8, read_only: bool) EnvError!void {
+    return mountBindWithOptions(ctx, source, target, .{ .read_only = read_only });
 }
 
-fn mountBindWithOptions(source: []const u8, target: []const u8, options: BindMountOptions) EnvError!void {
+fn mountBindWithOptions(ctx: *Context, source: []const u8, target: []const u8, options: BindMountOptions) EnvError!void {
     std.Io.Dir.accessAbsolute(path_mod.currentIo(), source, .{}) catch |err| {
-        return switch (err) {
+        const mapped = switch (err) {
             error.FileNotFound => EnvError.MountSourceMissing,
             error.AccessDenied => EnvError.PermissionDenied,
             else => EnvError.FileSystem,
         };
+        return failNamespaceSetup(ctx, mapped, source, "checking the bind mount source", @errorName(err), false);
     };
 
     const src_c = toCString(source) catch return EnvError.OutOfMemory;
@@ -1036,21 +1114,25 @@ fn mountBindWithOptions(source: []const u8, target: []const u8, options: BindMou
 
     switch (linux.errno(linux.mount(src_c.ptr, tgt_c.ptr, null, options.bindFlags(), 0))) {
         .SUCCESS => {},
-        .PERM, .ACCES => return EnvError.MountRestricted,
-        .NOENT => return EnvError.MountSourceMissing,
-        else => return EnvError.MountBindError,
+        else => |e| return failMount(ctx, switch (e) {
+            .PERM, .ACCES => EnvError.MountRestricted,
+            .NOENT => EnvError.MountSourceMissing,
+            else => EnvError.MountBindError,
+        }, target, "bind mount of {s}", .{source}, e),
     }
 
     if (options.read_only) {
         switch (linux.errno(linux.mount(null, tgt_c.ptr, null, options.readOnlyFlags(), 0))) {
             .SUCCESS => {},
-            .PERM, .ACCES => return EnvError.MountRestricted,
-            else => return EnvError.MountBindError,
+            else => |e| return failMount(ctx, switch (e) {
+                .PERM, .ACCES => EnvError.MountRestricted,
+                else => EnvError.MountBindError,
+            }, target, "making the bind mount of {s} read-only", .{source}, e),
         }
     }
 }
 
-fn mountTmpfs(target: []const u8, options: ?[]const u8) EnvError!void {
+fn mountTmpfs(ctx: *Context, target: []const u8, options: ?[]const u8) EnvError!void {
     const tgt_c = toCString(target) catch return EnvError.OutOfMemory;
     defer std.heap.page_allocator.free(tgt_c);
 
@@ -1063,21 +1145,23 @@ fn mountTmpfs(target: []const u8, options: ?[]const u8) EnvError!void {
 
     const flags: u32 = MS.NODEV | MS.NOSUID;
 
-    if (linux.errno(linux.mount(null, tgt_c.ptr, fs_type.ptr, flags, data)) != .SUCCESS) {
-        return EnvError.MountTmpfsError;
+    switch (linux.errno(linux.mount(null, tgt_c.ptr, fs_type.ptr, flags, data))) {
+        .SUCCESS => {},
+        else => |e| return failMount(ctx, EnvError.MountTmpfsError, target, "tmpfs mount", .{}, e),
     }
 }
 
-fn mountTmpfsInRoot(allocator: std.mem.Allocator, root: []const u8, subdir: []const u8) EnvError!void {
+fn mountTmpfsInRoot(ctx: *Context, root: []const u8, subdir: []const u8) EnvError!void {
+    const allocator = ctx.allocator;
     const target = std.fs.path.join(allocator, &.{ root, subdir }) catch {
         return EnvError.OutOfMemory;
     };
     defer allocator.free(target);
 
-    try mountTmpfs(target, "size=1G");
+    try mountTmpfs(ctx, target, "size=1G");
 }
 
-fn mountOverlay(target: []const u8, lowerdir: []const u8, upperdir: []const u8, workdir: []const u8) EnvError!void {
+fn mountOverlay(ctx: *Context, target: []const u8, lowerdir: []const u8, upperdir: []const u8, workdir: []const u8) EnvError!void {
     const tgt_c = toCString(target) catch return EnvError.OutOfMemory;
     defer std.heap.page_allocator.free(tgt_c);
 
@@ -1086,7 +1170,7 @@ fn mountOverlay(target: []const u8, lowerdir: []const u8, upperdir: []const u8, 
 
     var opts_buf: [1024]u8 = undefined;
     const opts = std.mem.print(&opts_buf, "lowerdir={s},upperdir={s},workdir={s}", .{ lowerdir, upperdir, workdir }) catch {
-        return EnvError.OutOfMemory;
+        return ctx.fail(EnvError.MountOverlayError, target, "overlay mount failed: its directory paths are too long");
     };
 
     const opts_c = toCString(opts) catch return EnvError.OutOfMemory;
@@ -1094,12 +1178,14 @@ fn mountOverlay(target: []const u8, lowerdir: []const u8, upperdir: []const u8, 
 
     const flags: u32 = 0;
 
-    if (linux.errno(linux.mount(null, tgt_c.ptr, fs_type.ptr, flags, @intFromPtr(opts_c.ptr))) != .SUCCESS) {
-        return EnvError.MountOverlayError;
+    switch (linux.errno(linux.mount(null, tgt_c.ptr, fs_type.ptr, flags, @intFromPtr(opts_c.ptr)))) {
+        .SUCCESS => {},
+        else => |e| return failMount(ctx, EnvError.MountOverlayError, target, "overlay mount over {s}", .{lowerdir}, e),
     }
 }
 
-fn mountProc(allocator: std.mem.Allocator, root: []const u8) EnvError!void {
+fn mountProc(ctx: *Context, root: []const u8) EnvError!void {
+    const allocator = ctx.allocator;
     const root_clean = if (root.len > 0 and root[root.len - 1] == '/')
         root[0 .. root.len - 1]
     else
@@ -1128,8 +1214,10 @@ fn mountProc(allocator: std.mem.Allocator, root: []const u8) EnvError!void {
     const flags: u32 = MS.NOSUID | MS.NODEV | MS.NOEXEC;
     switch (linux.errno(linux.mount(fs_type.ptr, tgt_c.ptr, fs_type.ptr, flags, 0))) {
         .SUCCESS => {},
-        .PERM, .ACCES => return EnvError.MountRestricted,
-        else => return EnvError.MountProcError,
+        else => |e| return failMount(ctx, switch (e) {
+            .PERM, .ACCES => EnvError.MountRestricted,
+            else => EnvError.MountProcError,
+        }, target, "proc mount", .{}, e),
     }
 }
 
@@ -1139,8 +1227,9 @@ fn makedev(major: u32, minor: u32) linux.dev_t {
     return (minor & 0xff) | ((major & 0xfff) << 8) | ((minor & ~@as(u32, 0xff)) << 12);
 }
 
-fn setupMinimalDev(allocator: std.mem.Allocator, dev_path: []const u8) EnvError!void {
-    try mountTmpfs(dev_path, "size=64k,mode=755");
+fn setupMinimalDev(ctx: *Context, dev_path: []const u8) EnvError!void {
+    const allocator = ctx.allocator;
+    try mountTmpfs(ctx, dev_path, "size=64k,mode=755");
 
     const devices = [_]struct { name: []const u8, major: u32, minor: u32, mode: u16 }{
         .{ .name = "null", .major = DEV_NULL_MAJOR, .minor = DEV_NULL_MINOR, .mode = 0o666 },
@@ -1161,13 +1250,13 @@ fn setupMinimalDev(allocator: std.mem.Allocator, dev_path: []const u8) EnvError!
 
         switch (linux.errno(linux.mknod(path_c.ptr, linux.S.IFCHR | dev.mode, makedev(dev.major, dev.minor)))) {
             .SUCCESS, .EXIST => {},
-            else => try bindDeviceNode(path, dev.name),
+            else => try bindDeviceNode(ctx, path, dev.name),
         }
     }
 
     const io = path_mod.currentIo();
-    var dev_dir = std.Io.Dir.openDirAbsolute(io, dev_path, .{}) catch {
-        return EnvError.DeviceSetupError;
+    var dev_dir = std.Io.Dir.openDirAbsolute(io, dev_path, .{}) catch |err| {
+        return failNamespaceSetup(ctx, EnvError.DeviceSetupError, dev_path, "opening the directory", @errorName(err), false);
     };
     defer dev_dir.close(io);
 
@@ -1180,7 +1269,7 @@ fn setupMinimalDev(allocator: std.mem.Allocator, dev_path: []const u8) EnvError!
     for (links) |link| {
         dev_dir.symLink(io, link[0], link[1], .{}) catch |err| {
             if (err != error.PathAlreadyExists) {
-                return EnvError.DeviceSetupError;
+                return ctx.failFmt(EnvError.DeviceSetupError, dev_path, "creating the link {s} failed: {s}", .{ link[1], @errorName(err) });
             }
         };
     }
@@ -1190,14 +1279,14 @@ fn setupMinimalDev(allocator: std.mem.Allocator, dev_path: []const u8) EnvError!
         return EnvError.OutOfMemory;
     };
     defer allocator.free(shm_path);
-    std.Io.Dir.cwd().createDirPath(io, shm_path) catch return EnvError.DeviceSetupError;
-    try mountTmpfs(shm_path, null);
+    try createSetupDir(ctx, EnvError.DeviceSetupError, shm_path);
+    try mountTmpfs(ctx, shm_path, null);
 }
 
-fn bindDeviceNode(target: []const u8, name: []const u8) EnvError!void {
+fn bindDeviceNode(ctx: *Context, target: []const u8, name: []const u8) EnvError!void {
     const io = path_mod.currentIo();
-    var file = std.Io.Dir.createFileAbsolute(io, target, .{}) catch {
-        return EnvError.DeviceSetupError;
+    var file = std.Io.Dir.createFileAbsolute(io, target, .{}) catch |err| {
+        return failNamespaceSetup(ctx, EnvError.DeviceSetupError, target, "creating the file", @errorName(err), false);
     };
     file.close(io);
 
@@ -1206,25 +1295,25 @@ fn bindDeviceNode(target: []const u8, name: []const u8) EnvError!void {
         return EnvError.OutOfMemory;
     };
 
-    try mountBind(host_path, target, false);
+    try mountBind(ctx, host_path, target, false);
 }
 
-fn generateMinimalEtc(allocator: std.mem.Allocator, etc_path: []const u8) EnvError!void {
-    const io = path_mod.currentIo();
-    std.Io.Dir.cwd().createDirPath(io, etc_path) catch return EnvError.EtcSetupError;
+fn generateMinimalEtc(ctx: *Context, etc_path: []const u8) EnvError!void {
+    const allocator = ctx.allocator;
+    try createSetupDir(ctx, EnvError.EtcSetupError, etc_path);
 
     const passwd_content = "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n";
-    try writeFile(allocator, etc_path, "passwd", passwd_content);
+    try writeFile(ctx, etc_path, "passwd", passwd_content);
 
     const group_content = "root:x:0:\nnogroup:x:65534:\n";
-    try writeFile(allocator, etc_path, "group", group_content);
+    try writeFile(ctx, etc_path, "group", group_content);
 
     const hosts_content = "127.0.0.1\tlocalhost\n::1\t\tlocalhost\n";
-    try writeFile(allocator, etc_path, "hosts", hosts_content);
+    try writeFile(ctx, etc_path, "hosts", hosts_content);
 
-    if (readHostFile("/etc/resolv.conf", 4096)) |content| {
+    if (try readHostFile(ctx, "/etc/resolv.conf", 4096)) |content| {
         defer std.heap.page_allocator.free(content);
-        try writeFile(allocator, etc_path, "resolv.conf", content);
+        try writeFile(ctx, etc_path, "resolv.conf", content);
     }
 
     const ssl_certs_path = std.fs.path.join(allocator, &.{ etc_path, "ssl", "certs" }) catch {
@@ -1232,36 +1321,46 @@ fn generateMinimalEtc(allocator: std.mem.Allocator, etc_path: []const u8) EnvErr
     };
     defer allocator.free(ssl_certs_path);
 
-    std.Io.Dir.cwd().createDirPath(io, ssl_certs_path) catch return EnvError.EtcSetupError;
+    try createSetupDir(ctx, EnvError.EtcSetupError, ssl_certs_path);
 
-    if (readHostFile("/etc/ssl/certs/ca-certificates.crt", 1024 * 1024)) |content| {
+    if (try readHostFile(ctx, "/etc/ssl/certs/ca-certificates.crt", 1024 * 1024)) |content| {
         defer std.heap.page_allocator.free(content);
-        try writeFile(allocator, ssl_certs_path, "ca-certificates.crt", content);
+        try writeFile(ctx, ssl_certs_path, "ca-certificates.crt", content);
     }
 }
 
-fn writeFile(allocator: std.mem.Allocator, dir_path: []const u8, name: []const u8, content: []const u8) EnvError!void {
+fn writeFile(ctx: *Context, dir_path: []const u8, name: []const u8, content: []const u8) EnvError!void {
+    const allocator = ctx.allocator;
     const io = path_mod.currentIo();
     const file_path = std.fs.path.join(allocator, &.{ dir_path, name }) catch {
         return EnvError.OutOfMemory;
     };
     defer allocator.free(file_path);
 
-    var file = std.Io.Dir.createFileAbsolute(io, file_path, .{}) catch {
-        return EnvError.EtcSetupError;
+    var file = std.Io.Dir.createFileAbsolute(io, file_path, .{}) catch |err| {
+        return failNamespaceSetup(ctx, EnvError.EtcSetupError, file_path, "creating the file", @errorName(err), false);
     };
     defer file.close(io);
 
-    file.writeStreamingAll(io, content) catch {
-        return EnvError.EtcSetupError;
+    file.writeStreamingAll(io, content) catch |err| {
+        return failNamespaceSetup(ctx, EnvError.EtcSetupError, file_path, "writing the file", @errorName(err), false);
     };
 }
 
-fn readHostFile(file_path: []const u8, max_size: usize) ?[]u8 {
-    return std.Io.Dir.cwd().readFileAlloc(path_mod.currentIo(), file_path, std.heap.page_allocator, .limited(max_size)) catch null;
+/// Read a host file the environment can do without. Null when there is none,
+/// or when it cannot be read, which is shown under --verbose.
+fn readHostFile(ctx: *Context, file_path: []const u8, max_size: usize) error{OutOfMemory}!?[]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(path_mod.currentIo(), file_path, std.heap.page_allocator, .limited(max_size)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound => null,
+        else => {
+            ctx.debug("leaving {s} out of the environment: {s}", .{ file_path, @errorName(err) });
+            return null;
+        },
+    };
 }
 
-fn chrootAndChdir(root_path: []const u8, cwd: ?[]const u8) EnvError!void {
+fn chrootAndChdir(ctx: *Context, root_path: []const u8, cwd: ?[]const u8) EnvError!void {
     const root = if (root_path.len > 0 and root_path[root_path.len - 1] == '/')
         root_path[0 .. root_path.len - 1]
     else
@@ -1270,33 +1369,38 @@ fn chrootAndChdir(root_path: []const u8, cwd: ?[]const u8) EnvError!void {
     const root_c = toCString(root) catch return EnvError.OutOfMemory;
     defer std.heap.page_allocator.free(root_c);
 
-    if (linux.errno(linux.chroot(root_c.ptr)) != .SUCCESS) {
-        return EnvError.ChrootError;
+    switch (linux.errno(linux.chroot(root_c.ptr))) {
+        .SUCCESS => {},
+        else => |e| return failNamespaceSetup(ctx, EnvError.ChrootError, root, "chroot", errnoName(e), false),
     }
 
     const target_cwd = cwd orelse "/";
     const cwd_c = toCString(target_cwd) catch return EnvError.OutOfMemory;
     defer std.heap.page_allocator.free(cwd_c);
 
-    if (linux.errno(linux.chdir(cwd_c.ptr)) != .SUCCESS) {
-        return if (cwd != null)
-            EnvError.WorkingDirectoryUnavailable
+    switch (linux.errno(linux.chdir(cwd_c.ptr))) {
+        .SUCCESS => {},
+        else => |e| return if (cwd != null)
+            ctx.failFmt(EnvError.WorkingDirectoryUnavailable, target_cwd, "requested working directory is not available inside the namespace: {s}", .{errnoName(e)})
         else
-            EnvError.ChrootError;
+            failNamespaceSetup(ctx, EnvError.ChrootError, root, "entering the new root", errnoName(e), false),
     }
 }
 
-fn dropPrivileges(uid: linux.uid_t, gid: linux.gid_t) EnvError!void {
-    if (linux.errno(linux.setresgid(gid, gid, gid)) != .SUCCESS) {
-        return EnvError.SetuidError;
+fn dropPrivileges(ctx: *Context, uid: linux.uid_t, gid: linux.gid_t) EnvError!void {
+    switch (linux.errno(linux.setresgid(gid, gid, gid))) {
+        .SUCCESS => {},
+        else => |e| return failNamespaceSetup(ctx, EnvError.SetuidError, "namespace", "setting the group id", errnoName(e), false),
     }
 
-    if (linux.errno(linux.setresuid(uid, uid, uid)) != .SUCCESS) {
-        return EnvError.SetuidError;
+    switch (linux.errno(linux.setresuid(uid, uid, uid))) {
+        .SUCCESS => {},
+        else => |e| return failNamespaceSetup(ctx, EnvError.SetuidError, "namespace", "setting the user id", errnoName(e), false),
     }
 }
 
-fn execCommand(allocator: std.mem.Allocator, command: ?[]const []const u8, env_opt: ?[]const [*:0]const u8) EnvError!void {
+fn execCommand(ctx: *Context, command: ?[]const []const u8, env_opt: ?[]const [*:0]const u8) EnvError!void {
+    const allocator = ctx.allocator;
     // Always use /bin/sh -l as the default shell in namespace environments.
     // The host's $SHELL (e.g., /bin/bash) likely doesn't exist in the profile.
     // Use -l for login shell to source /etc/profile and ~/.profile.
@@ -1347,29 +1451,34 @@ fn execCommand(allocator: std.mem.Allocator, command: ?[]const []const u8, env_o
         break :blk buf.ptr;
     } else @ptrCast(std.c.environ);
 
-    const exec_path = try resolveExecutablePath(allocator, cmd[0], env_opt);
+    const exec_path = try resolveExecutablePath(ctx, cmd[0], env_opt);
     defer allocator.free(exec_path);
 
     const exec_path_z = allocator.dupeSentinel(u8, exec_path, 0) catch return EnvError.OutOfMemory;
     defer allocator.free(exec_path_z);
 
-    _ = linux.execve(exec_path_z.ptr, argv.ptr, envp);
+    const rc = linux.execve(exec_path_z.ptr, argv.ptr, envp);
     // execve only returns on error. Returning the error runs the errdefer
     // blocks above, which free the argument strings, argv and cmd. Freeing
     // them here as well would free them twice.
-    return EnvError.ExecError;
+    return ctx.failFmt(EnvError.ExecError, exec_path, "could not run it: {s}; check that it exists in the profile and is executable", .{errnoName(linux.errno(rc))});
 }
 
 fn resolveExecutablePath(
-    allocator: std.mem.Allocator,
+    ctx: *Context,
     arg0: []const u8,
     env_opt: ?[]const [*:0]const u8,
 ) EnvError![]u8 {
+    const allocator = ctx.allocator;
     if (std.mem.indexOfScalar(u8, arg0, '/')) |_| {
         return allocator.dupe(u8, arg0) catch return EnvError.OutOfMemory;
     }
 
     const path_value = findEnvValue(env_opt, "PATH") orelse "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    // The first path that could not be checked, so the command may be there
+    // after all. Reported when no other entry has it.
+    var unchecked: ?struct { path: []u8, cause: anyerror } = null;
+    defer if (unchecked) |found| allocator.free(found.path);
     var it = std.mem.tokenizeScalar(u8, path_value, ':');
     while (it.next()) |entry| {
         // Only absolute PATH entries can be probed here. accessAbsolute
@@ -1379,16 +1488,19 @@ fn resolveExecutablePath(
         if (!std.fs.path.isAbsolute(entry)) continue;
 
         const candidate = allocator.print("{s}/{s}", .{ entry, arg0 }) catch return EnvError.OutOfMemory;
-        errdefer allocator.free(candidate);
-
-        std.Io.Dir.accessAbsolute(path_mod.currentIo(), candidate, .{}) catch {
-            allocator.free(candidate);
+        std.Io.Dir.accessAbsolute(path_mod.currentIo(), candidate, .{}) catch |err| {
+            if (err != error.FileNotFound and unchecked == null) {
+                unchecked = .{ .path = candidate, .cause = err };
+            } else {
+                allocator.free(candidate);
+            }
             continue;
         };
         return candidate;
     }
 
-    return EnvError.ExecError;
+    if (unchecked) |found| return ctx.failFmt(EnvError.ExecError, arg0, "not found in PATH inside the environment; {s} could not be checked: {s}", .{ found.path, @errorName(found.cause) });
+    return ctx.fail(EnvError.ExecError, arg0, "not found in PATH inside the environment");
 }
 
 fn findEnvValue(env_opt: ?[]const [*:0]const u8, key: []const u8) ?[]const u8 {
@@ -1536,10 +1648,10 @@ test "shell sysfs bind rejects writes and excludes nested mounts" {
             }
             try writeIdMappings(ctx, uid, gid, .{ .uid = uid, .gid = gid });
             try createMountNamespace(ctx);
-            try makeMountsPrivate();
+            try makeMountsPrivate(ctx);
             var nested_buf: [std.fs.max_path_bytes]u8 = undefined;
             const nested = std.mem.printSentinel(&nested_buf, "{s}/nested", .{opts.workspace.?}, 0) catch linux.exit_group(2);
-            try mountTmpfs(nested, "size=64k,mode=755");
+            try mountTmpfs(ctx, nested, "size=64k,mode=755");
             var sentinel_buf: [std.fs.max_path_bytes]u8 = undefined;
             const sentinel = std.mem.printSentinel(&sentinel_buf, "{s}/sentinel", .{nested}, 0) catch linux.exit_group(3);
             const fd = linux.open(sentinel, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o600);
@@ -1548,7 +1660,7 @@ test "shell sysfs bind rejects writes and excludes nested mounts" {
 
             for (shell_bind_mounts) |mount_info| {
                 if (!std.mem.eql(u8, mount_info.source, "/sys")) continue;
-                try mountBindWithOptions(opts.workspace.?, opts.profile_root, mount_info.options);
+                try mountBindWithOptions(ctx, opts.workspace.?, opts.profile_root, mount_info.options);
                 var marker_buf: [std.fs.max_path_bytes]u8 = undefined;
                 const marker = std.mem.printSentinel(&marker_buf, "{s}/marker", .{opts.profile_root}, 0) catch linux.exit_group(5);
                 const readable = linux.open(marker, .{ .ACCMODE = .RDONLY }, 0);
@@ -1628,15 +1740,19 @@ test "insideIdentity preserves user identity for shell mode" {
 }
 
 test "validateInputs returns ProfileNotFound for nonexistent profile" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     const opts = EnvOptions{
         .profile_root = "/nonexistent/path/that/does/not/exist",
     };
 
-    const result = validateInputs(opts, .shell);
+    const result = validateInputs(&ctx, opts, .shell);
     try std.testing.expectError(EnvError.ProfileNotFound, result);
 }
 
 test "validateInputs returns WorkspaceNotFound for build mode with nonexistent workspace" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     // Create a temporary directory for profile_root
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
@@ -1650,11 +1766,13 @@ test "validateInputs returns WorkspaceNotFound for build mode with nonexistent w
         .workspace = "/nonexistent/workspace/path",
     };
 
-    const result = validateInputs(opts, .build);
+    const result = validateInputs(&ctx, opts, .build);
     try std.testing.expectError(EnvError.WorkspaceNotFound, result);
 }
 
 test "validateInputs succeeds for valid shell mode options" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     // Create a temporary directory for profile_root
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
@@ -1668,10 +1786,12 @@ test "validateInputs succeeds for valid shell mode options" {
     };
 
     // Should succeed
-    try validateInputs(opts, .shell);
+    try validateInputs(&ctx, opts, .shell);
 }
 
 test "validateInputs succeeds for valid build mode options with workspace" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     // Create temporary directories for profile_root and workspace
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
@@ -1691,10 +1811,12 @@ test "validateInputs succeeds for valid build mode options with workspace" {
     };
 
     // Should succeed
-    try validateInputs(opts, .build);
+    try validateInputs(&ctx, opts, .build);
 }
 
 test "validateInputs rejects relative cwd" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
@@ -1707,11 +1829,13 @@ test "validateInputs rejects relative cwd" {
         .cwd = "relative/path",
     };
 
-    const result = validateInputs(opts, .shell);
+    const result = validateInputs(&ctx, opts, .shell);
     try std.testing.expectError(EnvError.InvalidInput, result);
 }
 
 test "validateInputs allows null workspace in build mode" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     // Create a temporary directory for profile_root
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
@@ -1726,7 +1850,7 @@ test "validateInputs allows null workspace in build mode" {
     };
 
     // Should succeed - workspace is optional
-    try validateInputs(opts, .build);
+    try validateInputs(&ctx, opts, .build);
 }
 
 test "generateSessionId produces unique IDs" {
@@ -1762,6 +1886,8 @@ test "toCString handles string with special characters" {
 }
 
 test "bindDeviceNode fails when bind mount fails" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
@@ -1772,7 +1898,8 @@ test "bindDeviceNode fails when bind mount fails" {
     defer std.testing.allocator.free(target);
 
     // Use a guaranteed-nonexistent host device path segment to force bind failure.
-    try std.testing.expectError(EnvError.MountSourceMissing, bindDeviceNode(target, "__definitely_missing_device__"));
+    try std.testing.expectError(EnvError.MountSourceMissing, bindDeviceNode(&ctx, target, "__definitely_missing_device__"));
+    try errors.expectExplained(&ctx, EnvError.MountSourceMissing, .{ .subject = "/dev/__definitely_missing_device__", .details = "checking the bind mount source failed: FileNotFound" });
 }
 
 test "forkAndEnterEnv returns typed setup failure without script output" {
@@ -1806,7 +1933,7 @@ test "forkAndEnterEnv returns typed setup failure without script output" {
 test "forkAndEnterEnv preserves command exit status across exec" {
     const Runner = struct {
         fn enter(enter_ctx: *Context, _: EnvMode, _: EnvOptions) EnvError!void {
-            try execCommand(enter_ctx.allocator, &.{ "/bin/sh", "-c", "exit 7" }, null);
+            try execCommand(enter_ctx, &.{ "/bin/sh", "-c", "exit 7" }, null);
         }
     };
     var ctx = Context.init(std.testing.allocator, "/test");
@@ -1877,8 +2004,15 @@ test "writeIdMapFile reports the path and cause when the map cannot be opened" {
 }
 
 test "execCommand returns ExecError without freeing its argument vector twice" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     // The path is absolute and does not exist, so execve fails and returns.
-    try std.testing.expectError(EnvError.ExecError, execCommand(std.testing.allocator, &.{ "/nonexistent-dir/definitely-not-here", "arg" }, null));
+    try std.testing.expectError(EnvError.ExecError, execCommand(&ctx, &.{ "/nonexistent-dir/definitely-not-here", "arg" }, null));
+    try errors.expectExplained(&ctx, EnvError.ExecError, .{ .subject = "/nonexistent-dir/definitely-not-here", .details = "could not run it: NOENT; check that it exists in the profile and is executable" });
+
+    const env = [_][*:0]const u8{"PATH=/nonexistent"};
+    try std.testing.expectError(EnvError.ExecError, execCommand(&ctx, &.{"no-such-command"}, env[0..]));
+    try errors.expectExplained(&ctx, EnvError.ExecError, .{ .subject = "no-such-command", .details = "not found in PATH inside the environment" });
 }
 
 test "setup failure report round-trips name, subject and details" {
@@ -1968,10 +2102,12 @@ test "every EnvError has a friendly message" {
 }
 
 test "validateInputs rejects no_network for a shell" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     // `mere install` runs from inside a shell and needs the network.
-    try std.testing.expectError(EnvError.InvalidInput, validateInputs(.{ .profile_root = "/", .no_network = true }, .shell));
-    try validateInputs(.{ .profile_root = "/", .no_network = true }, .build);
-    try validateInputs(.{ .profile_root = "/" }, .shell);
+    try std.testing.expectError(EnvError.InvalidInput, validateInputs(&ctx, .{ .profile_root = "/", .no_network = true }, .shell));
+    try validateInputs(&ctx, .{ .profile_root = "/", .no_network = true }, .build);
+    try validateInputs(&ctx, .{ .profile_root = "/" }, .shell);
 }
 
 test "network namespace keeps loopback and blocks every other destination" {
@@ -2095,6 +2231,8 @@ test "buildEnvBasePath falls back to /tmp when XDG runtime dir is missing" {
 }
 
 test "createSessionAtBase creates a session under the requested base" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
@@ -2104,7 +2242,7 @@ test "createSessionAtBase creates a session under the requested base" {
     const base = try std.fs.path.join(std.testing.allocator, &.{ tmp_path, "mere-env" });
     defer std.testing.allocator.free(base);
 
-    var session = try createSessionAtBase(std.testing.allocator, .shell, base);
+    var session = try createSessionAtBase(&ctx, .shell, base);
     defer session.deinit();
 
     try std.testing.expect(std.mem.startsWith(u8, session.base_path, base));
@@ -2117,12 +2255,14 @@ test "createSessionAtBase creates a session under the requested base" {
 // ("reached unreachable code") rather than just failing the lookup - and PATH
 // here comes from the recipe/inherited environment.
 test "resolveExecutablePath skips relative PATH entries instead of aborting" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     const alloc = std.testing.allocator;
     const env = [_][*:0]const u8{"PATH=relative/dir:/bin"};
 
     // Must not panic. Either it finds /bin/sh on this host or it reports
     // ExecError; both are acceptable, aborting is not.
-    if (resolveExecutablePath(alloc, "sh", env[0..])) |resolved| {
+    if (resolveExecutablePath(&ctx, "sh", env[0..])) |resolved| {
         defer alloc.free(resolved);
         try std.testing.expect(std.fs.path.isAbsolute(resolved));
     } else |err| {
@@ -2131,15 +2271,18 @@ test "resolveExecutablePath skips relative PATH entries instead of aborting" {
 }
 
 test "resolveExecutablePath reports ExecError when PATH has only relative entries" {
-    const alloc = std.testing.allocator;
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     const env = [_][*:0]const u8{"PATH=bin:./sbin:../usr/bin"};
-    try std.testing.expectError(EnvError.ExecError, resolveExecutablePath(alloc, "sh", env[0..]));
+    try std.testing.expectError(EnvError.ExecError, resolveExecutablePath(&ctx, "sh", env[0..]));
 }
 
 test "resolveExecutablePath honors an explicit path in arg0" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     const alloc = std.testing.allocator;
     const env = [_][*:0]const u8{"PATH=/nonexistent"};
-    const resolved = try resolveExecutablePath(alloc, "/bin/sh", env[0..]);
+    const resolved = try resolveExecutablePath(&ctx, "/bin/sh", env[0..]);
     defer alloc.free(resolved);
     try std.testing.expectEqualStrings("/bin/sh", resolved);
 }
@@ -2158,6 +2301,8 @@ test "waitForExitStatus decodes a normal exit code" {
 // whoever creates it first chooses where other users' session trees live -
 // including the overlayfs upperdir that backs /etc inside `mere shell`.
 test "ensurePrivateBaseDir creates the base owner-only" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
@@ -2166,7 +2311,7 @@ test "ensurePrivateBaseDir creates the base owner-only" {
     const base = try std.fs.path.join(std.testing.allocator, &.{ buf[0..tmp_len], "mere-env" });
     defer std.testing.allocator.free(base);
 
-    try ensurePrivateBaseDir(base);
+    try ensurePrivateBaseDir(&ctx, base);
 
     var dir = try path_mod.openExistingDir(base);
     defer dir.close(path_mod.currentIo());
@@ -2174,10 +2319,12 @@ test "ensurePrivateBaseDir creates the base owner-only" {
     try std.testing.expectEqual(@as(u32, 0o700), stat.permissions.toMode() & 0o777);
 
     // Idempotent: a second call on our own correctly-moded directory succeeds.
-    try ensurePrivateBaseDir(base);
+    try ensurePrivateBaseDir(&ctx, base);
 }
 
 test "ensurePrivateBaseDir rejects a group- or world-accessible base" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -2193,10 +2340,13 @@ test "ensurePrivateBaseDir rejects a group- or world-accessible base" {
     defer loose.close(path_mod.currentIo());
     try loose.setPermissions(path_mod.currentIo(), .fromMode(0o777));
 
-    try std.testing.expectError(EnvError.SessionSetupError, ensurePrivateBaseDir(base));
+    try std.testing.expectError(EnvError.SessionSetupError, ensurePrivateBaseDir(&ctx, base));
+    try errors.expectExplained(&ctx, EnvError.SessionSetupError, .{ .subject = base, .details = "it must have no group or other access, but its mode is 0777" });
 }
 
 test "ensurePrivateBaseDir rejects a symlink standing in for the base" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
 
@@ -2213,10 +2363,13 @@ test "ensurePrivateBaseDir rejects a symlink standing in for the base" {
     const base = try std.fs.path.join(std.testing.allocator, &.{ tmp_path, "mere-env" });
     defer std.testing.allocator.free(base);
 
-    try std.testing.expectError(EnvError.SessionSetupError, ensurePrivateBaseDir(base));
+    try std.testing.expectError(EnvError.SessionSetupError, ensurePrivateBaseDir(&ctx, base));
+    try errors.expectExplained(&ctx, EnvError.SessionSetupError, .{ .subject = base, .details = "it must be a directory, not a link or another kind of file" });
 }
 
 test "createSessionAtBase refuses a base it does not own the permissions on" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
     if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
 
     var tmp_dir = std.testing.tmpDir(.{});
@@ -2234,6 +2387,155 @@ test "createSessionAtBase refuses a base it does not own the permissions on" {
 
     try std.testing.expectError(
         EnvError.SessionSetupError,
-        createSessionAtBase(std.testing.allocator, .shell, base),
+        createSessionAtBase(&ctx, .shell, base),
     );
+}
+
+test "mount failures record the target and errno, and mention policy only when refused" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+
+    try std.testing.expectEqual(EnvError.MountBindError, failMount(&ctx, EnvError.MountBindError, "/root/home", "bind mount of {s}", .{"/home"}, .INVAL));
+    try errors.expectExplained(&ctx, EnvError.MountBindError, .{ .subject = "/root/home", .details = "bind mount of /home failed: INVAL" });
+    try std.testing.expectEqual(EnvError.MountRestricted, failMount(&ctx, EnvError.MountRestricted, "/root/proc", "proc mount", .{}, .PERM));
+    try errors.expectExplained(&ctx, EnvError.MountRestricted, .{ .subject = "/root/proc", .details = "proc mount failed: PERM; sandbox or kernel policy is blocking mount(2)" });
+}
+
+test "environment setup names a directory or file it cannot create" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = path_mod.currentIo();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    // A file where a directory is needed fails for every user, root included.
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "" });
+    const blocked = try std.fs.path.join(std.testing.allocator, &.{ base, "file", "etc" });
+    defer std.testing.allocator.free(blocked);
+
+    try std.testing.expectError(EnvError.EtcSetupError, generateMinimalEtc(&ctx, blocked));
+    try errors.expectExplained(&ctx, EnvError.EtcSetupError, .{ .subject = blocked, .details = "creating the directory failed: NotDir" });
+
+    const passwd = try std.fs.path.join(std.testing.allocator, &.{ blocked, "passwd" });
+    defer std.testing.allocator.free(passwd);
+    try std.testing.expectError(EnvError.EtcSetupError, writeFile(&ctx, blocked, "passwd", ""));
+    try errors.expectExplained(&ctx, EnvError.EtcSetupError, .{ .subject = passwd, .details = "creating the file failed: NotDir" });
+}
+
+test "a host file that is missing is left out quietly, one that cannot be read is logged" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    ctx.verbose = true;
+    var probe: @import("test_helpers.zig").LogProbe = .{ .needle = "out of the environment: " };
+    ctx.setEmitter(&probe.emitter);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = path_mod.currentIo();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    const host_file = try std.fs.path.join(std.testing.allocator, &.{ base, "resolv.conf" });
+    defer std.testing.allocator.free(host_file);
+
+    try std.testing.expect(try readHostFile(&ctx, host_file, 4) == null);
+    try std.testing.expectEqual(@as(usize, 0), probe.seen);
+    try tmp.dir.writeFile(io, .{ .sub_path = "resolv.conf", .data = "larger than the limit" });
+    try std.testing.expect(try readHostFile(&ctx, host_file, 4) == null);
+    try std.testing.expectEqual(@as(usize, 1), probe.seen);
+}
+
+test "buildSyntheticRoot fails on a profile directory it cannot read" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = path_mod.currentIo();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    const env_base = try std.fs.path.join(std.testing.allocator, &.{ base, "mere-env" });
+    defer std.testing.allocator.free(env_base);
+    // A link to itself cannot be resolved by any user, root included.
+    try tmp.dir.createDirPath(io, "profile");
+    try tmp.dir.symLink(io, "bin", "profile/bin", .{});
+    const profile_root = try std.fs.path.join(std.testing.allocator, &.{ base, "profile" });
+    defer std.testing.allocator.free(profile_root);
+    const bin = try std.fs.path.join(std.testing.allocator, &.{ profile_root, "bin" });
+    defer std.testing.allocator.free(bin);
+
+    var session = try createSessionAtBase(&ctx, .build, env_base);
+    defer session.deinit();
+    try std.testing.expectError(EnvError.SyntheticRootSetupError, buildSyntheticRoot(&ctx, &session, profile_root, base));
+    try errors.expectExplained(&ctx, EnvError.SyntheticRootSetupError, .{ .subject = bin, .details = "reading the profile directory failed: SymLinkLoop" });
+}
+
+test "mountOverlay does not report paths that are too long as out of memory" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    // The caller falls back to a read-only /etc on this error, but not when
+    // memory runs out. This fails before mount(2) is reached.
+    const long = repeat("x", 1024);
+    try std.testing.expectError(EnvError.MountOverlayError, mountOverlay(&ctx, "/root/etc", "/etc", long, "/work"));
+    try errors.expectExplained(&ctx, EnvError.MountOverlayError, .{ .subject = "/root/etc", .details = "paths are too long" });
+}
+
+test "resolveExecutablePath names a path it could not check" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = path_mod.currentIo();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    // A link to itself cannot be resolved by any user, root included.
+    try tmp.dir.symLink(io, "tool", "tool", .{});
+    const tool = try std.fs.path.join(std.testing.allocator, &.{ base, "tool" });
+    defer std.testing.allocator.free(tool);
+    const path_env = try std.testing.allocator.printSentinel("PATH=/nonexistent:{s}", .{base}, 0);
+    defer std.testing.allocator.free(path_env);
+
+    const env = [_][*:0]const u8{path_env.ptr};
+    try std.testing.expectError(EnvError.ExecError, resolveExecutablePath(&ctx, "tool", env[0..]));
+    const details = try std.testing.allocator.print("{s} could not be checked: SymLinkLoop", .{tool});
+    defer std.testing.allocator.free(details);
+    try errors.expectExplained(&ctx, EnvError.ExecError, .{ .subject = "tool", .details = details });
+}
+
+test "log lines from the forked child reach the parent once, before the command replaces it" {
+    const Capture = struct {
+        bytes: [512]u8 = undefined,
+        len: usize = 0,
+        fn handle(handler_ctx: *anyopaque, bytes: []const u8, _: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(handler_ctx));
+            const n = @min(bytes.len, self.bytes.len - self.len);
+            @memcpy(self.bytes[self.len..][0..n], bytes[0..n]);
+            self.len += n;
+        }
+    };
+    const Runner = struct {
+        fn enter(enter_ctx: *Context, _: EnvMode, _: EnvOptions) EnvError!void {
+            enter_ctx.debug("from the child", .{});
+            try execCommand(enter_ctx, &.{ "/bin/sh", "-c", "echo ran >&2" }, null);
+        }
+    };
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    ctx.verbose = true;
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    // Inside a step, this emitter holds each line back until the next event.
+    var parent_log = ui.DefaultEmitter.init(std.testing.allocator, &out.writer, &out.writer, .{});
+    ctx.setEmitter(&parent_log.emitter);
+    ui.emit.stepStartLast(&ctx, .build, "phase", false);
+    ctx.debug("from the parent", .{});
+
+    var capture: Capture = .{};
+    const status = try forkAndEnterEnvWith(&ctx, .build, .{
+        .profile_root = "/",
+        .output_handler = .{ .ctx = &capture, .handleFn = Capture.handle },
+    }, Runner.enter);
+    ui.emit.stepEnd(&ctx, .build, "phase", true);
+
+    try std.testing.expectEqual(@as(u8, 0), status);
+    try std.testing.expectEqualStrings("debug: from the child\nran\n", capture.bytes[0..capture.len]);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.written(), "from the parent"));
 }
