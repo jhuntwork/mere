@@ -238,16 +238,17 @@ pub fn updateRoots(
 ) GCRootsError!void {
     ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
     defer ctx.releaseStoreLock();
-    return updateRootsLocked(ctx.allocator, store_root, gc_roots_dir, profile_dir, retention_count);
+    return updateRootsLocked(ctx, store_root, gc_roots_dir, profile_dir, retention_count);
 }
 
 fn updateRootsLocked(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     store_root: []const u8,
     gc_roots_dir: []const u8,
     profile_dir: []const u8,
     retention_count: u32,
 ) GCRootsError!void {
+    const allocator = ctx.allocator;
     const profile_name = extractProfileName(profile_dir);
 
     const profile_gc_dir = std.fs.path.join(allocator, &.{ gc_roots_dir, "profiles", profile_name }) catch {
@@ -261,7 +262,7 @@ fn updateRootsLocked(
         allocator.free(state.all_gens);
     }
 
-    try ensureRequiredRoots(allocator, profile_gc_dir, profile_dir, state.kept_gens);
+    try ensureRequiredRoots(ctx, profile_gc_dir, profile_dir, state.kept_gens);
     try pruneObsoleteRoots(allocator, profile_gc_dir, state.all_gens, state.kept_gens);
 }
 
@@ -276,16 +277,17 @@ pub fn ensureRequiredRootsForProfile(
 ) GCRootsError!void {
     ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
     defer ctx.releaseStoreLock();
-    return ensureRequiredRootsForProfileLocked(ctx.allocator, store_root, gc_roots_dir, profile_dir, retention_count);
+    return ensureRequiredRootsForProfileLocked(ctx, store_root, gc_roots_dir, profile_dir, retention_count);
 }
 
 fn ensureRequiredRootsForProfileLocked(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     store_root: []const u8,
     gc_roots_dir: []const u8,
     profile_dir: []const u8,
     retention_count: u32,
 ) GCRootsError!void {
+    const allocator = ctx.allocator;
     const profile_name = extractProfileName(profile_dir);
     const profile_gc_dir = std.fs.path.join(allocator, &.{ gc_roots_dir, "profiles", profile_name }) catch {
         return GCRootsError.OutOfMemory;
@@ -298,7 +300,7 @@ fn ensureRequiredRootsForProfileLocked(
         allocator.free(state.all_gens);
     }
 
-    try ensureRequiredRoots(allocator, profile_gc_dir, profile_dir, state.kept_gens);
+    try ensureRequiredRoots(ctx, profile_gc_dir, profile_dir, state.kept_gens);
 }
 
 /// Remove obsolete roots for a profile. The public operation acquires the
@@ -370,15 +372,15 @@ fn buildRootUpdateState(
 }
 
 fn ensureRequiredRoots(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     profile_gc_dir: []const u8,
     profile_dir: []const u8,
     kept_gens: []const u32,
 ) GCRootsError!void {
-    try updateCurrentRoot(allocator, profile_gc_dir, profile_dir);
+    try updateCurrentRoot(ctx, profile_gc_dir, profile_dir);
 
     for (kept_gens) |gen| {
-        try ensureGenerationRoot(allocator, profile_gc_dir, profile_dir, gen);
+        try ensureGenerationRoot(ctx, profile_gc_dir, profile_dir, gen);
     }
 }
 
@@ -427,14 +429,15 @@ pub fn ensureCurrentRootForProfile(
 ) GCRootsError!void {
     ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
     defer ctx.releaseStoreLock();
-    return ensureCurrentRootForProfileLocked(ctx.allocator, gc_roots_dir, profile_dir);
+    return ensureCurrentRootForProfileLocked(ctx, gc_roots_dir, profile_dir);
 }
 
 fn ensureCurrentRootForProfileLocked(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     gc_roots_dir: []const u8,
     profile_dir: []const u8,
 ) GCRootsError!void {
+    const allocator = ctx.allocator;
     const profile_gc_dir = std.fs.path.join(allocator, &.{ gc_roots_dir, "profiles", extractProfileName(profile_dir) }) catch {
         return GCRootsError.OutOfMemory;
     };
@@ -442,16 +445,17 @@ fn ensureCurrentRootForProfileLocked(
 
     var profile_gc_dir_handle = path_mod.makePathAndOpenDir(profile_gc_dir) catch |err| return mapGCRootFsError(err);
     profile_gc_dir_handle.close(path_mod.currentIo());
-    try updateCurrentRoot(allocator, profile_gc_dir, profile_dir);
+    try updateCurrentRoot(ctx, profile_gc_dir, profile_dir);
 }
 
 /// Update the current root symlink.
 /// Creates symlink at <profile_gc_dir>/current -> <profile_dir>/current
 fn updateCurrentRoot(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     profile_gc_dir: []const u8,
     profile_dir: []const u8,
 ) GCRootsError!void {
+    const allocator = ctx.allocator;
     const root_path = std.fs.path.join(allocator, &.{ profile_gc_dir, "current" }) catch {
         return GCRootsError.OutOfMemory;
     };
@@ -464,17 +468,18 @@ fn updateCurrentRoot(
 
     var parent = publish.openParent(root_path) catch |err| return mapGCRootFsError(err);
     defer parent.close();
-    publish.replaceSymlink(parent.dir, target, parent.name, .{}) catch |err| return mapGCRootFsError(err);
+    publish.replaceSymlink(ctx, parent.dir, target, parent.name, .{}) catch |err| return mapGCRootFsError(err);
 }
 
 /// Ensure a generation has a root symlink.
 /// Creates symlink at <profile_gc_dir>/kept/gen-N -> <profile_dir>/gen-N
 fn ensureGenerationRoot(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     profile_gc_dir: []const u8,
     profile_dir: []const u8,
     gen_num: u32,
 ) GCRootsError!void {
+    const allocator = ctx.allocator;
     // Ensure kept/ subdirectory exists
     const kept_dir = std.fs.path.join(allocator, &.{ profile_gc_dir, "kept" }) catch {
         return GCRootsError.OutOfMemory;
@@ -495,12 +500,14 @@ fn ensureGenerationRoot(
     defer allocator.free(target);
 
     // Replace even an already-correct link so a retry also persists it.
-    publish.replaceSymlink(kept_dir_handle, target, root_name, .{}) catch |err| return mapGCRootFsError(err);
+    publish.replaceSymlink(ctx, kept_dir_handle, target, root_name, .{}) catch |err| return mapGCRootFsError(err);
 }
 
 test "gcroots publication failures retain visible links and retries sync correct targets" {
     const faults = @import("fault_injection.zig");
     defer faults.clearForTest();
+    var ctx = mere.Context.init(std.testing.allocator, "/");
+    defer ctx.deinit();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -518,9 +525,9 @@ test "gcroots publication failures retain visible links and retries sync correct
 
     for ([_]bool{ false, true }) |is_kept| {
         if (is_kept) {
-            try ensureGenerationRoot(allocator, base, old_profile, 1);
+            try ensureGenerationRoot(&ctx, base, old_profile, 1);
         } else {
-            try updateCurrentRoot(allocator, base, old_profile);
+            try updateCurrentRoot(&ctx, base, old_profile);
         }
         const root = if (is_kept) kept else current;
         const old_target = try std.fs.path.join(allocator, &.{ old_profile, if (is_kept) "gen-1" else "current" });
@@ -530,30 +537,30 @@ test "gcroots publication failures retain visible links and retries sync correct
 
         faults.setForTest(.publish_symlink_before_rename, .fail);
         try std.testing.expectError(GCRootsError.FileSystem, if (is_kept)
-            ensureGenerationRoot(allocator, base, new_profile, 1)
+            ensureGenerationRoot(&ctx, base, new_profile, 1)
         else
-            updateCurrentRoot(allocator, base, new_profile));
+            updateCurrentRoot(&ctx, base, new_profile));
         var link_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const old_len = try std.Io.Dir.readLinkAbsolute(path_mod.currentIo(), root, &link_buffer);
         try std.testing.expectEqualStrings(old_target, link_buffer[0..old_len]);
 
         faults.setForTest(.publish_symlink_after_rename, .fail);
         try std.testing.expectError(GCRootsError.FileSystem, if (is_kept)
-            ensureGenerationRoot(allocator, base, new_profile, 1)
+            ensureGenerationRoot(&ctx, base, new_profile, 1)
         else
-            updateCurrentRoot(allocator, base, new_profile));
+            updateCurrentRoot(&ctx, base, new_profile));
         const new_len = try std.Io.Dir.readLinkAbsolute(path_mod.currentIo(), root, &link_buffer);
         try std.testing.expectEqualStrings(new_target, link_buffer[0..new_len]);
 
         publish.failNextDirectorySyncForTest();
         try std.testing.expectError(GCRootsError.FileSystem, if (is_kept)
-            ensureGenerationRoot(allocator, base, new_profile, 1)
+            ensureGenerationRoot(&ctx, base, new_profile, 1)
         else
-            updateCurrentRoot(allocator, base, new_profile));
+            updateCurrentRoot(&ctx, base, new_profile));
         if (is_kept) {
-            try ensureGenerationRoot(allocator, base, new_profile, 1);
+            try ensureGenerationRoot(&ctx, base, new_profile, 1);
         } else {
-            try updateCurrentRoot(allocator, base, new_profile);
+            try updateCurrentRoot(&ctx, base, new_profile);
         }
         const retried_len = try std.Io.Dir.readLinkAbsolute(path_mod.currentIo(), root, &link_buffer);
         try std.testing.expectEqualStrings(new_target, link_buffer[0..retried_len]);
@@ -975,7 +982,7 @@ test "deleteGeneration removes directory and root" {
     // Create root for generation 1 using the profile-specific gc dir
     const profile_gc_dir = try std.fs.path.join(allocator, &.{ gc_roots_dir, "profiles", "system" });
     defer allocator.free(profile_gc_dir);
-    try ensureGenerationRoot(allocator, profile_gc_dir, profile_dir, 1);
+    try ensureGenerationRoot(&test_env.ctx, profile_gc_dir, profile_dir, 1);
 
     // Delete generation 1 (not active)
     try deleteGeneration(&test_env.ctx, gc_roots_dir, profile_dir, 1);

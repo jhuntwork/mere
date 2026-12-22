@@ -23,9 +23,7 @@
 5 mere.zig
 11 namespace.zig
 2 package.zig
-2 path.zig
 1 profile.zig
-7 publish.zig
 4 release.zig
 1 repo_history.zig
 2 repo_sources.zig

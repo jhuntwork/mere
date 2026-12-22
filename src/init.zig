@@ -614,7 +614,7 @@ fn stageBootstrap(
     errdefer prepared.deinit();
     if (!plan.needsConfig() and !plan.needsKey()) return prepared;
 
-    prepared.staging = path_mod.createPrivateTempDir("mere-init") catch |err| {
+    prepared.staging = path_mod.createPrivateTempDir(ctx, "mere-init") catch |err| {
         ctx.setDiagnosticContext("/tmp", "official setup needs writable private temporary storage; use --no-defaults for an offline or custom root");
         return if (err == error.OutOfMemory) InitError.OutOfMemory else InitError.StagingUnavailable;
     };
@@ -655,7 +655,7 @@ fn stageBootstrap(
 }
 
 fn publishBootstrapFile(ctx: *Context, dir: std.Io.Dir, name: []const u8, source_path: []const u8, target_path: []const u8, max_bytes: u64) !publish.Outcome {
-    var staged = try publish.beginFile(dir, name, .{
+    var staged = try publish.beginFile(ctx, dir, name, .{
         .guarantee = .durable,
         .replace = false,
         .permissions = .fromMode(0o600),

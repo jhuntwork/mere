@@ -788,7 +788,7 @@ fn replaceSymlinkAtomically(
         return ctx.failFmt(mapPublicationError(err), profile_path, "failed to open symlink parent: {s}", .{@errorName(err)});
     };
     defer parent.close();
-    publish.replaceSymlink(parent.dir, store_target, parent.name, .{ .guarantee = .atomic }) catch |err| {
+    publish.replaceSymlink(ctx, parent.dir, store_target, parent.name, .{ .guarantee = .atomic }) catch |err| {
         return ctx.failFmt(mapPublicationError(err), profile_path, "failed to replace profile symlink: {s}", .{@errorName(err)});
     };
 }
@@ -1295,7 +1295,7 @@ fn createGenerationWithRealizerRunner(
     };
 
     try syncStoreRoot(ctx, store_root);
-    const outcome = publish.publishDirectory(ctx.allocator, stage_path, gen_path, .{ .mode = .no_replace }) catch |err| {
+    const outcome = publish.publishDirectory(ctx, stage_path, gen_path, .{ .mode = .no_replace }) catch |err| {
         return ctx.failFmt(mapPublicationError(err), gen_path, "failed to publish completed generation: {s}", .{@errorName(err)});
     };
     if (outcome == .exists) {

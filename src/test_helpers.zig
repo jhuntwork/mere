@@ -804,3 +804,18 @@ pub fn setupBusyboxRepo(test_env: *TestEnv) !TestRepoSetup {
 
     return TestRepoSetup{ .ctx = ctx, .repo_dir = repo_dir };
 }
+
+/// Counts the logged lines that contain `needle`.
+pub const LogProbe = struct {
+    emitter: ui.Emitter = .{ .emitFn = onEmit },
+    needle: []const u8,
+    seen: usize = 0,
+
+    fn onEmit(emitter: *ui.Emitter, event: ui.Event) void {
+        const self: *LogProbe = @fieldParentPtr("emitter", emitter);
+        if (event.kind != .log_segments) return;
+        for (event.data.log_segments) |segment| {
+            if (std.mem.indexOf(u8, segment.text, self.needle) != null) self.seen += 1;
+        }
+    }
+};

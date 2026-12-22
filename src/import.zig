@@ -141,7 +141,7 @@ const ExtractResult = struct {
 };
 
 fn extractArchiveToTemp(ctx: *Context, archive_path: []const u8) !ExtractResult {
-    var temp_dir_result = p.createTempDir("mere_import") catch {
+    var temp_dir_result = p.createTempDir(ctx, "mere_import") catch {
         return ctx.fail(ImportError.FileSystem, archive_path, "failed to create temp dir");
     };
 

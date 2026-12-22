@@ -583,7 +583,7 @@ pub fn prepareIn(ctx: *Context, store_root: []const u8, dir: std.Io.Dir, profile
 pub fn publishCurrent(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8, number: u32) PrepareError!void {
     const name = ctx.allocator.print(generation.GENERATION_PREFIX ++ "{d}", .{number}) catch return error.OutOfMemory;
     defer ctx.allocator.free(name);
-    publish.replaceSymlink(dir, name, generation.CURRENT_SYMLINK, try linkOptions(ctx, dir, profile_dir)) catch |err| {
+    publish.replaceSymlink(ctx, dir, name, generation.CURRENT_SYMLINK, try linkOptions(ctx, dir, profile_dir)) catch |err| {
         if (err == error.PublishedNotDurable) {
             return ctx.failFmt(error.FileSystem, profile_dir, "current points at {s}, but the change could not be made durable; rerun to make it so", .{name});
         }
@@ -622,7 +622,7 @@ pub fn ensureCompatLink(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8)
         },
         else => {},
     };
-    publish.replaceSymlink(dir, COMPAT_TARGET, ROOT_NAME, try linkOptions(ctx, dir, profile_dir)) catch |err|
+    publish.replaceSymlink(ctx, dir, COMPAT_TARGET, ROOT_NAME, try linkOptions(ctx, dir, profile_dir)) catch |err|
         return ctx.failFmt(mapPublishError(err), profile_dir, "failed to create the root compatibility link: {s}", .{@errorName(err)});
 }
 
@@ -680,7 +680,7 @@ fn renameRootToNextGeneration(ctx: *Context, dir: std.Io.Dir, profile_dir: []con
 fn renameRootTo(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8, number: u32) PrepareError!void {
     var buf: [generation_name_max]u8 = undefined;
     const name = generationName(&buf, number);
-    const outcome = publish.renameWithin(dir, ROOT_NAME, name, .{}) catch |err| {
+    const outcome = publish.renameWithin(ctx, dir, ROOT_NAME, name, .{}) catch |err| {
         if (err == error.PublishedNotDurable) {
             return ctx.failFmt(error.FileSystem, profile_dir, "renamed the profile root to {s}, but the change could not be made durable; rerun to make it so", .{name});
         }
@@ -697,7 +697,7 @@ fn adopt(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) PrepareError!u
     var buf: [generation_name_max]u8 = undefined;
     const name = generationName(&buf, number);
     // A stale record would already have been finished or removed.
-    publish.replaceSymlink(dir, name, ADOPTING_NAME, try linkOptions(ctx, dir, profile_dir)) catch |err|
+    publish.replaceSymlink(ctx, dir, name, ADOPTING_NAME, try linkOptions(ctx, dir, profile_dir)) catch |err|
         return ctx.failFmt(mapPublishError(err), profile_dir, "failed to record the adoption: {s}", .{@errorName(err)});
     try renameRootTo(ctx, dir, profile_dir, number);
     try publishCurrent(ctx, dir, profile_dir, number);

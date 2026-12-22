@@ -561,7 +561,7 @@ fn switchProfileGenerationAtPath(
     };
     defer ctx.allocator.free(target);
 
-    publish.replaceSymlink(profile_dir_handle, target, CURRENT_SYMLINK, .{
+    publish.replaceSymlink(ctx, profile_dir_handle, target, CURRENT_SYMLINK, .{
         .guarantee = .durable,
         .checkpoints = .{ .before = .current_before_replace, .after = .current_after_replace },
     }) catch |err| {
