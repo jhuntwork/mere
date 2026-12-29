@@ -407,6 +407,9 @@ const CandidateDecision = struct {
     }
 };
 
+/// What resolving one candidate added to the graph, so that it can be undone.
+/// A candidate that resolves hands its record to the one that needed it,
+/// which may still fail and must then undo both.
 const GraphTxn = struct {
     allocator: std.mem.Allocator,
     added_nodes: std.ArrayList([]const u8),
@@ -440,10 +443,31 @@ const GraphTxn = struct {
         };
     }
 
-    fn recordRequirementKey(self: *GraphTxn, key: []const u8) ResolverError!void {
-        self.added_requirement_keys.append(self.allocator, key) catch {
+    /// Make room for one `recordRequirementKey`, which then cannot fail.
+    fn reserveRequirementKey(self: *GraphTxn) ResolverError!void {
+        self.added_requirement_keys.ensureUnusedCapacity(self.allocator, 1) catch {
             return ResolverError.OutOfMemory;
         };
+    }
+
+    fn recordRequirementKey(self: *GraphTxn, key: []const u8) void {
+        self.added_requirement_keys.appendAssumeCapacity(key);
+    }
+
+    /// Take over everything `nested` recorded. On failure nothing has moved,
+    /// so `nested` can still be rolled back.
+    fn absorb(self: *GraphTxn, nested: *GraphTxn) ResolverError!void {
+        self.added_nodes.ensureUnusedCapacity(self.allocator, nested.added_nodes.items.len) catch return ResolverError.OutOfMemory;
+        self.added_edges.ensureUnusedCapacity(self.allocator, nested.added_edges.items.len) catch return ResolverError.OutOfMemory;
+        self.added_requirement_keys.ensureUnusedCapacity(self.allocator, nested.added_requirement_keys.items.len) catch return ResolverError.OutOfMemory;
+
+        self.added_nodes.appendSliceAssumeCapacity(nested.added_nodes.items);
+        self.added_edges.appendSliceAssumeCapacity(nested.added_edges.items);
+        self.added_requirement_keys.appendSliceAssumeCapacity(nested.added_requirement_keys.items);
+
+        nested.added_nodes.clearRetainingCapacity();
+        nested.added_edges.clearRetainingCapacity();
+        nested.added_requirement_keys.clearRetainingCapacity();
     }
 
     fn rollback(self: *GraphTxn, graph: *DependencyGraph, resolved_requirements: *std.StringHashMap([]const u8)) void {
@@ -509,6 +533,9 @@ fn cacheResolvedRequirement(
         return;
     }
 
+    // Once the map owns the key nothing may fail, or it would be freed twice.
+    if (txn) |active_txn| try active_txn.reserveRequirementKey();
+
     const key_copy = allocator.dupe(u8, requirement_label) catch {
         return ResolverError.OutOfMemory;
     };
@@ -518,9 +545,7 @@ fn cacheResolvedRequirement(
         return ResolverError.OutOfMemory;
     };
 
-    if (txn) |active_txn| {
-        try active_txn.recordRequirementKey(key_copy);
-    }
+    if (txn) |active_txn| active_txn.recordRequirementKey(key_copy);
 }
 
 fn packageProvidesRequirementResource(pkg: *const package.Package, requirement_name: []const u8) bool {
@@ -1124,6 +1149,7 @@ fn tryResolveCandidate(
     candidate_label: []const u8,
     decisions: *std.ArrayList(CandidateDecision),
     depth: usize,
+    parent_txn: ?*GraphTxn,
 ) ResolverError!?[]const u8 {
     if (!try ensureCandidateMatchesPin(allocator, maybe_pin, candidate.*, candidate_label, decisions)) {
         return null;
@@ -1191,6 +1217,7 @@ fn tryResolveCandidate(
         return null;
     }
 
+    if (parent_txn) |parent| try parent.absorb(&txn);
     return admitted_key;
 }
 
@@ -1435,6 +1462,7 @@ fn resolveRequirement(
                 candidate_label,
                 &decisions,
                 depth,
+                txn,
             );
             if (resolved == null) continue;
             try cacheResolvedRequirement(resolved_requirements, allocator, requirement_label, resolved.?, txn);
@@ -1501,6 +1529,7 @@ fn resolveRequirement(
             candidate_label,
             &decisions,
             depth,
+            txn,
         );
         if (resolved == null) {
             continue;
@@ -2600,6 +2629,138 @@ test "resolve backtracks to lower-ranked dependency candidate after rollback" {
 
     try std.testing.expect(dep_version != null);
     try std.testing.expectEqualStrings("1.0.0", dep_version.?);
+}
+
+fn expectResolvedVersions(result: *const ResolutionResult, expected: []const [2][]const u8) !void {
+    try std.testing.expectEqual(expected.len, result.packages.len);
+    for (expected) |want| {
+        for (result.packages) |resolved| {
+            if (!std.mem.eql(u8, resolved.pkg.name.?, want[0])) continue;
+            try std.testing.expectEqualStrings(want[1], resolved.pkg.version.?);
+            break;
+        } else return error.TestExpectedEqual;
+    }
+}
+
+test "a transaction that cannot be absorbed keeps its whole record" {
+    const allocator = std.testing.allocator;
+    // One reservation for each of the three lists.
+    for (0..3) |fail_index| {
+        var nested = GraphTxn.init(allocator);
+        defer nested.deinit();
+        try nested.recordNode("liba");
+        try nested.recordEdge("liba", "libb");
+        try nested.reserveRequirementKey();
+        nested.recordRequirementKey("libb");
+
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        var parent = GraphTxn.init(failing.allocator());
+        defer parent.deinit();
+
+        try std.testing.expectError(ResolverError.OutOfMemory, parent.absorb(&nested));
+        try std.testing.expectEqual(@as(usize, 0), parent.added_nodes.items.len);
+        try std.testing.expectEqual(@as(usize, 0), parent.added_edges.items.len);
+        try std.testing.expectEqual(@as(usize, 0), parent.added_requirement_keys.items.len);
+        try std.testing.expectEqual(@as(usize, 1), nested.added_nodes.items.len);
+        try std.testing.expectEqual(@as(usize, 1), nested.added_edges.items.len);
+        try std.testing.expectEqual(@as(usize, 1), nested.added_requirement_keys.items.len);
+    }
+}
+
+test "a requirement that cannot be recorded is not cached" {
+    const allocator = std.testing.allocator;
+    var resolved_requirements = std.StringHashMap([]const u8).init(allocator);
+    defer deinitResolvedRequirements(&resolved_requirements, allocator);
+
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    var txn = GraphTxn.init(failing.allocator());
+    defer txn.deinit();
+
+    try std.testing.expectError(
+        ResolverError.OutOfMemory,
+        cacheResolvedRequirement(&resolved_requirements, allocator, "liba", "liba|1.0.0|1|any", &txn),
+    );
+    try std.testing.expectEqual(@as(usize, 0), resolved_requirements.count());
+}
+
+test "resolve drops the dependencies of a candidate it gives up on" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const repo_url = try allocator.print("file://{s}/repo-leftover", .{test_env.path});
+    defer allocator.free(repo_url);
+    var repocache = try RepoCache.init(ctx, "repo-leftover", repo_url, &.{}, 100);
+    defer repocache.deinit();
+    try initTestRepository(&repocache);
+
+    const elf_needed = try package.DependencyType.fromString("elf-needed");
+    var liba = try package.Dependency.init(allocator, "liba", elf_needed);
+    defer liba.deinit(allocator);
+    var libb = try package.Dependency.init(allocator, "libb", elf_needed);
+    defer libb.deinit(allocator);
+    var missing = try package.Dependency.init(allocator, "missing", elf_needed);
+    defer missing.deinit(allocator);
+
+    // app 2.0 brings in liba, and through it libb, before it fails.
+    try insertVersionedTestPackage(ctx, &repocache, "libb", "1.0.0", &.{});
+    try insertVersionedTestPackage(ctx, &repocache, "liba", "1.0.0", &.{libb});
+    try insertVersionedTestPackage(ctx, &repocache, "app", "1.0.0", &.{});
+    try insertVersionedTestPackage(ctx, &repocache, "app", "2.0.0", &.{ liba, missing });
+
+    var repocaches = [_]*RepoCache{&repocache};
+    var result = try resolve(ctx, &.{"app"}, repocaches[0..], allocator);
+    defer result.deinit();
+
+    try expectResolvedVersions(&result, &.{.{ "app", "1.0.0" }});
+}
+
+test "resolve forgets requirements met by a candidate it gives up on" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const repo_url = try allocator.print("file://{s}/repo-forget", .{test_env.path});
+    defer allocator.free(repo_url);
+    var repocache = try RepoCache.init(ctx, "repo-forget", repo_url, &.{}, 100);
+    defer repocache.deinit();
+    try initTestRepository(&repocache);
+
+    const elf_needed = try package.DependencyType.fromString("elf-needed");
+    var app = try package.Dependency.init(allocator, "app", elf_needed);
+    defer app.deinit(allocator);
+    var liba = try package.Dependency.init(allocator, "liba", elf_needed);
+    defer liba.deinit(allocator);
+    var libc = try package.Dependency.init(allocator, "libc", elf_needed);
+    defer libc.deinit(allocator);
+    var missing = try package.Dependency.init(allocator, "missing", elf_needed);
+    defer missing.deinit(allocator);
+
+    // liba needs app, which app 2.0 meets until it fails. libc then asks for
+    // app again, and must get app 1.0.
+    try insertVersionedTestPackage(ctx, &repocache, "liba", "1.0.0", &.{app});
+    try insertVersionedTestPackage(ctx, &repocache, "libc", "1.0.0", &.{app});
+    try insertVersionedTestPackage(ctx, &repocache, "app", "1.0.0", &.{libc});
+    try insertVersionedTestPackage(ctx, &repocache, "app", "2.0.0", &.{ liba, missing });
+
+    var repocaches = [_]*RepoCache{&repocache};
+    var result = try resolve(ctx, &.{"app"}, repocaches[0..], allocator);
+    defer result.deinit();
+
+    try expectResolvedVersions(&result, &.{ .{ "app", "1.0.0" }, .{ "libc", "1.0.0" } });
+    for (result.packages) |resolved| {
+        try std.testing.expectEqual(@as(usize, 1), resolved.dependency_names.len);
+    }
 }
 
 // Spec #10: Path conflicts = hard error
