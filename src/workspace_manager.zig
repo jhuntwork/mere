@@ -161,8 +161,7 @@ pub const WorkspaceManager = struct {
         var dir = std.Io.Dir.openDirAbsolute(path.currentIo(), build_root, .{ .iterate = true }) catch |err| {
             return switch (err) {
                 error.FileNotFound => 0, // No build directory = nothing to clean
-                error.AccessDenied => WorkspaceError.FileSystem,
-                else => WorkspaceError.FileSystem,
+                else => self.ctx.failFmt(WorkspaceError.FileSystem, build_root, "failed to open the build workspaces ({s})", .{@errorName(err)}),
             };
         };
         defer dir.close(path.currentIo());
@@ -171,7 +170,9 @@ pub const WorkspaceManager = struct {
         var iter = dir.iterate();
         var deleted_count: usize = 0;
 
-        while (iter.next(path.currentIo()) catch return WorkspaceError.FileSystem) |entry| {
+        while (iter.next(path.currentIo()) catch |err| {
+            return self.ctx.failFmt(WorkspaceError.FileSystem, build_root, "failed to list the build workspaces ({s})", .{@errorName(err)});
+        }) |entry| {
             // Only process directories (skip files like .gitkeep)
             if (entry.kind != .directory) continue;
             if (!isManagedWorkspaceName(entry.name)) continue;

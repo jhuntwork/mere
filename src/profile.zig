@@ -760,7 +760,7 @@ const RealizerRunner = struct {
 };
 
 fn realizerApplies(
-    allocator: std.mem.Allocator,
+    ctx: *Context,
     stage_path: []const u8,
     inputs: []const []const u8,
 ) ProfileError!bool {
@@ -768,16 +768,11 @@ fn realizerApplies(
         error.OutOfMemory => ProfileError.OutOfMemory,
         else => ProfileError.InvalidInput,
     };
-    var root = std.Io.Dir.openDirAbsolute(path.currentIo(), stage_path, .{ .iterate = true }) catch |err| {
-        return switch (err) {
-            error.AccessDenied => ProfileError.PermissionDenied,
-            else => ProfileError.FileSystem,
-        };
-    };
+    var root = std.Io.Dir.openDirAbsolute(path.currentIo(), stage_path, .{ .iterate = true }) catch |err| return searchFailure(ctx, stage_path, err);
     defer root.close(path.currentIo());
-    var walker = root.walk(allocator) catch return ProfileError.OutOfMemory;
+    var walker = root.walk(ctx.allocator) catch return ProfileError.OutOfMemory;
     defer walker.deinit();
-    while (walker.next(path.currentIo()) catch return ProfileError.FileSystem) |entry| {
+    while (walker.next(path.currentIo()) catch |err| return searchFailure(ctx, stage_path, err)) |entry| {
         if (entry.kind != .file and entry.kind != .sym_link) continue;
         if (package_staging.matchesPathPatterns(entry.path, inputs) catch |err| return switch (err) {
             error.OutOfMemory => ProfileError.OutOfMemory,
@@ -785,6 +780,14 @@ fn realizerApplies(
         }) return true;
     }
     return false;
+}
+
+fn searchFailure(ctx: *Context, stage_path: []const u8, err: anyerror) ProfileError {
+    return ctx.failFmt(switch (err) {
+        error.OutOfMemory => return ProfileError.OutOfMemory,
+        error.AccessDenied, error.PermissionDenied => ProfileError.PermissionDenied,
+        else => ProfileError.FileSystem,
+    }, stage_path, "failed to search the generation for realizer inputs ({s})", .{@errorName(err)});
 }
 
 fn runRealizerCommand(
@@ -924,7 +927,7 @@ fn runGenerationRealizers(
                 ctx.allocator.free(name);
                 return ctx.fail(ProfileError.InvalidInput, realizer.name, "duplicate active generation realizer name");
             }
-            if (try realizerApplies(ctx.allocator, stage_path, realizer.inputs.items)) {
+            if (try realizerApplies(ctx, stage_path, realizer.inputs.items)) {
                 active.append(ctx.allocator, .{
                     .package_index = package_index,
                     .realizer_index = realizer_index,
@@ -2979,4 +2982,27 @@ test "generation realizers use contributor inputs and block publication on failu
     defer allocator.free(failed_staging);
     try std.testing.expect(!path.fileExists(failed_generation));
     try std.testing.expect(!path.fileExists(failed_staging));
+}
+
+test "a realizer whose inputs cannot be searched says which directory" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    _ = allocator;
+    try test_env.tmp.dir.createDirPath(path.currentIo(), "stage/closed");
+    const stage_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "stage" });
+    defer ctx.allocator.free(stage_path);
+    const closed = try ctx.allocator.printSentinel("{s}/closed", .{stage_path}, 0);
+    defer ctx.allocator.free(closed);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(closed, 0));
+    defer _ = std.c.chmod(closed, 0o755);
+
+    try std.testing.expectError(ProfileError.PermissionDenied, realizerApplies(ctx, stage_path, &.{"usr/share/*"}));
+    try errors.expectExplained(ctx, error.PermissionDenied, .{ .subject = "stage", .details = "AccessDenied" });
 }

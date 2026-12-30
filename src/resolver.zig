@@ -1447,7 +1447,7 @@ fn resolveRequirement(
                         all_candidates.items[0].pkg.name.?,
                         all_candidates.items[0].pkg.version.?,
                         all_candidates.items[0].pkg.release.?,
-                    }) catch break :skip_preferred;
+                    }) catch return ResolverError.OutOfMemory;
                     try appendDecision(allocator, &decisions, candidate_label, reason);
                     continue;
                 }

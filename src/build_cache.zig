@@ -4,6 +4,7 @@ const mere = @import("mere.zig");
 const split_staging = @import("build_orchestrator/split_staging.zig");
 const packaging = @import("packaging.zig");
 const path_mod = @import("path.zig");
+const publish = @import("publish.zig");
 const recipe = @import("recipe.zig");
 const hash = @import("hash.zig");
 const test_helpers = @import("test_helpers.zig");
@@ -452,7 +453,7 @@ pub fn storeDirectoryForKey(
             }
             return err;
         };
-        writeArtifactMetadata(metadata_path, kind, artifact_digest_hex) catch |err| {
+        writeArtifactMetadata(ctx, metadata_path, kind, artifact_digest_hex) catch |err| {
             ctx.setDiagnosticContextFmt(metadata_path, "failed to write cache artifact metadata ({s})", .{@errorName(err)});
             return err;
         };
@@ -469,7 +470,7 @@ pub fn storeDirectoryForKey(
         return mapFsError(err);
     };
     defer allocator.free(key_path);
-    writeKeyRecord(allocator, key_path, kind, key_hex, artifact_digest_hex, actual_subpath) catch |err| {
+    writeKeyRecord(ctx, allocator, key_path, kind, key_hex, artifact_digest_hex, actual_subpath) catch |err| {
         ctx.setDiagnosticContextFmt(key_path, "failed to write cache key record ({s})", .{@errorName(err)});
         return err;
     };
@@ -504,12 +505,7 @@ pub fn restoreDirectoryForKey(
     };
     defer allocator.free(key_path);
 
-    if (!fileExists(key_path)) return null;
-
-    var record = readKeyRecord(allocator, kind, key_path) catch |err| {
-        ctx.setDiagnosticContextFmt(key_path, "failed to read cache key record ({s})", .{@errorName(err)});
-        return err;
-    };
+    var record = (try usableKeyRecord(allocator, ctx, kind, key_hex, key_path)) orelse return null;
     errdefer record.deinit();
 
     const payload_dir = std.fs.path.join(allocator, &.{ cache_root, "artifacts", record.artifact_digest_hex, "payload" }) catch |err| {
@@ -517,7 +513,10 @@ pub fn restoreDirectoryForKey(
         return err;
     };
     defer allocator.free(payload_dir);
-    if (!dirExists(payload_dir)) return null;
+    if (!dirExists(payload_dir)) {
+        record.deinit();
+        return null;
+    }
 
     replaceTreeFromCache(allocator, ctx, payload_dir, dest_dir) catch |err| {
         ctx.setDiagnosticContextFmt(dest_dir, "failed to restore cached {s} tree from {s} ({s})", .{ kind.asString(), payload_dir, @errorName(err) });
@@ -834,7 +833,7 @@ pub fn storeSplitStagingForKey(
     errdefer record.deinit();
     const metadata_path = try std.fs.path.join(allocator, &.{ cache_root, "artifacts", record.artifact_digest_hex, "split-stage.kdl" });
     defer allocator.free(metadata_path);
-    try writeSplitStageMetadata(allocator, metadata_path, staged_packages);
+    try writeSplitStageMetadata(ctx, allocator, metadata_path, staged_packages);
     return record;
 }
 
@@ -925,17 +924,17 @@ pub fn storePackageArchiveForKey(
     const package_meta_path = try std.fs.path.join(allocator, &.{ artifact_dir, "package-archive.kdl" });
     defer allocator.free(package_meta_path);
 
-    if (!dirExists(artifact_dir)) {
-        try ensurePath(artifact_dir);
-        try writeArtifactMetadata(metadata_path, .package_archive, artifact_digest_hex);
-        try copyTreeAtomic(allocator, ctx, staging_dir, staging_cache_dir);
-        try copyFileReplace(archive_path, archive_cache_path);
-        try writePackageArchiveMetadata(allocator, package_meta_path, std.fs.path.basename(archive_path), content_hash, archive_hash, signature);
-    }
+    // An interrupted build can leave any part missing or cut short, so each
+    // is checked, and the small metadata is always written.
+    try ensurePath(artifact_dir);
+    try writeArtifactMetadata(ctx, metadata_path, .package_archive, artifact_digest_hex);
+    if (!dirExists(staging_cache_dir)) try copyTreeAtomic(allocator, ctx, staging_dir, staging_cache_dir);
+    if (!try fileHasHash(ctx, archive_cache_path, archive_hash)) try copyFileReplace(archive_path, archive_cache_path);
+    try writePackageArchiveMetadata(ctx, allocator, package_meta_path, std.fs.path.basename(archive_path), content_hash, archive_hash, signature);
 
     const key_path = try std.fs.path.join(allocator, &.{ keys_root, keyHexFilename(key_hex) });
     defer allocator.free(key_path);
-    try writeKeyRecord(allocator, key_path, .package_archive, key_hex, artifact_digest_hex, null);
+    try writeKeyRecord(ctx, allocator, key_path, .package_archive, key_hex, artifact_digest_hex, null);
 
     return CacheRecord{
         .kind = .package_archive,
@@ -960,10 +959,9 @@ pub fn restorePackageArchiveForKey(
     defer allocator.free(keys_root);
     const key_path = try std.fs.path.join(allocator, &.{ keys_root, keyHexFilename(key_hex) });
     defer allocator.free(key_path);
-    if (!fileExists(key_path)) return null;
-
-    var record = try readKeyRecord(allocator, .package_archive, key_path);
-    errdefer record.deinit();
+    var record = (try usableKeyRecord(allocator, ctx, .package_archive, key_hex, key_path)) orelse return null;
+    var hit = false;
+    defer if (!hit) record.deinit();
 
     const artifact_dir = try std.fs.path.join(allocator, &.{ cache_root, "artifacts", record.artifact_digest_hex });
     defer allocator.free(artifact_dir);
@@ -976,16 +974,23 @@ pub fn restorePackageArchiveForKey(
 
     if (!dirExists(staging_cache_dir) or !fileExists(archive_cache_path)) return null;
 
-    try replaceTreeFromCache(allocator, ctx, staging_cache_dir, staging_dir);
-    const meta = try readPackageArchiveMetadata(allocator, package_meta_path);
-    errdefer {
-        allocator.free(meta.archive_basename);
+    const meta = readPackageArchiveMetadata(allocator, package_meta_path) catch |err| switch (err) {
+        error.InvalidInput, error.FileSystem => {
+            ctx.debug("ignoring a cached package whose metadata is damaged: {s} ({s})", .{ package_meta_path, @errorName(err) });
+            return null;
+        },
+        else => return ctx.failFmt(err, package_meta_path, "failed to read cached package metadata ({s})", .{@errorName(err)}),
+    };
+    defer allocator.free(meta.archive_basename);
+    defer if (!hit) {
         allocator.free(meta.content_hash);
+        allocator.free(meta.archive_hash);
         allocator.free(meta.signature);
-    }
+    };
 
+    try replaceTreeFromCache(allocator, ctx, staging_cache_dir, staging_dir);
     const archive_path = try std.fs.path.join(allocator, &.{ output_dir, meta.archive_basename });
-    errdefer allocator.free(archive_path);
+    defer if (!hit) allocator.free(archive_path);
     try copyFileReplace(archive_cache_path, archive_path);
 
     // The cached archive can bit-rot or otherwise diverge from the metadata
@@ -994,22 +999,13 @@ pub fn restorePackageArchiveForKey(
     // mirroring the check storePackageArchiveForKey already does on write.
     const actual_hash = hash.calculateFileHash(ctx, archive_path) catch |err| return mapHashError(err);
     defer allocator.free(actual_hash);
-    if (!std.mem.eql(u8, actual_hash, meta.archive_hash)) {
-        // Treat a corrupted/stale cache entry as a miss so the caller
-        // rebuilds it fresh instead of trusting a mismatched hash/signature
-        // pair. The stale file at archive_path is harmlessly overwritten by
-        // the rebuild that follows.
-        allocator.free(archive_path);
-        allocator.free(meta.archive_basename);
-        allocator.free(meta.content_hash);
-        allocator.free(meta.archive_hash);
-        allocator.free(meta.signature);
-        record.deinit();
-        return null;
-    }
+    // Treat a corrupted/stale cache entry as a miss so the caller rebuilds it
+    // fresh instead of trusting a mismatched hash/signature pair. The stale
+    // file at archive_path is harmlessly overwritten by the rebuild that
+    // follows.
+    if (!std.mem.eql(u8, actual_hash, meta.archive_hash)) return null;
 
-    allocator.free(meta.archive_basename);
-
+    hit = true;
     return RestoredPackageArchive{
         .record = record,
         .archive_path = archive_path,
@@ -1017,6 +1013,13 @@ pub fn restorePackageArchiveForKey(
         .archive_hash = meta.archive_hash,
         .signature = meta.signature,
     };
+}
+
+fn fileHasHash(ctx: *mere.Context, path: []const u8, expected: []const u8) CacheError!bool {
+    if (!fileExists(path)) return false;
+    const actual = hash.calculateFileHash(ctx, path) catch |err| return mapHashError(err);
+    defer ctx.allocator.free(actual);
+    return std.mem.eql(u8, actual, expected);
 }
 
 fn keyHexFilename(key_hex: []const u8) []const u8 {
@@ -1161,17 +1164,21 @@ fn fileExists(path: []const u8) bool {
     return true;
 }
 
+/// Replace a small cache file whole, so that an interrupted build never
+/// leaves one cut short.
+fn writeCacheFile(ctx: *mere.Context, file_path: []const u8, content: []const u8) CacheError!void {
+    var parent = publish.openParent(file_path) catch |err| return mapFsError(err);
+    defer parent.close();
+    _ = publish.replaceFile(ctx, parent.dir, parent.name, content, .{}) catch |err| return mapFsError(err);
+}
+
 fn writeArtifactMetadata(
+    ctx: *mere.Context,
     metadata_path: []const u8,
     kind: ArtifactKind,
     artifact_digest_hex: []const u8,
 ) CacheError!void {
     const io = path_mod.currentIo();
-    var file = std.Io.Dir.createFileAbsolute(io, metadata_path, .{ .truncate = true }) catch |err| {
-        return mapFsError(err);
-    };
-    defer file.close(io);
-
     var buf: [384]u8 = undefined;
     const content = std.mem.print(&buf, "kind \"{s}\"\nartifact_digest \"{s}\"\ncreated_at_unix {d}\n", .{
         kind.asString(),
@@ -1180,22 +1187,15 @@ fn writeArtifactMetadata(
     }) catch {
         return error.OutOfMemory;
     };
-    file.writeStreamingAll(io, content) catch |err| {
-        return mapFsError(err);
-    };
+    try writeCacheFile(ctx, metadata_path, content);
 }
 
 fn writeSplitStageMetadata(
+    ctx: *mere.Context,
     allocator: std.mem.Allocator,
     metadata_path: []const u8,
     staged_packages: []const split_staging.StagedPackage,
 ) CacheError!void {
-    const io = path_mod.currentIo();
-    var file = std.Io.Dir.createFileAbsolute(io, metadata_path, .{ .truncate = true }) catch |err| {
-        return mapFsError(err);
-    };
-    defer file.close(io);
-
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     var out_buf: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
@@ -1209,12 +1209,11 @@ fn writeSplitStageMetadata(
     }
 
     buf = out_buf.toArrayList();
-    file.writeStreamingAll(io, buf.items) catch |err| {
-        return mapFsError(err);
-    };
+    try writeCacheFile(ctx, metadata_path, buf.items);
 }
 
 fn writePackageArchiveMetadata(
+    ctx: *mere.Context,
     allocator: std.mem.Allocator,
     metadata_path: []const u8,
     archive_basename: []const u8,
@@ -1223,11 +1222,6 @@ fn writePackageArchiveMetadata(
     signature: []const u8,
 ) CacheError!void {
     const io = path_mod.currentIo();
-    var file = std.Io.Dir.createFileAbsolute(io, metadata_path, .{ .truncate = true }) catch |err| {
-        return mapFsError(err);
-    };
-    defer file.close(io);
-
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     var out_buf: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
@@ -1243,12 +1237,11 @@ fn writePackageArchiveMetadata(
     out.print("created_at_unix {d}\n", .{std.Io.Clock.real.now(io).toSeconds()}) catch return error.OutOfMemory;
 
     buf = out_buf.toArrayList();
-    file.writeStreamingAll(io, buf.items) catch |err| {
-        return mapFsError(err);
-    };
+    try writeCacheFile(ctx, metadata_path, buf.items);
 }
 
 fn writeKeyRecord(
+    ctx: *mere.Context,
     allocator: std.mem.Allocator,
     key_path: []const u8,
     kind: ArtifactKind,
@@ -1257,11 +1250,6 @@ fn writeKeyRecord(
     actual_subpath: ?[]const u8,
 ) CacheError!void {
     const io = path_mod.currentIo();
-    var file = std.Io.Dir.createFileAbsolute(io, key_path, .{ .truncate = true }) catch |err| {
-        return mapFsError(err);
-    };
-    defer file.close(io);
-
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     var out_buf: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
@@ -1274,8 +1262,21 @@ fn writeKeyRecord(
         out.print("actual_subpath \"{s}\"\n", .{subpath}) catch return error.OutOfMemory;
     }
     buf = out_buf.toArrayList();
-    file.writeStreamingAll(io, buf.items) catch |err| {
-        return mapFsError(err);
+    try writeCacheFile(ctx, key_path, buf.items);
+}
+
+/// The record at `key_path`, or null when there is none or it is damaged. An
+/// interrupted build can leave one cut short; it is removed, and the rebuild
+/// that follows a miss writes it again.
+fn usableKeyRecord(allocator: std.mem.Allocator, ctx: *mere.Context, kind: ArtifactKind, key_hex: []const u8, key_path: []const u8) CacheError!?CacheRecord {
+    if (!fileExists(key_path)) return null;
+    return readKeyRecord(allocator, kind, key_path) catch |err| switch (err) {
+        error.InvalidInput, error.FileSystem => {
+            ctx.debug("removing a damaged cache key record: {s} ({s})", .{ key_path, @errorName(err) });
+            _ = try invalidateKey(allocator, ctx, kind, key_hex);
+            return null;
+        },
+        else => return ctx.failFmt(err, key_path, "failed to read cache key record ({s})", .{@errorName(err)}),
     };
 }
 
@@ -1295,20 +1296,6 @@ fn readKeyRecord(
     var key_hex: ?[]const u8 = null;
     var artifact_digest_hex: ?[]const u8 = null;
     var actual_subpath: ?[]const u8 = null;
-
-    var lines = std.mem.tokenizeScalar(u8, content, '\n');
-    while (lines.next()) |line| {
-        if (std.mem.startsWith(u8, line, "kind ")) {
-            file_kind = try parseQuotedValue(allocator, line);
-        } else if (std.mem.startsWith(u8, line, "key ")) {
-            key_hex = try parseQuotedValue(allocator, line);
-        } else if (std.mem.startsWith(u8, line, "artifact_digest ")) {
-            artifact_digest_hex = try parseQuotedValue(allocator, line);
-        } else if (std.mem.startsWith(u8, line, "actual_subpath ")) {
-            actual_subpath = try parseQuotedValue(allocator, line);
-        }
-    }
-
     errdefer {
         if (file_kind) |value| allocator.free(value);
         if (key_hex) |value| allocator.free(value);
@@ -1316,17 +1303,31 @@ fn readKeyRecord(
         if (actual_subpath) |value| allocator.free(value);
     }
 
+    var lines = std.mem.tokenizeScalar(u8, content, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "kind ")) {
+            try setQuotedValue(allocator, &file_kind, line);
+        } else if (std.mem.startsWith(u8, line, "key ")) {
+            try setQuotedValue(allocator, &key_hex, line);
+        } else if (std.mem.startsWith(u8, line, "artifact_digest ")) {
+            try setQuotedValue(allocator, &artifact_digest_hex, line);
+        } else if (std.mem.startsWith(u8, line, "actual_subpath ")) {
+            try setQuotedValue(allocator, &actual_subpath, line);
+        }
+    }
+
     const parsed_kind = file_kind orelse return error.InvalidInput;
-    defer allocator.free(parsed_kind);
     if (!std.mem.eql(u8, parsed_kind, kind.asString())) return error.InvalidInput;
 
-    return CacheRecord{
+    const record = CacheRecord{
         .kind = kind,
         .key_hex = key_hex orelse return error.InvalidInput,
         .artifact_digest_hex = artifact_digest_hex orelse return error.InvalidInput,
         .actual_subpath = actual_subpath,
         .allocator = allocator,
     };
+    allocator.free(parsed_kind);
+    return record;
 }
 
 fn readSplitStageMetadata(
@@ -1428,29 +1429,32 @@ fn readPackageArchiveMetadata(
     var lines = std.mem.tokenizeScalar(u8, content, '\n');
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, line, "archive ")) {
-            archive_basename = try parseQuotedValue(allocator, line);
+            try setQuotedValue(allocator, &archive_basename, line);
         } else if (std.mem.startsWith(u8, line, "content_hash ")) {
-            content_hash = try parseQuotedValue(allocator, line);
+            try setQuotedValue(allocator, &content_hash, line);
         } else if (std.mem.startsWith(u8, line, "archive_hash ")) {
-            archive_hash = try parseQuotedValue(allocator, line);
+            try setQuotedValue(allocator, &archive_hash, line);
         } else if (std.mem.startsWith(u8, line, "signature_hex ")) {
-            signature_hex = try parseQuotedValue(allocator, line);
+            try setQuotedValue(allocator, &signature_hex, line);
         }
     }
 
     const sig_hex = signature_hex orelse return error.InvalidInput;
-    defer allocator.free(sig_hex);
     if (sig_hex.len % 2 != 0) return error.InvalidInput;
     const signature = try allocator.alloc(u8, sig_hex.len / 2);
     errdefer allocator.free(signature);
-    _ = std.fmt.hexToBytes(signature, sig_hex) catch return error.InvalidInput;
+    _ = std.fmt.hexToBytes(signature, sig_hex) catch |err| switch (err) {
+        error.InvalidCharacter, error.InvalidLength, error.NoSpaceLeft => return error.InvalidInput,
+    };
 
-    return PackageArchiveMetadata{
+    const metadata = PackageArchiveMetadata{
         .archive_basename = archive_basename orelse return error.InvalidInput,
         .content_hash = content_hash orelse return error.InvalidInput,
         .archive_hash = archive_hash orelse return error.InvalidInput,
         .signature = signature,
     };
+    allocator.free(sig_hex);
+    return metadata;
 }
 
 fn appendRestoredStagedPackage(
@@ -1606,6 +1610,13 @@ fn copyFileReplace(src_path: []const u8, dest_path: []const u8) CacheError!void 
         return mapFsError(err);
     };
     try copyFileTimes(src_path, dest_path);
+}
+
+/// Set `slot` to the quoted value in `line`, freeing one it already holds.
+fn setQuotedValue(allocator: std.mem.Allocator, slot: *?[]const u8, line: []const u8) CacheError!void {
+    const value = try parseQuotedValue(allocator, line);
+    if (slot.*) |old| allocator.free(old);
+    slot.* = value;
 }
 
 fn parseQuotedValue(allocator: std.mem.Allocator, line: []const u8) CacheError![]const u8 {
@@ -2370,4 +2381,125 @@ test "appendRecipeCompanionInputs releases its allocations on every failure poin
         handle.close(path_mod.currentIo());
     }
     try std.testing.checkAllAllocationFailures(std.testing.allocator, sweepCompanions, .{ dir, env.path });
+}
+
+test "a damaged cache record is a miss" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const io = path_mod.currentIo();
+    const dest = try std.fs.path.join(allocator, &.{ test_env.path, "restored" });
+    defer allocator.free(dest);
+    try test_env.tmp.dir.createDirPath(io, "mere/dev/cache/build/keys/package_archive");
+    try test_env.tmp.dir.createDirPath(io, "mere/dev/cache/build/keys/source_fetch");
+
+    const damaged = [_][]const u8{
+        // For another kind of entry.
+        "kind \"phase_run\"\nkey \"ab\"\nartifact_digest \"cd\"\nactual_subpath \"x\"\n",
+        "",
+        // Cut short in the middle of a value.
+        "kind \"source_fetch\"\nkey \"ab",
+        "kind \"package_archive\"\nkey \"ab\"\n",
+    };
+    for (damaged) |content| {
+        try test_env.tmp.dir.writeFile(io, .{ .sub_path = "mere/dev/cache/build/keys/source_fetch/ab", .data = content });
+        try std.testing.expect(try restoreDirectoryForKey(allocator, ctx, .source_fetch, "ab", dest) == null);
+        try test_env.tmp.dir.writeFile(io, .{ .sub_path = "mere/dev/cache/build/keys/package_archive/ab", .data = content });
+        try std.testing.expect(try restorePackageArchiveForKey(allocator, ctx, "ab", dest, dest) == null);
+    }
+    try std.testing.expect(ctx.diagnostic_context == null);
+}
+
+test "damaged package metadata in the cache is a miss, and storing the package again repairs it" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const io = path_mod.currentIo();
+    try test_env.tmp.dir.createDirPath(io, "staging");
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "staging/file", .data = "payload" });
+    try test_env.tmp.dir.createDirPath(io, "output");
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "output/demo.pkg.tar.zst", .data = "archive bytes" });
+    const staging_dir = try std.fs.path.join(allocator, &.{ test_env.path, "staging" });
+    defer allocator.free(staging_dir);
+    const output_dir = try std.fs.path.join(allocator, &.{ test_env.path, "output" });
+    defer allocator.free(output_dir);
+    const archive_path = try std.fs.path.join(allocator, &.{ output_dir, "demo.pkg.tar.zst" });
+    defer allocator.free(archive_path);
+    const archive_hash = try hash.calculateFileHash(ctx, archive_path);
+    defer allocator.free(archive_hash);
+    const metadata_path = try std.fs.path.join(allocator, &.{ "mere/dev/cache/build/artifacts", archive_hash, "package-archive.kdl" });
+    defer allocator.free(metadata_path);
+
+    const damaged = [_][]const u8{
+        "archive \"demo\"\ncontent_hash \"ab\"\narchive_hash \"cd\"\nsignature_hex \"abc\"\n",
+        "",
+        "archive \"demo\"\ncontent_hash \"ab",
+        "archive \"demo\"\ncontent_hash \"ab\"\narchive_hash \"cd\"\nsignature_hex \"zz\"\n",
+        "archive \"demo\"\ncontent_hash \"ab\"\nsignature_hex \"ab\"\n",
+    };
+    for (damaged) |content| {
+        var record = try storePackageArchiveForKey(allocator, ctx, "ab", staging_dir, archive_path, "content", archive_hash, "signature");
+        record.deinit();
+        var restored = (try restorePackageArchiveForKey(allocator, ctx, "ab", staging_dir, output_dir)).?;
+        defer restored.deinit();
+        try std.testing.expectEqualStrings("signature", restored.signature);
+
+        try test_env.tmp.dir.writeFile(io, .{ .sub_path = metadata_path, .data = content });
+        try std.testing.expect(try restorePackageArchiveForKey(allocator, ctx, "ab", staging_dir, output_dir) == null);
+    }
+    try std.testing.expect(ctx.diagnostic_context == null);
+}
+
+test "storing a package again completes a cache entry left half stored" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const io = path_mod.currentIo();
+    try test_env.tmp.dir.createDirPath(io, "staging");
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "staging/file", .data = "payload" });
+    try test_env.tmp.dir.createDirPath(io, "output");
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "output/demo.pkg.tar.zst", .data = "archive bytes" });
+    const staging_dir = try std.fs.path.join(allocator, &.{ test_env.path, "staging" });
+    defer allocator.free(staging_dir);
+    const output_dir = try std.fs.path.join(allocator, &.{ test_env.path, "output" });
+    defer allocator.free(output_dir);
+    const archive_path = try std.fs.path.join(allocator, &.{ output_dir, "demo.pkg.tar.zst" });
+    defer allocator.free(archive_path);
+    const archive_hash = try hash.calculateFileHash(ctx, archive_path);
+    defer allocator.free(archive_hash);
+    const artifact_dir = try std.fs.path.join(allocator, &.{ "mere/dev/cache/build/artifacts", archive_hash });
+    defer allocator.free(artifact_dir);
+    const cached_archive = try std.fs.path.join(allocator, &.{ artifact_dir, "archive.pkg.tar.zst" });
+    defer allocator.free(cached_archive);
+    const cached_staging = try std.fs.path.join(allocator, &.{ artifact_dir, "staging" });
+    defer allocator.free(cached_staging);
+
+    for ([_]enum { nothing, archive_missing, archive_cut_short, staging_missing }{ .nothing, .archive_missing, .archive_cut_short, .staging_missing }) |left| {
+        try test_env.tmp.dir.createDirPath(io, artifact_dir);
+        switch (left) {
+            .nothing => {},
+            .archive_missing => try test_env.tmp.dir.deleteFile(io, cached_archive),
+            .archive_cut_short => try test_env.tmp.dir.writeFile(io, .{ .sub_path = cached_archive, .data = "archive" }),
+            .staging_missing => try test_env.tmp.dir.deleteTree(io, cached_staging),
+        }
+        var record = try storePackageArchiveForKey(allocator, ctx, "ab", staging_dir, archive_path, "content", archive_hash, "signature");
+        record.deinit();
+        var restored = (try restorePackageArchiveForKey(allocator, ctx, "ab", staging_dir, output_dir)) orelse return error.TestExpectedHit;
+        restored.deinit();
+    }
 }

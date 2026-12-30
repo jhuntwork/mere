@@ -13,6 +13,7 @@ const sign = @import("sign.zig");
 const manifest = @import("manifest.zig");
 const meta = @import("meta.zig");
 const projection_index = @import("projection_index.zig");
+const publish = @import("publish.zig");
 const repodb = @import("repodb.zig");
 const repo_history = @import("repo_history.zig");
 const errors = @import("errors.zig");
@@ -437,99 +438,44 @@ fn validateProjectionIndex(ctx: *Context, temp_dir: []const u8) !void {
 /// which persists archives into a release output directory the same way
 /// `mere dev import` persists them into a dev repo's pool.
 pub fn storeArtifactAtomically(ctx: *Context, pkg: *const package.Package, final_pkg_path: []const u8, repo_dir: []const u8) ![]const u8 {
-    const packages_dir = try std.fs.path.join(ctx.allocator, &.{ repo_dir, "packages" });
-    p.ensureDirExists(packages_dir) catch {
-        ctx.setDiagnosticContext(packages_dir, "failed to create repo packages dir");
-        ctx.allocator.free(packages_dir);
-        return ImportError.FileSystem;
-    };
-
-    const canonical_name = pkg.canonicalArchiveName() catch {
-        ctx.allocator.free(packages_dir);
-        return ctx.fail(ImportError.OutOfMemory, pkg.name orelse "unknown", "failed to allocate canonical package filename");
-    };
-
-    const repo_pkg_path = try std.fs.path.join(ctx.allocator, &.{ packages_dir, canonical_name });
-
-    // The repo packages dir is content-addressed by canonical archive name.
-    // If the canonical file already exists as a regular file, the artifact is already present.
-    if (p.openExistingFile(repo_pkg_path)) |existing_file| {
-        const io = p.currentIo();
-        defer existing_file.close(io);
-        const stat = existing_file.stat(io) catch {
-            ctx.allocator.free(packages_dir);
-            ctx.allocator.free(canonical_name);
-            defer ctx.allocator.free(repo_pkg_path);
-            return ctx.fail(ImportError.PackageImportFailed, repo_pkg_path, "failed to inspect package pool destination");
-        };
-        if (stat.kind == .file) {
-            ctx.allocator.free(packages_dir);
-            ctx.allocator.free(canonical_name);
-            return repo_pkg_path;
-        }
-        ctx.allocator.free(packages_dir);
-        ctx.allocator.free(canonical_name);
-        defer ctx.allocator.free(repo_pkg_path);
-        return ctx.fail(ImportError.PackageImportFailed, repo_pkg_path, "package pool destination is not a file");
-    } else |err| switch (err) {
-        error.FileNotFound => {},
-        else => {
-            ctx.allocator.free(packages_dir);
-            ctx.allocator.free(canonical_name);
-            defer ctx.allocator.free(repo_pkg_path);
-            return ctx.fail(ImportError.PackageImportFailed, repo_pkg_path, "failed to inspect package pool destination");
-        },
-    }
-
     const io = p.currentIo();
-    var random_bytes: [8]u8 = undefined;
-    io.random(&random_bytes);
-    const random_hex = std.fmt.bytesToHex(random_bytes, .lower);
-    const repo_pkg_temp_path = try ctx.allocator.print("{s}.{s}.tmp", .{ repo_pkg_path, random_hex[0..] });
-
-    p.copyFile(final_pkg_path, repo_pkg_temp_path) catch {
-        defer ctx.allocator.free(repo_pkg_path);
-        ctx.allocator.free(packages_dir);
-        ctx.allocator.free(canonical_name);
-        ctx.allocator.free(repo_pkg_temp_path);
-        return ctx.fail(ImportError.PackageImportFailed, repo_pkg_path, "failed to copy package file to package pool");
+    const packages_dir = try std.fs.path.join(ctx.allocator, &.{ repo_dir, "packages" });
+    defer ctx.allocator.free(packages_dir);
+    var pool = p.makePathAndOpenDir(packages_dir) catch |err| {
+        return ctx.failFmt(ImportError.FileSystem, packages_dir, "failed to create repo packages dir ({s})", .{@errorName(err)});
     };
+    defer pool.close(io);
 
-    std.Io.Dir.renameAbsolute(repo_pkg_temp_path, repo_pkg_path, io) catch |err| {
-        if (std.fs.path.dirname(repo_pkg_temp_path)) |parent| {
-            if (p.openExistingDir(parent) catch null) |dir_ptr| {
-                var dir = dir_ptr;
-                const base = std.fs.path.basename(repo_pkg_temp_path);
-                dir.deleteFile(io, base) catch {};
-                dir.close(io);
-            }
-        }
-        if (err == error.PathAlreadyExists) {
-            if (p.openExistingFile(repo_pkg_path)) |existing_file| {
-                defer existing_file.close(io);
-                const maybe_stat = existing_file.stat(io) catch null;
-                if (maybe_stat) |stat| {
-                    if (stat.kind == .file) {
-                        ctx.allocator.free(packages_dir);
-                        ctx.allocator.free(canonical_name);
-                        ctx.allocator.free(repo_pkg_temp_path);
-                        return repo_pkg_path;
-                    }
-                }
-            } else |_| {}
-        }
-        defer ctx.allocator.free(repo_pkg_path);
-        ctx.allocator.free(packages_dir);
-        ctx.allocator.free(canonical_name);
-        ctx.allocator.free(repo_pkg_temp_path);
-        return ctx.fail(ImportError.PackageImportFailed, repo_pkg_path, "failed to atomically rename persisted package file in pool");
+    const canonical_name = pkg.canonicalArchiveName() catch |err| switch (err) {
+        error.OutOfMemory => return ImportError.OutOfMemory,
+        else => return ctx.fail(ImportError.InvalidInput, pkg.name orelse "unknown", "the package has no valid archive hash to name its file by"),
     };
+    defer ctx.allocator.free(canonical_name);
+    const repo_pkg_path = try std.fs.path.join(ctx.allocator, &.{ packages_dir, canonical_name });
+    errdefer ctx.allocator.free(repo_pkg_path);
 
-    ctx.allocator.free(packages_dir);
-    ctx.allocator.free(canonical_name);
-    ctx.allocator.free(repo_pkg_temp_path);
+    if (try isPooled(ctx, pool, canonical_name, repo_pkg_path)) return repo_pkg_path;
 
+    const outcome = publish.copyFile(ctx, final_pkg_path, pool, canonical_name, .{ .replace = false }) catch |err| switch (err) {
+        error.OutOfMemory => return ImportError.OutOfMemory,
+        else => return ctx.failFmt(ImportError.PackageImportFailed, final_pkg_path, "failed to copy package file to package pool {s} ({s})", .{ packages_dir, @errorName(err) }),
+    };
+    // Another import can have stored it first.
+    if (outcome == .exists and !try isPooled(ctx, pool, canonical_name, repo_pkg_path)) {
+        return ctx.fail(ImportError.PackageImportFailed, repo_pkg_path, "package pool destination is a link to a missing file");
+    }
     return repo_pkg_path;
+}
+
+/// Whether the package pool holds `name`. Fails if something other than a
+/// file is there.
+fn isPooled(ctx: *Context, pool: std.Io.Dir, name: []const u8, pool_path: []const u8) !bool {
+    const stat = pool.statFile(p.currentIo(), name, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return ctx.failFmt(ImportError.PackageImportFailed, pool_path, "failed to inspect package pool destination ({s})", .{@errorName(err)}),
+    };
+    if (stat.kind != .file) return ctx.fail(ImportError.PackageImportFailed, pool_path, "package pool destination is not a file");
+    return true;
 }
 
 fn packageTupleExists(db: *repodb.RepoDB, pkg: *const package.Package) !bool {
@@ -2325,4 +2271,59 @@ test "a manifest signature that cannot be checked says why" {
         .details = "failed to open the signature file (FileNotFound)",
         .frame = "checking the signature of the package manifest",
     });
+}
+
+test "storing a package in the pool says why it could not be copied" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    var pkg = package.Package.init(ctx);
+    defer pkg.deinit();
+    pkg.name = try allocator.dupe(u8, "demo");
+    pkg.version = try allocator.dupe(u8, "1.0.0");
+    pkg.release = 1;
+    pkg.arch = try allocator.dupe(u8, "x86_64");
+    pkg.archive_hash = try allocator.dupe(u8, repeat("b", 64));
+
+    const source_path = try std.fs.path.join(allocator, &.{ test_env.path, "missing.pkg.tar.zst" });
+    defer allocator.free(source_path);
+    try std.testing.expectError(ImportError.PackageImportFailed, storeArtifactAtomically(ctx, &pkg, source_path, test_env.path));
+    try errors.expectExplained(ctx, error.PackageImportFailed, .{ .subject = "missing.pkg.tar.zst", .details = "FileNotFound" });
+}
+
+test "storing a package in the pool refuses a link to a missing file" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    var pkg = package.Package.init(ctx);
+    defer pkg.deinit();
+    pkg.name = try allocator.dupe(u8, "demo");
+    pkg.version = try allocator.dupe(u8, "1.0.0");
+    pkg.release = 1;
+    pkg.arch = try allocator.dupe(u8, "x86_64");
+    pkg.archive_hash = try allocator.dupe(u8, repeat("b", 64));
+
+    const io = p.currentIo();
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "demo.pkg.tar.zst", .data = "archive" });
+    const source_path = try std.fs.path.join(allocator, &.{ test_env.path, "demo.pkg.tar.zst" });
+    defer allocator.free(source_path);
+    const canonical_name = try pkg.canonicalArchiveName();
+    defer allocator.free(canonical_name);
+    try test_env.tmp.dir.createDirPath(io, "packages");
+    const link = try std.fs.path.join(allocator, &.{ "packages", canonical_name });
+    defer allocator.free(link);
+    try test_env.tmp.dir.symLink(io, "gone", link, .{});
+
+    try std.testing.expectError(ImportError.PackageImportFailed, storeArtifactAtomically(ctx, &pkg, source_path, test_env.path));
+    try errors.expectExplained(ctx, error.PackageImportFailed, .{ .subject = canonical_name, .details = "missing file" });
 }

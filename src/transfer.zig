@@ -193,7 +193,11 @@ pub const Transfer = struct {
                 if (location.len > buf.len) return error.HttpRedirectLocationOversize;
                 @memcpy(buf[0..location.len], location);
                 var aux: []u8 = buf[0..];
-                uri = uri.resolveInPlace(location.len, &aux) catch return error.HttpRedirectLocationInvalid;
+                uri = uri.resolveInPlace(location.len, &aux) catch |err| {
+                    t.failure = .other;
+                    t.setDetail("redirect to an invalid address ({s})", .{@errorName(err)});
+                    return error.HttpRedirectLocationInvalid;
+                };
                 continue;
             }
 
@@ -376,7 +380,10 @@ fn libcNetLookup(
     defer resolved.close(io);
 
     var name_buf: [std.Io.net.HostName.max_len + 1]u8 = undefined;
-    const name = std.mem.printSentinel(&name_buf, "{s}", .{host_name.bytes}, 0) catch return error.UnknownHostName;
+    const name = std.mem.printSentinel(&name_buf, "{s}", .{host_name.bytes}, 0) catch |err| switch (err) {
+        // Longer than any host name can be.
+        error.NoSpaceLeft => return error.UnknownHostName,
+    };
     const hints: std.c.addrinfo = .{
         .flags = .{},
         .family = if (options.family) |family| switch (family) {

@@ -144,7 +144,11 @@ pub fn sweep(
 
     var it = dir.iterate();
     while (true) {
-        const maybe_entry = it.next(io) catch break;
+        const maybe_entry = it.next(io) catch {
+            // The rest cannot be listed, so a later sweep gets it.
+            result.skipped += 1;
+            break;
+        };
         const entry = maybe_entry orelse break;
         if (entry.kind != .directory) {
             result.skipped += 1;
