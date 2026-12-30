@@ -423,7 +423,6 @@ fn emitNamedDiffLine(ctx: *Context, phase: ui.Phase, label: []const u8, kind: me
 }
 
 pub const InstallOptions = struct {
-    reinstall: bool = false,
     verify_store: bool = false,
     sync_policy: SyncPolicy = .automatic,
     /// Resolve and report the transaction without realizing it: no archive
@@ -439,7 +438,6 @@ pub fn installPackagesFromConfig(
     profile_name: ?[]const u8,
     options: InstallOptions,
 ) !InstallCommandOutcome {
-    const reinstall = options.reinstall;
     const verify_store = options.verify_store;
     const sync_policy = options.sync_policy;
     const dry_run = options.dry_run;
@@ -519,7 +517,7 @@ pub fn installPackagesFromConfig(
     }
 
     // Realize
-    const result_behavior = try realizeProfile(ctx, &resolution, client, reinstall, verify_store, profile_name, null, .install, expected_profile_state);
+    const result_behavior = try realizeProfile(ctx, &resolution, client, verify_store, profile_name, null, .install, expected_profile_state);
 
     emit.phaseEnd(ctx, .install, true);
     return commandOutcome(result_behavior);
@@ -651,7 +649,7 @@ pub fn applyProfileSpecs(
     var resolution = try resolveProfile(ctx, repocaches.items, resolver_requirements, &.{}, client, .automatic);
     defer resolution.deinit();
     resolution.setRequirementIntent(requirements.items);
-    const behavior = try realizeProfile(ctx, &resolution, client, false, false, profile_name, null, .install, expected_profile_state);
+    const behavior = try realizeProfile(ctx, &resolution, client, false, profile_name, null, .install, expected_profile_state);
     emit.phaseEnd(ctx, .install, true);
     return switch (behavior) {
         .store_only_system_deferred => .store_only_system_activation_deferred,
@@ -940,7 +938,7 @@ pub fn upgradePackagesFromConfig(
         return .completed;
     }
 
-    const behavior = try realizeProfile(ctx, &resolution, client, false, verify_store, profile_name, null, .upgrade, expected_profile_state);
+    const behavior = try realizeProfile(ctx, &resolution, client, verify_store, profile_name, null, .upgrade, expected_profile_state);
     emit.phaseEnd(ctx, .upgrade, true);
     return switch (behavior) {
         .store_only_system_deferred => .store_only_system_activation_deferred,
@@ -1120,7 +1118,7 @@ pub fn uninstallPackagesFromConfig(
             emitResolutionDiff(ctx, profile_name, resolution.plan.sorted, .uninstall);
             emit.logLineSeverity(ctx, .uninstall, .info, "dry run: no changes made");
         } else {
-            _ = try realizeProfile(ctx, &resolution, client, false, verify_store, profile_name, null, .uninstall, expected_profile_state);
+            _ = try realizeProfile(ctx, &resolution, client, verify_store, profile_name, null, .uninstall, expected_profile_state);
         }
     } else {
         // All roots removed
@@ -1145,7 +1143,6 @@ pub fn installPackagesToProfile(
     repocaches: []*RepoCache,
     pkg_names: []const []const u8,
     client: download.TransferClient,
-    reinstall: bool,
     verify_store: bool,
     force_sync: bool,
     profile_name: ?[]const u8,
@@ -1197,7 +1194,7 @@ pub fn installPackagesToProfile(
     if (requested_state) |*state| resolution.setRequestedIntent(state.packages.items);
 
     // Realize
-    _ = try realizeProfile(ctx, &resolution, client, reinstall, verify_store, profile_name, target_profile_path, .install, expected_profile_state);
+    _ = try realizeProfile(ctx, &resolution, client, verify_store, profile_name, target_profile_path, .install, expected_profile_state);
 }
 
 const RequestedRootsState = struct {
@@ -1928,7 +1925,6 @@ pub fn realizeProfile(
     ctx: *Context,
     resolution: *ProfileResolution,
     client: download.TransferClient,
-    reinstall: bool,
     verify_store: bool,
     profile_name: ?[]const u8,
     target_profile_path: ?[]const u8,
@@ -1948,7 +1944,7 @@ pub fn realizeProfile(
     const profile_state = expected_profile_state orelse if (owned_profile_state) |*state_manifest| state_manifest else null;
 
     // Check if the resolved set matches the current profile — skip everything if unchanged
-    if (!reinstall and target_profile_path == null) {
+    if (target_profile_path == null) {
         if (profile_name) |prof_name| {
             if (profileMatchesResolution(ctx, prof_name, resolution.plan.sorted)) {
                 if (std.mem.eql(u8, prof_name, "system") and store.isPrivileged()) {
@@ -1979,8 +1975,7 @@ pub fn realizeProfile(
 
     // Resolution and archive downloads happen before locking. Re-read the
     // profile after that work so a concurrent publisher cannot be overwritten
-    // by a stale realization. This applies to reinstalls too: the state token
-    // must remain unchanged even when publication is intentionally forced.
+    // by a stale realization.
     if (profile_name) |prof_name| {
         if (target_profile_path == null) {
             var current_profile_state = try loadProfileState(ctx, prof_name);
@@ -1994,7 +1989,7 @@ pub fn realizeProfile(
         }
     }
 
-    if (!reinstall and target_profile_path == null) {
+    if (target_profile_path == null) {
         if (profile_name) |prof_name| {
             if (profileMatchesResolution(ctx, prof_name, resolution.plan.sorted)) {
                 return target_behavior;
@@ -2005,7 +2000,6 @@ pub fn realizeProfile(
     var installed_packages = try installResolvedPackagesFromArchives(
         ctx,
         resolution.plan.sorted,
-        reinstall,
         resolution.loaded_keys.items,
         archive_cache_paths.items,
     );
@@ -2108,7 +2102,6 @@ fn resolveInstallPlan(
 fn installResolvedPackagesFromArchives(
     ctx: *Context,
     sorted_packages: []resolver.ResolvedPackage,
-    reinstall: bool,
     loaded_keys: []const sign.LoadedKey,
     archive_cache_paths: []const []const u8,
 ) !std.ArrayList(generation.PackageEntry) {
@@ -2160,7 +2153,6 @@ fn installResolvedPackagesFromArchives(
             &resolved.pkg,
             resolved.repocache,
             cache_path,
-            reinstall,
             loaded_keys,
         );
         pkg_info.requested = resolved.requested;
@@ -2542,7 +2534,6 @@ fn installSinglePackageToStore(
     pkg: *package.Package,
     repo_cache: *RepoCache,
     cache_path: []const u8,
-    reinstall: bool,
     loaded_keys: []const sign.LoadedKey,
 ) !generation.PackageEntry {
     const pkg_label = try ctx.allocator.print("{s}-{s}-{d}", .{ pkg.name.?, pkg.version.?, pkg.release.? });
@@ -2571,7 +2562,7 @@ fn installSinglePackageToStore(
 
     const preverify_exists = try storeObjectExists(ctx, preverify_install_dir);
 
-    if (preverify_exists and !reinstall) {
+    if (preverify_exists) {
         // Every existing object must be content-verified and finalized
         // before a profile can reference it. Privileged installs harden it
         // for system use; unprivileged installs repair its read-only state.
@@ -2590,13 +2581,18 @@ fn installSinglePackageToStore(
     }
 
     var staging = try stageAndValidatePayload(ctx, pkg, cache_path, preverify.manifest_content_hash, preverify.parsed.format);
-    errdefer ctx.ignore(path.deleteTreeAbsolute(staging.staging_dir), "removing staging after a failed install");
     defer ctx.allocator.free(staging.staging_dir);
+    errdefer {
+        ctx.allocator.free(staging.install_dir);
+        ctx.allocator.free(staging.content_hash);
+    }
     // Held across the rename below, so a concurrent sweep cannot mistake
     // in-flight staging for debris.
     defer staging.claim.release();
+    // Last, so that it runs first: it needs the path and the claim.
+    errdefer ctx.ignore(path.deleteTreeAbsolute(staging.staging_dir), "removing staging after a failed install");
 
-    if (staging.content_exists and !reinstall) {
+    if (staging.content_exists) {
         ctx.debug("content already exists in store: {s}", .{staging.install_dir});
         ctx.ignore(path.deleteTreeAbsolute(staging.staging_dir), "removing staging for content already in the store");
 
@@ -2614,15 +2610,6 @@ fn installSinglePackageToStore(
 
     const install_id = emit.installStart(ctx, pkg_label);
     errdefer emit.installError(ctx, install_id, pkg_label);
-
-    if (reinstall and staging.content_exists) {
-        ctx.debug("reinstall requested, removing existing store dir: {s}", .{staging.install_dir});
-        // A reinstall that cannot remove the old object must not go on as if
-        // it had: the new one would not be admitted in its place.
-        path.deleteTreeAbsolute(staging.install_dir) catch |err| {
-            return ctx.fail(mapInstallFsError(err), staging.install_dir, "failed to remove the existing store object for reinstall");
-        };
-    }
 
     const store_parent = std.fs.path.dirname(staging.install_dir) orelse {
         return ctx.fail(error.FileSystem, staging.install_dir, "failed to compute store parent path");
@@ -2648,16 +2635,14 @@ fn installSinglePackageToStore(
     };
 }
 
-/// Admission boundary, called while holding the store mutation lock.
+/// Admission boundary, called while holding the store mutation lock. When the
+/// publication fails, the caller still owns the staging directory.
 fn publishStagedStoreObject(ctx: *Context, staging_dir: []const u8, install_dir: []const u8, content_hash: []const u8) !void {
     // Sync the payload and both parents before reporting successful admission.
     const outcome = publish.publishDirectory(ctx, staging_dir, install_dir, .{
         .mode = .no_replace,
         .checkpoints = .{ .before = .store_before_admission, .after = .store_after_admission },
     }) catch |err| {
-        // The helper never removes staging; after publication it has moved.
-        // Cleanup is best-effort and must not mask the publication failure.
-        ctx.ignore(path.deleteTreeAbsolute(staging_dir), "removing staging after a failed publication");
         return ctx.failFmt(switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.AccessDenied => error.PermissionDenied,
@@ -3625,7 +3610,7 @@ test "multi-repository install uses priority and resolves dependencies across re
     defer ctx.allocator.free(cache_path_a);
 
     const single = [_][]const u8{"A"};
-    try installPackagesToProfile(ctx, &repocaches, single[0..], client, false, false, false, null, null);
+    try installPackagesToProfile(ctx, &repocaches, single[0..], client, false, false, null, null);
 }
 
 test "resolveInstallPlan batches multiple roots and deduplicates shared dependency" {
@@ -4128,7 +4113,7 @@ test "integration: full install pipeline publishes a named profile generation" {
     // ========================================
     const profile_name = "testprofile";
     const single = [_][]const u8{"pkgA"};
-    try installPackagesToProfile(ctx, &repocaches, single[0..], client, false, false, false, profile_name, null);
+    try installPackagesToProfile(ctx, &repocaches, single[0..], client, false, false, profile_name, null);
 
     // ========================================
     // VERIFICATION: Check all pipeline outputs
@@ -4425,7 +4410,7 @@ test "integration: named profile lifecycle adds generations additively" {
     // Step 1: Install pkgA → the first generation, current, and the root
     // compatibility link through which the paths below resolve.
     const pkg_a_names = [_][]const u8{"pkgA"};
-    try installPackagesToProfile(ctx, &repocaches, pkg_a_names[0..], client, false, false, false, profile_name, null);
+    try installPackagesToProfile(ctx, &repocaches, pkg_a_names[0..], client, false, false, profile_name, null);
 
     try std.Io.Dir.accessAbsolute(path.currentIo(), root_dir, .{});
     try std.testing.expectEqual(@as(?u32, 1), try generation.getCurrentGeneration(profile_dir));
@@ -4442,7 +4427,7 @@ test "integration: named profile lifecycle adds generations additively" {
 
     // Step 2: Install pkgC → a second generation
     const pkg_c_names = [_][]const u8{"pkgC"};
-    try installPackagesToProfile(ctx, &repocaches, pkg_c_names[0..], client, false, false, false, profile_name, null);
+    try installPackagesToProfile(ctx, &repocaches, pkg_c_names[0..], client, false, false, profile_name, null);
 
     // Additive install: both tools are present in the new generation
     try expectProfileEntryBacked(ctx, root_tool_a);
@@ -4740,7 +4725,7 @@ test "integration: symlink tree conflict detection" {
     // This should fail with ConflictingProvision because both packages
     // provide /usr/bin/conflict-tool with different content
     const single = [_][]const u8{"pkgMain"};
-    const result = installPackagesToProfile(ctx, &repocaches, single[0..], client, false, false, false, "conflict-test", null);
+    const result = installPackagesToProfile(ctx, &repocaches, single[0..], client, false, false, "conflict-test", null);
     try std.testing.expectError(error.ConflictingProvision, result);
 }
 
@@ -5025,7 +5010,7 @@ test "integration: multi-repository priority selection" {
     // Install sharedPkg - should get version 2.0.0 from high-priority repo
     const profile_name = "priority-test";
     const single = [_][]const u8{"sharedPkg"};
-    try installPackagesToProfile(ctx, &repocaches, single[0..], client, false, false, false, profile_name, null);
+    try installPackagesToProfile(ctx, &repocaches, single[0..], client, false, false, profile_name, null);
 
     // Verify the installed version is 2.0.0 by checking the store path contains the high-priority content hash
     const profile_dir = try std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "profiles", profile_name });
@@ -5254,7 +5239,7 @@ test "integration: garbage collection removes unreferenced store paths" {
 
     // Step 1: Install pkgA (creates gen-1 with only A)
     const pkg_a_names = [_][]const u8{"pkgA"};
-    try installPackagesToProfile(ctx, &repocaches, pkg_a_names[0..], client, false, false, false, profile_name, null);
+    try installPackagesToProfile(ctx, &repocaches, pkg_a_names[0..], client, false, false, profile_name, null);
     try gcroots.updateRoots(ctx, store_dir, gc_roots_dir, profile_dir, 2);
 
     const store_path_a = try ctx.allocator.print("{s}/{s}-pkgA-1.0.0", .{ store_dir, hash_a });
@@ -5265,7 +5250,7 @@ test "integration: garbage collection removes unreferenced store paths" {
 
     // Step 2: Install pkgB (additive: creates gen-2 with A + B)
     const pkg_b_names = [_][]const u8{"pkgB"};
-    try installPackagesToProfile(ctx, &repocaches, pkg_b_names[0..], client, false, false, false, profile_name, null);
+    try installPackagesToProfile(ctx, &repocaches, pkg_b_names[0..], client, false, false, profile_name, null);
     try gcroots.updateRoots(ctx, store_dir, gc_roots_dir, profile_dir, 2);
 
     const store_path_b = try ctx.allocator.print("{s}/{s}-pkgB-1.0.0", .{ store_dir, hash_b });
@@ -5524,7 +5509,7 @@ test "store admission publication failures retain the boundary and retries verif
         }
         try std.testing.expectError(error.FileSystem, publishStagedStoreObject(ctx, staged, final, expected_hash));
         try mere.errors.expectExplained(ctx, error.FileSystem, .{});
-        try std.testing.expect(!store.storePathExists(staged));
+        try std.testing.expectEqual(case == 0, store.storePathExists(staged));
         try std.testing.expectEqual(case != 0, store.storePathExists(final));
 
         // For post-publication errors this retries through the .exists policy;
@@ -7090,6 +7075,31 @@ test "install repairs the projection index of an existing object" {
         const stat = try std.Io.Dir.cwd().statFile(path.currentIo(), index_path, .{});
         try std.testing.expectEqual(@as(std.posix.mode_t, 0), stat.permissions.toMode() & 0o222);
     }
+}
+
+test "install removes its staging directory when store admission fails" {
+    const env = try DryRunTestEnv.init();
+    defer env.deinit();
+    const ctx = env.context();
+    const io = path.currentIo();
+    defer fault_injection.clearForTest();
+
+    try env.repo.addPackage("A", "1.0.0", &.{});
+    try env.repo.publish();
+
+    fault_injection.setForTest(.store_before_admission, .fail);
+    try std.testing.expectError(error.FileSystem, installPackagesFromConfig(ctx, &.{"A"}, env.client(), "work", .{}));
+    try mere.errors.expectExplained(ctx, error.FileSystem, .{});
+
+    const incoming = try std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store", ".incoming" });
+    defer ctx.allocator.free(incoming);
+    var dir = try std.Io.Dir.openDirAbsolute(io, incoming, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    try std.testing.expectEqual(null, try it.next(io));
+
+    ctx.resetDiagnostics();
+    _ = try installPackagesFromConfig(ctx, &.{"A"}, env.client(), "work", .{});
 }
 
 test "applying profile specs records the requested packages and their constraints" {
