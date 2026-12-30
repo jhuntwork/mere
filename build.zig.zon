@@ -7,6 +7,7 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "vendor",
         "README.md",
     },
     .dependencies = .{
@@ -41,8 +42,8 @@
             .hash = "N-V-__8AAIUjBQDxqUrvA7_b-RDtfFUBrlTSF_hEWKk_5_Kx",
         },
         .translate_c = .{
-            .url = "git+https://codeberg.org/ziglang/translate-c?ref=zig-0.17.x#cfac21f3199b2b02ce3fd7db652aa456421fe4ab",
-            .hash = "translate_c-2.0.2-Q_BUWvBNBwDnyehSiuAJmdFcMYHYGA-Jc3KiYdrV2Dqx",
+            // Kept in this repository: see vendor/README.md.
+            .path = "vendor/translate-c",
         },
     },
 }
