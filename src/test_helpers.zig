@@ -228,6 +228,19 @@ pub const DummyClient = struct {
     }
 };
 
+/// A download that always fails, explained as the real client explains it.
+pub fn failing_download_file(
+    _: *anyopaque,
+    ctx: *Context,
+    url: [:0]const u8,
+    _: []const u8,
+    _: download.DownloadOptions,
+    _: u64,
+    _: ui.Subject,
+) !u64 {
+    return ctx.fail(error.Network, url, "HTTP 404");
+}
+
 pub fn dummy_download_file(
     ptr: *anyopaque,
     ctx: *Context,

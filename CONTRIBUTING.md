@@ -42,6 +42,12 @@ path from the failing call to the CLI may discard it.
   user must never see "unknown error".
 - A layer that receives an error from below keeps the lower layer's diagnostic
   context when that context already has details.
+- A `Context` holds one record at a time. Code that goes on after a failure,
+  such as a batch of downloads or a loop over repositories, saves the reason
+  with that failure before the next step can replace the record.
+- A `Context` is not shared between concurrent tasks. A task returns its
+  failure with the cause, as `Transfer` does, and the code that owns the
+  `Context` records it.
 - A module that can fail for environmental reasons (namespaces, mounts,
   permissions) must be given a way to report, normally the `Context`.
 

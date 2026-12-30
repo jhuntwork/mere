@@ -1789,7 +1789,7 @@ pub fn resolveProfile(
     for (sync_result.outcomes.items) |outcome| {
         switch (outcome.status) {
             .ready => {},
-            .failed => return ctx.fail(outcome.failure orelse error.RepositoryUnavailable, outcome.name, "repository synchronization failed"),
+            .failed => return ctx.failFmt(outcome.failure orelse error.RepositoryUnavailable, outcome.name, "repository synchronization failed: {s}", .{outcome.why()}),
             .not_found => return ctx.fail(error.RepositoryNotFound, outcome.name, "repository not found"),
         }
     }
@@ -7724,4 +7724,25 @@ test "isResolvedPackageInStore blames the repository for a malformed content has
     resolved.pkg = pkg;
     try std.testing.expectError(error.InvalidInput, isResolvedPackageInStore(&ctx, &resolved));
     try errors.expectExplained(&ctx, error.InvalidInput, .{ .subject = "jq", .details = "malformed content hash" });
+}
+
+test "an install that cannot sync a repository says why" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    var cache = try RepoCache.init(ctx, "main", "https://repo.example.com/main", &.{}, 100);
+    defer cache.deinit();
+    var caches = [_]*RepoCache{&cache};
+    var unused: u8 = 0;
+    const client = download.TransferClient{ .ptr = &unused, .vtable = &.{ .download_file = th.failing_download_file } };
+
+    try std.testing.expectError(error.Network, resolveProfile(ctx, &caches, &.{}, &.{}, client, .force));
+    try errors.expectExplained(ctx, error.Network, .{
+        .subject = "main",
+        .details = "repository synchronization failed: https://repo.example.com/main/repo.db: HTTP 404",
+    });
 }
