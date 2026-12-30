@@ -5,11 +5,9 @@
 # A count may only go down. After removing sites, run
 #   zig build update-error-drops
 1 build_cache.zig
-5 elf.zig
 3 errors.zig
 3 import.zig
 5 mere.zig
-2 package.zig
 1 profile.zig
 2 repo_sources.zig
 1 resolver.zig

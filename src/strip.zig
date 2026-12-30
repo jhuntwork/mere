@@ -27,8 +27,8 @@ pub const ElfKind = enum {
 
 /// Classify an ELF file by reading its e_type field.
 /// Returns null if the file is not a valid ELF or is an unrecognized type.
-pub fn classifyElf(file_path: []const u8) ?ElfKind {
-    const e_type = elf.readElfType(file_path) orelse return null;
+pub fn classifyElf(file_path: []const u8) !?ElfKind {
+    const e_type = try elf.readElfType(file_path) orelse return null;
     return switch (e_type) {
         .EXEC => .executable,
         .DYN => .shared_lib,
@@ -95,8 +95,8 @@ pub fn stripDirectory(
     const allocator = ctx.allocator;
     const runner = injected_runner orelse &defaultCommandRunner;
 
-    var dir = path.openExistingDir(staging_dir) catch {
-        return ctx.fail(StripError.FileSystem, staging_dir, "failed to open staging directory for stripping");
+    var dir = path.openExistingDir(staging_dir) catch |err| {
+        return ctx.failFmt(StripError.FileSystem, staging_dir, "failed to open staging directory for stripping: {s}", .{@errorName(err)});
     };
     defer dir.close(path.currentIo());
 
@@ -110,8 +110,8 @@ pub fn stripDirectory(
     var files_failed: usize = 0;
 
     while (true) {
-        const entry = walker.next(path.currentIo()) catch {
-            return ctx.fail(StripError.FileSystem, staging_dir, "failed to read directory entry during stripping");
+        const entry = walker.next(path.currentIo()) catch |err| {
+            return ctx.failFmt(StripError.FileSystem, staging_dir, "failed to read directory entry during stripping: {s}", .{@errorName(err)});
         };
         if (entry == null) break;
         const e = entry.?;
@@ -127,11 +127,15 @@ pub fn stripDirectory(
         // Determine strip flags based on file type
         const flags: ?[]const []const u8 = if (isStaticArchive(e.path))
             strip_flags_static
-        else if (classifyElf(abs_path)) |kind| switch (kind) {
+        else if (classifyElf(abs_path)) |maybe_kind| if (maybe_kind) |kind| switch (kind) {
             .executable => strip_flags_executable,
             .shared_lib => strip_flags_shared,
             .relocatable => strip_flags_static,
-        } else null;
+        } else null else |err| {
+            ctx.debug("strip cannot read {s}: {s}", .{ e.path, @errorName(err) });
+            files_failed += 1;
+            continue;
+        };
 
         if (flags == null) {
             files_skipped += 1;
@@ -152,8 +156,8 @@ pub fn stripDirectory(
             return ctx.fail(StripError.OutOfMemory, e.path, "failed to append path to strip argv");
         };
 
-        const result = runner(allocator, argv.items) catch {
-            ctx.debug("strip failed to spawn for {s}", .{e.path});
+        const result = runner(allocator, argv.items) catch |err| {
+            ctx.debug("strip failed to spawn for {s}: {s}", .{ e.path, @errorName(err) });
             files_failed += 1;
             continue;
         };
@@ -205,21 +209,17 @@ test "classifyElf returns null for non-ELF file" {
         try f.writeStreamingAll(path.currentIo(), "not an elf");
     }
 
-    try std.testing.expect(classifyElf(txt_path) == null);
+    try std.testing.expect(try classifyElf(txt_path) == null);
 }
 
-test "classifyElf returns null for nonexistent file" {
-    try std.testing.expect(classifyElf("/nonexistent/path/to/file") == null);
+test "classifyElf does not take a file it cannot open for a non-ELF one" {
+    try std.testing.expectError(error.FileNotFound, classifyElf("/nonexistent/path/to/file"));
 }
 
 test "classifyElf detects ELF executable" {
     const th = @import("test_helpers.zig");
     // Use the target-matching test ELF shared lib (it's ET_DYN)
-    const kind = classifyElf(th.elfFixture("libtest.so"));
-    if (kind) |k| {
-        try std.testing.expectEqual(ElfKind.shared_lib, k);
-    }
-    // If testdata not available, skip silently
+    try std.testing.expectEqual(ElfKind.shared_lib, (try classifyElf(th.elfFixture("libtest.so"))).?);
 }
 
 test "isStaticArchive matches .a extension" {
@@ -335,6 +335,25 @@ test "stripDirectory reports non-zero runner exits without failing the directory
 
     const result = try stripDirectory(&test_env.ctx, staging, &ExitFailRunner.run);
     try std.testing.expectEqual(@as(usize, 0), result.files_stripped);
+    try std.testing.expectEqual(@as(usize, 0), result.files_skipped);
+    try std.testing.expectEqual(@as(usize, 1), result.files_failed);
+}
+
+test "stripDirectory counts a file it cannot read as failed, not skipped" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    var test_env = try test_helpers.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const io = path.currentIo();
+    try test_env.tmp.dir.createDirPath(io, "staging");
+    const file = try test_env.tmp.dir.createFile(io, "staging/sudo", .{ .permissions = .fromMode(0o111) });
+    file.close(io);
+    const staging = try std.fs.path.join(std.testing.allocator, &.{ test_env.path, "staging" });
+    defer std.testing.allocator.free(staging);
+
+    const result = try stripDirectory(&test_env.ctx, staging, null);
     try std.testing.expectEqual(@as(usize, 0), result.files_skipped);
     try std.testing.expectEqual(@as(usize, 1), result.files_failed);
 }

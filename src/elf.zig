@@ -76,25 +76,41 @@ const TargetElfInfo = struct {
     machine: u16,
 };
 
-pub fn readElfHeaderInfo(file_path: []const u8) !ElfHeaderInfo {
+/// Return `err`, explained as a failure of `step` on the file at `path`.
+fn stepFailure(ctx: *Context, err: anytype, path: []const u8, comptime step: []const u8) @TypeOf(err) {
+    return ctx.failFmt(err, path, "failed to " ++ step ++ ": {s}", .{@errorName(err)});
+}
+
+/// Read one of the file's fixed-size tables. The caller has checked that it
+/// lies inside the file.
+fn readStruct(ctx: *Context, comptime T: type, file: *const std.Io.File, path: []const u8, offset: u64, comptime what: []const u8) !T {
+    var value: T = undefined;
+    const bytes = std.mem.asBytes(&value);
+    const len = file.readPositionalAll(path_mod.currentIo(), bytes, offset) catch |err|
+        return stepFailure(ctx, err, path, "read " ++ what);
+    if (len < bytes.len) return ctx.fail(ElfError.CorruptData, path, "the file ends inside " ++ what);
+    return value;
+}
+
+pub fn readElfHeaderInfo(ctx: *Context, file_path: []const u8) !ElfHeaderInfo {
     const io = path_mod.currentIo();
-    var file = path_mod.openExistingFile(file_path) catch return error.FileSystem;
+    var file = path_mod.openExistingFile(file_path) catch |err| return stepFailure(ctx, err, file_path, "open ELF file");
     defer file.close(io);
 
     var header_bytes: [20]u8 = undefined;
-    const bytes_read = file.readPositionalAll(io, &header_bytes, 0) catch return error.FileSystem;
-    if (bytes_read < header_bytes.len) return error.InvalidInput;
-    if (!std.mem.eql(u8, header_bytes[0..4], "\x7fELF")) return error.InvalidInput;
+    const bytes_read = file.readPositionalAll(io, &header_bytes, 0) catch |err| return stepFailure(ctx, err, file_path, "read ELF header");
+    if (bytes_read < header_bytes.len) return ctx.fail(ElfError.InvalidInput, file_path, "file too small to be a valid ELF");
+    if (!std.mem.eql(u8, header_bytes[0..4], "\x7fELF")) return ctx.fail(ElfError.InvalidInput, file_path, "invalid ELF magic");
 
     const elf_class = switch (header_bytes[std.elf.EI_CLASS]) {
         std.elf.ELFCLASS32 => ElfClass.elf32,
         std.elf.ELFCLASS64 => ElfClass.elf64,
-        else => return error.InvalidInput,
+        else => |class| return ctx.failFmt(ElfError.InvalidInput, file_path, "unknown ELF class {d}", .{class}),
     };
     const endian: std.lang.Endian = switch (header_bytes[std.elf.EI_DATA]) {
         std.elf.ELFDATA2LSB => .little,
         std.elf.ELFDATA2MSB => .big,
-        else => return error.InvalidInput,
+        else => |encoding| return ctx.failFmt(ElfError.InvalidInput, file_path, "unknown ELF byte order {d}", .{encoding}),
     };
     const e_type_bytes: [2]u8 = .{ header_bytes[16], header_bytes[17] };
     const e_machine_bytes: [2]u8 = .{ header_bytes[18], header_bytes[19] };
@@ -141,14 +157,15 @@ fn targetElfInfoForArch(arch: []const u8) ?TargetElfInfo {
 }
 
 /// Read ELF object type (`e_type`) from file header.
-/// Returns null for non-ELF files, unsupported endianness, or unreadable inputs.
-pub fn readElfType(file_path: []const u8) ?std.elf.ET {
+/// Returns null for non-ELF files and unsupported endianness. A file that
+/// cannot be read is an error: it may still be an ELF file.
+pub fn readElfType(file_path: []const u8) !?std.elf.ET {
     const io = path_mod.currentIo();
-    var file = path_mod.openExistingFile(file_path) catch return null;
+    var file = try path_mod.openExistingFile(file_path);
     defer file.close(io);
 
     var ident: [16]u8 = undefined;
-    const ident_read = file.readPositionalAll(io, &ident, 0) catch return null;
+    const ident_read = try file.readPositionalAll(io, &ident, 0);
     if (ident_read < 16) return null;
     if (!std.mem.eql(u8, ident[0..4], "\x7fELF")) return null;
 
@@ -160,7 +177,7 @@ pub fn readElfType(file_path: []const u8) ?std.elf.ET {
     };
 
     var e_type_bytes: [2]u8 = undefined;
-    const e_type_read = file.readPositionalAll(io, &e_type_bytes, 16) catch return null;
+    const e_type_read = try file.readPositionalAll(io, &e_type_bytes, 16);
     if (e_type_read < 2) return null;
     return @fromBackingInt(@intCast(std.mem.readInt(u16, &e_type_bytes, endian)));
 }
@@ -170,22 +187,19 @@ pub fn scanElfMetadata(ctx: *Context, path: []const u8) !ElfScanResult {
     const allocator = ctx.allocator;
     const io = path_mod.currentIo();
     var file = path_mod.openExistingFile(path) catch |err| {
-        return ctx.fail(err, path, "failed to open ELF file");
+        return stepFailure(ctx, err, path, "open ELF file");
     };
     defer file.close(io);
 
     const file_size = (file.stat(io) catch |err| {
-        return ctx.fail(err, path, "failed to read ELF file size");
+        return stepFailure(ctx, err, path, "read ELF file size");
     }).size;
     if (file_size < @sizeOf(std.elf.Elf64_Ehdr)) {
         ctx.debug("file too small to be a valid elf file: {d} bytes", .{file_size});
         return ctx.fail(ElfError.InvalidInput, path, "file too small to be a valid ELF");
     }
 
-    var elf_header: std.elf.Elf64_Ehdr = undefined;
-    _ = file.readPositionalAll(io, std.mem.asBytes(&elf_header), 0) catch |err| {
-        return ctx.fail(err, path, "failed to read ELF header");
-    };
+    const elf_header = try readStruct(ctx, std.elf.Elf64_Ehdr, &file, path, 0, "the ELF header");
 
     if (!std.mem.eql(u8, elf_header.e_ident[0..4], "\x7fELF")) {
         ctx.debug("not a valid elf file (invalid magic number)", .{});
@@ -202,37 +216,30 @@ pub fn scanElfMetadata(ctx: *Context, path: []const u8) !ElfScanResult {
     var dynstr_section_offset: u64 = 0;
     var dynstr_section_size: u64 = 0;
 
+    if (shnum > 0 and shentsize > 0 and shoff +| @sizeOf(std.elf.Elf64_Shdr) > file_size) {
+        return ctx.fail(ElfError.SectionHeaderOverflow, path, "section header offset exceeds file size");
+    }
     if (shnum > 0 and shentsize > 0 and shstrndx < shnum) {
-        const shstr_offset = std.math.mul(u64, shstrndx, shentsize) catch return .{
-            .deps = std.array_list.Managed(Dependency).init(ctx.allocator),
-            .provisions = std.array_list.Managed(Provision).init(ctx.allocator),
-        };
-        const final_shstr_offset = std.math.add(u64, shoff, shstr_offset) catch return .{
-            .deps = std.array_list.Managed(Dependency).init(ctx.allocator),
-            .provisions = std.array_list.Managed(Provision).init(ctx.allocator),
-        };
-
-        if (final_shstr_offset + @sizeOf(std.elf.Elf64_Shdr) > file_size) {
+        // Saturating, so an offset too large to add to is out of bounds too.
+        const shstr_offset = shoff +| @as(u64, shstrndx) * shentsize;
+        if (shstr_offset +| @sizeOf(std.elf.Elf64_Shdr) > file_size) {
             ctx.debug("string table header offset exceeds file size", .{});
             return ctx.fail(ElfError.SectionHeaderOverflow, path, "section header offset exceeds file size");
         }
 
-        var shstr_header: std.elf.Elf64_Shdr = undefined;
-        _ = try file.readPositionalAll(io, std.mem.asBytes(&shstr_header), final_shstr_offset);
+        const shstr_header = try readStruct(ctx, std.elf.Elf64_Shdr, &file, path, shstr_offset, "the section header table");
 
-        var i: usize = 0;
+        // `shoff` is now known to lie inside the file, so these cannot overflow.
+        var i: u64 = 0;
         while (i < shnum) : (i += 1) {
-            const section_offset = std.math.mul(u64, i, shentsize) catch break;
-            const total_offset = std.math.add(u64, shoff, section_offset) catch break;
-
+            const total_offset = shoff + i * shentsize;
             if (total_offset + @sizeOf(std.elf.Elf64_Shdr) > file_size) break;
 
-            var section_header: std.elf.Elf64_Shdr = undefined;
-            _ = try file.readPositionalAll(io, std.mem.asBytes(&section_header), total_offset);
+            const section_header = try readStruct(ctx, std.elf.Elf64_Shdr, &file, path, total_offset, "the section header table");
 
             const section_name = readSectionName(allocator, &file, file_size, shstr_header.sh_offset, section_header.sh_name) catch |err| switch (err) {
                 ElfError.SectionHeaderOverflow, ElfError.CorruptData => continue,
-                else => return ctx.fail(err, path, "failed to read section name"),
+                else => return stepFailure(ctx, err, path, "read section name"),
             };
             defer allocator.free(section_name);
             if (std.mem.eql(u8, section_name, ".dynamic")) {
@@ -260,12 +267,12 @@ pub fn scanElfMetadata(ctx: *Context, path: []const u8) !ElfScanResult {
     }
 
     const dynamic_section = loadElfStringTable(&file, allocator, dynamic_section_offset, dynamic_section_size, file_size) catch |err| {
-        return ctx.fail(err, path, "failed to read .dynamic section");
+        return stepFailure(ctx, err, path, "read .dynamic section");
     };
     defer allocator.free(dynamic_section);
 
     const dynstr = loadElfStringTable(&file, allocator, dynstr_section_offset, dynstr_section_size, file_size) catch |err| {
-        return ctx.fail(err, path, "failed to read .dynstr section");
+        return stepFailure(ctx, err, path, "read .dynstr section");
     };
     defer allocator.free(dynstr);
 
@@ -379,8 +386,7 @@ fn appendInterpreterDependency(
     while (i < limit) : (i += 1) {
         const total_ph_offset = phoff + i * phentsize;
 
-        var phdr: Elf64Phdr = undefined;
-        _ = try file.readPositionalAll(io, std.mem.asBytes(&phdr), total_ph_offset);
+        const phdr = try readStruct(ctx, Elf64Phdr, file, path, total_ph_offset, "the program header table");
 
         if (phdr.p_type == pt_interp) {
             ctx.debug("pt_interp section at offset {d} size {d}", .{ phdr.p_offset, phdr.p_filesz });
@@ -388,7 +394,7 @@ fn appendInterpreterDependency(
             if (phdr.p_filesz > 0 and phdr.p_filesz < 256) { // Reasonable size limit
                 var interp_buf: [256]u8 = undefined;
                 const bytes_read = file.readPositionalAll(io, interp_buf[0..@intCast(phdr.p_filesz)], phdr.p_offset) catch |err| {
-                    return ctx.fail(err, path, "failed to read ELF interpreter");
+                    return stepFailure(ctx, err, path, "read ELF interpreter");
                 };
 
                 var end: usize = 0;
@@ -460,7 +466,6 @@ fn resolveDynamicTableFromProgramHeaders(
     dynstr_size: *u64,
 ) !void {
     const allocator = ctx.allocator;
-    const io = path_mod.currentIo();
     const phoff = elf_header.e_phoff;
     const phentsize = elf_header.e_phentsize;
     const phnum = elf_header.e_phnum;
@@ -482,8 +487,7 @@ fn resolveDynamicTableFromProgramHeaders(
     while (i < limit) : (i += 1) {
         const total_ph_offset = phoff + i * phentsize;
 
-        var phdr: Elf64Phdr = undefined;
-        _ = try file.readPositionalAll(io, std.mem.asBytes(&phdr), total_ph_offset);
+        const phdr = try readStruct(ctx, Elf64Phdr, file, path, total_ph_offset, "the program header table");
 
         if (phdr.p_type == pt_dynamic) {
             dynamic_phdr = phdr;
@@ -502,7 +506,7 @@ fn resolveDynamicTableFromProgramHeaders(
     if (dyn_phdr.p_filesz % @sizeOf(std.elf.Elf64_Dyn) != 0) return;
 
     const dyn_entries = loadElfStringTable(file, allocator, dyn_phdr.p_offset, dyn_phdr.p_filesz, file_size) catch |err| {
-        return ctx.fail(err, path, "failed to read PT_DYNAMIC segment");
+        return stepFailure(ctx, err, path, "read PT_DYNAMIC segment");
     };
     defer allocator.free(dyn_entries);
 
@@ -555,7 +559,8 @@ fn readSectionName(
         return ElfError.SectionHeaderOverflow;
     }
 
-    const total_offset = std.math.add(u64, shstr_offset, name_offset) catch return ElfError.CorruptData;
+    // Both are smaller than a file's size, so this cannot overflow.
+    const total_offset = shstr_offset + name_offset;
     if (total_offset >= file_size) {
         return ElfError.SectionHeaderOverflow;
     }
@@ -582,175 +587,10 @@ fn loadElfStringTable(file: *const std.Io.File, allocator: std.mem.Allocator, of
         return ElfError.SectionHeaderOverflow;
     }
     const buf = try allocator.alloc(u8, @intCast(size));
-    const read_size = @min(size, file_size - offset);
-    if (read_size < size) @memset(buf, 0);
-    _ = try file.readPositionalAll(path_mod.currentIo(), buf[0..@intCast(read_size)], offset);
+    errdefer allocator.free(buf);
+    // The file was long enough above, so a short read means it shrank.
+    if (try file.readPositionalAll(path_mod.currentIo(), buf, offset) < buf.len) return ElfError.CorruptData;
     return buf;
-}
-
-/// Read the ELF e_machine field from a file at a given byte offset.
-/// Returns null if the data at that offset is not a valid ELF header.
-pub fn readElfMachineAt(file: *const std.Io.File, offset: u64) ?u16 {
-    const io = path_mod.currentIo();
-    var header_bytes: [20]u8 = undefined;
-    const n = file.readPositionalAll(io, &header_bytes, offset) catch return null;
-    if (n < 20) return null;
-    if (!std.mem.eql(u8, header_bytes[0..4], "\x7fELF")) return null;
-
-    const endian: std.lang.Endian = switch (header_bytes[std.elf.EI_DATA]) {
-        std.elf.ELFDATA2LSB => .little,
-        std.elf.ELFDATA2MSB => .big,
-        else => return null,
-    };
-    const e_machine_bytes: [2]u8 = .{ header_bytes[18], header_bytes[19] };
-    return std.mem.readInt(u16, &e_machine_bytes, endian);
-}
-
-/// Read the e_machine from the first ELF object inside an ar archive.
-/// Returns null if the file is not an ar archive or contains no ELF members.
-pub fn readElfMachineFromArArchive(file_path: []const u8) ?u16 {
-    const io = path_mod.currentIo();
-    var file = path_mod.openExistingFile(file_path) catch return null;
-    defer file.close(io);
-
-    // ar global magic: "!<arch>\n" (8 bytes)
-    var magic: [8]u8 = undefined;
-    const magic_n = file.readPositionalAll(io, &magic, 0) catch return null;
-    if (magic_n < 8 or !std.mem.eql(u8, &magic, "!<arch>\n")) return null;
-
-    // Walk ar members looking for the first ELF object.
-    // Each member header is 60 bytes: name[16] mtime[12] uid[6] gid[6] mode[8] size[10] fmag[2]
-    var pos: u64 = 8;
-    while (true) {
-        var hdr: [60]u8 = undefined;
-        const hdr_n = file.readPositionalAll(io, &hdr, pos) catch return null;
-        if (hdr_n < 60) return null;
-        // Validate fmag
-        if (!std.mem.eql(u8, hdr[58..60], "`\n")) return null;
-
-        // Parse size (bytes 48..58, ASCII decimal, space-padded)
-        const size = parseArSize(hdr[48..58]) orelse return null;
-        const data_offset = pos + 60;
-
-        // Check if this member starts with ELF magic
-        if (readElfMachineAt(&file, data_offset)) |machine| return machine;
-
-        // Advance to next member (sizes are 2-byte aligned)
-        pos = data_offset + size;
-        if (size % 2 != 0) pos += 1;
-    }
-}
-
-fn parseArSize(raw: *const [10]u8) ?u64 {
-    // Trim trailing spaces
-    var len: usize = 10;
-    while (len > 0 and raw[len - 1] == ' ') len -= 1;
-    if (len == 0) return null;
-    return std.fmt.parseInt(u64, raw[0..len], 10) catch return null;
-}
-
-/// Map an ELF e_machine value to a Mere architecture string.
-/// Returns null for unrecognized machine types.
-pub fn archFromMachine(machine: u16) ?[]const u8 {
-    return switch (@as(std.elf.EM, @fromBackingInt(@intCast(machine)))) {
-        .X86_64 => "x86_64",
-        .AARCH64 => "aarch64",
-        else => null,
-    };
-}
-
-/// Deduplicate and sort a string slice
-pub fn dedupAndSort(arena: std.mem.Allocator, items: []const []const u8) ![][]const u8 {
-    if (items.len == 0) return &.{};
-
-    // Track unique items
-    var seen = std.StringHashMap(void).init(arena);
-    defer seen.deinit();
-
-    for (items) |item| {
-        try seen.put(item, {});
-    }
-
-    // Allocate array for unique items
-    const unique = try arena.alloc([]const u8, seen.count());
-
-    var i: usize = 0;
-    var it = seen.keyIterator();
-    while (it.next()) |key| {
-        unique[i] = try arena.dupe(u8, key.*);
-        i += 1;
-    }
-
-    // Sort the array
-    std.mem.sort([]const u8, unique, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
-        }
-    }.lessThan);
-
-    return unique;
-}
-
-// Test the dedupAndSort function with various input cases
-test "dedupAndSort function" {
-    // Empty array
-    {
-        const empty_array = [_][]const u8{};
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const result = try dedupAndSort(arena.allocator(), &empty_array);
-        try std.testing.expectEqual(@as(usize, 0), result.len);
-    }
-    // Single element
-    {
-        const single_element = [_][]const u8{"libz.so.1"};
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const result = try dedupAndSort(arena.allocator(), &single_element);
-        try std.testing.expectEqual(@as(usize, 1), result.len);
-        try std.testing.expectEqualStrings("libz.so.1", result[0]);
-    }
-    // Multiple elements with duplicates
-    {
-        const multiple_elements = [_][]const u8{ "libz.so.1", "libc.so.6", "libz.so.1" };
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const result = try dedupAndSort(arena.allocator(), &multiple_elements);
-        try std.testing.expectEqual(@as(usize, 2), result.len);
-        try std.testing.expectEqualStrings("libc.so.6", result[0]);
-        try std.testing.expectEqualStrings("libz.so.1", result[1]);
-    }
-    // All unique elements
-    {
-        const all_unique = [_][]const u8{ "libc.so.6", "libz.so.1", "libm.so.6" };
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const result = try dedupAndSort(arena.allocator(), &all_unique);
-        try std.testing.expectEqual(@as(usize, 3), result.len);
-        try std.testing.expectEqualStrings("libc.so.6", result[0]);
-        try std.testing.expectEqualStrings("libm.so.6", result[1]);
-        try std.testing.expectEqualStrings("libz.so.1", result[2]);
-    }
-    // All duplicates
-    {
-        const all_duplicates = [_][]const u8{ "libz.so.1", "libz.so.1", "libz.so.1" };
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const result = try dedupAndSort(arena.allocator(), &all_duplicates);
-        try std.testing.expectEqual(@as(usize, 1), result.len);
-        try std.testing.expectEqualStrings("libz.so.1", result[0]);
-    }
-    // Mixed empty and non-empty strings
-    {
-        const mixed_empty = [_][]const u8{ "libc.so.6", "", "libz.so.1", "" };
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const result = try dedupAndSort(arena.allocator(), &mixed_empty);
-        try std.testing.expectEqual(@as(usize, 3), result.len);
-        try std.testing.expectEqualStrings("", result[0]);
-        try std.testing.expectEqualStrings("libc.so.6", result[1]);
-        try std.testing.expectEqualStrings("libz.so.1", result[2]);
-    }
 }
 
 test "scanElfMetadata returns ElfError.FileTooSmall for tiny file" {
@@ -797,7 +637,7 @@ test "readElfType handles little-endian ELF headers" {
     const real_path = try test_env.tmp.dir.realPathFileAlloc(path_mod.currentIo(), "tiny-le.elf", std.testing.allocator);
     defer std.testing.allocator.free(real_path);
 
-    try std.testing.expectEqual(std.elf.ET.EXEC, readElfType(real_path).?);
+    try std.testing.expectEqual(std.elf.ET.EXEC, (try readElfType(real_path)).?);
 }
 
 test "readElfType handles big-endian ELF headers" {
@@ -825,7 +665,7 @@ test "readElfType handles big-endian ELF headers" {
     const real_path = try test_env.tmp.dir.realPathFileAlloc(path_mod.currentIo(), "tiny-be.elf", std.testing.allocator);
     defer std.testing.allocator.free(real_path);
 
-    try std.testing.expectEqual(std.elf.ET.DYN, readElfType(real_path).?);
+    try std.testing.expectEqual(std.elf.ET.DYN, (try readElfType(real_path)).?);
 }
 
 test "scanElfMetadata returns ElfError.InvalidMagic for non-ELF file" {
@@ -1052,74 +892,43 @@ test "scanElfMetadata records the interpreter and dependencies without section h
     try std.testing.expect(found_libc);
 }
 
-test "readElfMachineAt returns machine for valid ELF" {
-    const test_helpers = @import("test_helpers.zig");
-    const io = path_mod.currentIo();
-    var file = path_mod.openExistingFile(test_helpers.elfFixture("dummy")) catch return;
-    defer file.close(io);
-    const machine = readElfMachineAt(&file, 0);
-    try std.testing.expect(machine != null);
-    const expected_machine = if (@import("builtin").cpu.arch == .aarch64)
-        std.elf.EM.AARCH64
-    else
-        std.elf.EM.X86_64;
-    try std.testing.expectEqual(@backingInt(expected_machine), machine.?);
+/// An ELF file for this machine that is only a header, with a section table
+/// of `shnum` sections at `shoff` whose names are in section `shstrndx`.
+fn writeHeaderOnlyElf(dir: std.Io.Dir, name: []const u8, shoff: u64, shnum: u16, shstrndx: u16) !void {
+    var header: std.elf.Elf64_Ehdr = std.mem.zeroes(std.elf.Elf64_Ehdr);
+    header.e_ident[0..4].* = "\x7fELF".*;
+    header.e_ident[std.elf.EI_CLASS] = std.elf.ELFCLASS64;
+    header.e_ident[std.elf.EI_DATA] = std.elf.ELFDATA2LSB;
+    header.e_shoff = shoff;
+    header.e_shentsize = @sizeOf(std.elf.Elf64_Shdr);
+    header.e_shnum = shnum;
+    header.e_shstrndx = shstrndx;
+    try dir.writeFile(path_mod.currentIo(), .{ .sub_path = name, .data = std.mem.asBytes(&header) });
 }
 
-test "readElfMachineAt returns null for non-ELF offset" {
+fn expectSectionTableRefused(shoff: u64, shnum: u16, shstrndx: u16) !void {
     const th = @import("test_helpers.zig");
     var test_env = try th.createTestEnv();
     defer {
         test_env.cleanup();
         std.testing.allocator.destroy(test_env);
     }
-    const io = path_mod.currentIo();
-    const txt_path = try std.fs.path.join(std.testing.allocator, &.{ test_env.path, "plain.txt" });
-    defer std.testing.allocator.free(txt_path);
-    {
-        var f = try path_mod.makePathAndOpenFile(txt_path);
-        defer f.close(io);
-        try f.writeStreamingAll(io, "not an elf file");
-    }
-    var f = path_mod.openExistingFile(txt_path) catch return;
-    defer f.close(io);
-    try std.testing.expect(readElfMachineAt(&f, 0) == null);
+    const ctx = &test_env.ctx;
+    try writeHeaderOnlyElf(test_env.tmp.dir, "damaged.so", shoff, shnum, shstrndx);
+    const file_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "damaged.so" });
+    defer ctx.allocator.free(file_path);
+    try std.testing.expectError(ElfError.SectionHeaderOverflow, scanElfMetadata(ctx, file_path));
+    try errors.expectExplained(ctx, ElfError.SectionHeaderOverflow, .{ .subject = "damaged.so", .details = "section header offset exceeds file size" });
 }
 
-test "archFromMachine maps known architectures" {
-    try std.testing.expectEqualStrings("x86_64", archFromMachine(@backingInt(std.elf.EM.X86_64)).?);
-    try std.testing.expectEqualStrings("aarch64", archFromMachine(@backingInt(std.elf.EM.AARCH64)).?);
-    try std.testing.expect(archFromMachine(0) == null);
-    try std.testing.expect(archFromMachine(999) == null);
+test "a section table whose offset overflows is refused, not read as no dependencies" {
+    try expectSectionTableRefused(std.math.maxInt(u64) - 10, 2, 1);
 }
 
-test "readElfMachineFromArArchive returns null for non-ar file" {
-    const th = @import("test_helpers.zig");
-    var test_env = try th.createTestEnv();
-    defer {
-        test_env.cleanup();
-        std.testing.allocator.destroy(test_env);
-    }
-    const io = path_mod.currentIo();
-    const txt_path = try std.fs.path.join(std.testing.allocator, &.{ test_env.path, "fake.a" });
-    defer std.testing.allocator.free(txt_path);
-    {
-        var f = try path_mod.makePathAndOpenFile(txt_path);
-        defer f.close(io);
-        try f.writeStreamingAll(io, "not an archive");
-    }
-    try std.testing.expect(readElfMachineFromArArchive(txt_path) == null);
+test "a section table that ends past the largest offset is refused" {
+    try expectSectionTableRefused(std.math.maxInt(u64) - 10, 1, 0);
 }
 
-test "readElfMachineFromArArchive returns null for nonexistent file" {
-    try std.testing.expect(readElfMachineFromArArchive("/nonexistent/path/to/file.a") == null);
-}
-
-test "parseArSize parses valid sizes" {
-    const s1: [10]u8 = "1234      ".*;
-    try std.testing.expectEqual(@as(u64, 1234), parseArSize(&s1).?);
-    const s2: [10]u8 = "0         ".*;
-    try std.testing.expectEqual(@as(u64, 0), parseArSize(&s2).?);
-    const s3: [10]u8 = "          ".*;
-    try std.testing.expect(parseArSize(&s3) == null);
+test "a section table outside the file is refused when no section holds its names" {
+    try expectSectionTableRefused(4096, 2, 5);
 }

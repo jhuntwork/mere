@@ -308,10 +308,7 @@ fn prepareArtifactStaging(
             emit.logSegmentsSeverity(ctx, .build, .warn, &segments);
         }
     } else |err| {
-        return switch (err) {
-            error.OutOfMemory => ctx.fail(error.OutOfMemory, staging_dir, "failed to strip staged package outputs"),
-            error.FileSystem => ctx.fail(error.FileSystem, staging_dir, "failed to strip staged package outputs"),
-        };
+        return ctx.addContext(err, "stripping staged package outputs in {s}", .{staging_dir});
     }
 }
 
