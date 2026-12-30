@@ -1,6 +1,7 @@
 const std = @import("std");
 const errors = @import("errors.zig");
 const path_mod = @import("path.zig");
+const Context = @import("mere.zig").Context;
 
 const Std = errors.StandardErrors;
 pub const PathSafetyError = Std.OutOfMemory || Std.FileSystem || Std.InvalidInput || error{
@@ -152,13 +153,13 @@ fn readSymlinkAlloc(allocator: std.mem.Allocator, path: []const u8) ![]const u8 
 }
 
 pub fn validateStorePayload(
-    allocator: std.mem.Allocator,
+    ctx: *Context,
     store_root: []const u8,
 ) PathSafetyError!void {
+    const allocator = ctx.allocator;
     const io = path_mod.currentIo();
-    var dir = std.Io.Dir.openDirAbsolute(io, store_root, .{ .iterate = true }) catch {
-        return PathSafetyError.FileSystem;
-    };
+    var dir = std.Io.Dir.openDirAbsolute(io, store_root, .{ .iterate = true }) catch |err|
+        return ctx.failFmt(PathSafetyError.FileSystem, store_root, "failed to open the directory to check its symlinks ({s})", .{@errorName(err)});
     defer dir.close(io);
 
     var walker = dir.walk(allocator) catch {
@@ -167,8 +168,9 @@ pub fn validateStorePayload(
     defer walker.deinit();
 
     while (true) {
-        const entry = walker.next(io) catch {
-            return PathSafetyError.FileSystem;
+        const entry = walker.next(io) catch |err| {
+            if (err == error.OutOfMemory) return PathSafetyError.OutOfMemory;
+            return ctx.failFmt(PathSafetyError.FileSystem, store_root, "failed to list the directory to check its symlinks ({s})", .{@errorName(err)});
         };
         if (entry == null) break;
         const e = entry.?;
@@ -460,7 +462,7 @@ test "validateStorePayload with valid symlinks" {
     try dir.symLink(path_mod.currentIo(), "libfoo.so.1", "libfoo.so", .{});
 
     // Validation should pass
-    try validateStorePayload(allocator, store_root);
+    try validateStorePayload(&test_env.ctx, store_root);
 }
 
 test "validateStorePayload rejects escaping symlink" {
@@ -484,6 +486,20 @@ test "validateStorePayload rejects escaping symlink" {
     try dir.symLink(path_mod.currentIo(), "/etc/passwd", "escape", .{});
 
     // Validation should fail
-    const result = validateStorePayload(allocator, store_root);
+    const result = validateStorePayload(&test_env.ctx, store_root);
     try std.testing.expectError(PathSafetyError.EscapesBoundary, result);
+}
+
+test "validateStorePayload says why a payload cannot be read" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const missing = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "missing" });
+    defer ctx.allocator.free(missing);
+    try std.testing.expectError(PathSafetyError.FileSystem, validateStorePayload(ctx, missing));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "missing", .details = "FileNotFound" });
 }

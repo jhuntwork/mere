@@ -48,6 +48,17 @@ pub const List = struct {
     }
 };
 
+/// The PinError for a failed file operation on `subject`, saying what was
+/// being done and why it failed.
+fn fsFailure(ctx: *mere.Context, err: anyerror, subject: []const u8, comptime doing: []const u8) PinError {
+    const failure: PinError = switch (err) {
+        error.OutOfMemory => return PinError.OutOfMemory,
+        error.AccessDenied, error.PermissionDenied => PinError.PermissionDenied,
+        else => PinError.FileSystem,
+    };
+    return ctx.failFmt(failure, subject, "failed to " ++ doing ++ " ({s})", .{@errorName(err)});
+}
+
 /// Create a user pin. The public operation acquires the process-wide store
 /// lock before publishing the GC-root symlink.
 pub fn create(
@@ -84,9 +95,7 @@ fn createLocked(
         }
     }
 
-    _ = store.parseStorePath(store_path) catch {
-        return PinError.InvalidStorePath;
-    };
+    _ = store.parseStorePath(store_path) catch |err| return ctx.remap(err, PinError.InvalidStorePath);
 
     if (!store.storePathExists(store_path)) {
         return PinError.StorePathNotFound;
@@ -100,35 +109,15 @@ fn createLocked(
     if (std.Io.Dir.accessAbsolute(io, pin_path, .{})) |_| {
         return PinError.PinExists;
     } else |err| {
-        if (err != error.FileNotFound) {
-            return switch (err) {
-                error.AccessDenied => PinError.PermissionDenied,
-                else => PinError.FileSystem,
-            };
-        }
+        if (err != error.FileNotFound) return fsFailure(ctx, err, pin_path, "check for an existing pin");
     }
 
-    path_mod.ensureDirExists(gc_roots_dir) catch |err| {
-        return switch (err) {
-            error.AccessDenied => PinError.PermissionDenied,
-            else => PinError.FileSystem,
-        };
-    };
+    path_mod.ensureDirExists(gc_roots_dir) catch |err| return fsFailure(ctx, err, gc_roots_dir, "create the directory of pins");
 
-    var gc_roots_dir_handle = path_mod.openExistingDir(gc_roots_dir) catch |err| {
-        return switch (err) {
-            error.AccessDenied => PinError.PermissionDenied,
-            else => PinError.FileSystem,
-        };
-    };
+    var gc_roots_dir_handle = path_mod.openExistingDir(gc_roots_dir) catch |err| return fsFailure(ctx, err, gc_roots_dir, "open the directory of pins");
     defer gc_roots_dir_handle.close(io);
 
-    gc_roots_dir_handle.symLink(io, store_path, pin_name, .{}) catch |err| {
-        return switch (err) {
-            error.AccessDenied => PinError.PermissionDenied,
-            else => PinError.FileSystem,
-        };
-    };
+    gc_roots_dir_handle.symLink(io, store_path, pin_name, .{}) catch |err| return fsFailure(ctx, err, pin_path, "create the pin");
     errdefer ctx.ignore(gc_roots_dir_handle.deleteFile(io, pin_name), "removing a pin whose note could not be written");
 
     if (note) |n| {
@@ -140,21 +129,11 @@ fn createLocked(
         var note_created = false;
         errdefer if (note_created) ctx.ignore(std.Io.Dir.deleteFileAbsolute(io, note_path), "removing a partial pin note");
 
-        var file = std.Io.Dir.createFileAbsolute(io, note_path, .{}) catch |err| {
-            return switch (err) {
-                error.AccessDenied => PinError.PermissionDenied,
-                else => PinError.FileSystem,
-            };
-        };
+        var file = std.Io.Dir.createFileAbsolute(io, note_path, .{}) catch |err| return fsFailure(ctx, err, note_path, "create the note of the pin");
         note_created = true;
         defer file.close(io);
 
-        file.writeStreamingAll(io, n) catch |err| {
-            return switch (err) {
-                error.AccessDenied => PinError.PermissionDenied,
-                else => PinError.FileSystem,
-            };
-        };
+        file.writeStreamingAll(io, n) catch |err| return fsFailure(ctx, err, note_path, "write the note of the pin");
     }
 }
 
@@ -187,33 +166,20 @@ fn removeLocked(
     defer allocator.free(pin_path);
 
     var link_buf: [std.fs.max_path_bytes]u8 = undefined;
-    _ = std.Io.Dir.readLinkAbsolute(io, pin_path, &link_buf) catch |err| {
-        return switch (err) {
-            error.FileNotFound => PinError.PinNotFound,
-            error.NotLink => PinError.PinNotFound,
-            else => PinError.FileSystem,
-        };
+    _ = std.Io.Dir.readLinkAbsolute(io, pin_path, &link_buf) catch |err| return switch (err) {
+        error.FileNotFound, error.NotLink => PinError.PinNotFound,
+        else => fsFailure(ctx, err, pin_path, "read the pin"),
     };
 
-    var gc_roots_dir_handle = path_mod.openExistingDir(gc_roots_dir) catch |err| {
-        return switch (err) {
-            error.AccessDenied => PinError.PermissionDenied,
-            else => PinError.FileSystem,
-        };
-    };
+    // Before the pin goes, so that running out of memory cannot leave its
+    // note behind.
+    const note_path = allocator.print("{s}.note", .{pin_path}) catch return PinError.OutOfMemory;
+    defer allocator.free(note_path);
+
+    var gc_roots_dir_handle = path_mod.openExistingDir(gc_roots_dir) catch |err| return fsFailure(ctx, err, gc_roots_dir, "open the directory of pins");
     defer gc_roots_dir_handle.close(io);
 
-    gc_roots_dir_handle.deleteFile(io, pin_name) catch |err| {
-        return switch (err) {
-            error.AccessDenied => PinError.PermissionDenied,
-            else => PinError.FileSystem,
-        };
-    };
-
-    const note_path = allocator.print("{s}.note", .{pin_path}) catch {
-        return;
-    };
-    defer allocator.free(note_path);
+    gc_roots_dir_handle.deleteFile(io, pin_name) catch |err| return fsFailure(ctx, err, pin_path, "remove the pin");
 
     ctx.ignore(deleteNote(note_path), "removing the note of a removed pin");
 }
@@ -226,10 +192,11 @@ fn deleteNote(note_path: []const u8) !void {
 }
 
 pub fn get(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     gc_roots_dir: []const u8,
     pin_name: []const u8,
 ) PinError!Info {
+    const allocator = ctx.allocator;
     const io = path_mod.currentIo();
     const pin_path = std.fs.path.join(allocator, &.{ gc_roots_dir, pin_name }) catch {
         return PinError.OutOfMemory;
@@ -237,19 +204,13 @@ pub fn get(
     defer allocator.free(pin_path);
 
     var target_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const target_len = std.Io.Dir.readLinkAbsolute(io, pin_path, &target_buf) catch |err| {
-        return switch (err) {
-            error.FileNotFound => PinError.PinNotFound,
-            error.NotLink => PinError.PinNotFound,
-            error.AccessDenied => PinError.PermissionDenied,
-            else => PinError.FileSystem,
-        };
+    const target_len = std.Io.Dir.readLinkAbsolute(io, pin_path, &target_buf) catch |err| return switch (err) {
+        error.FileNotFound, error.NotLink => PinError.PinNotFound,
+        else => fsFailure(ctx, err, pin_path, "read the pin"),
     };
     const target = target_buf[0..target_len];
 
-    _ = store.parseStorePath(target) catch {
-        return PinError.InvalidStorePath;
-    };
+    _ = store.parseStorePath(target) catch |err| return ctx.remap(err, PinError.InvalidStorePath);
 
     const name_copy = allocator.dupe(u8, pin_name) catch {
         return PinError.OutOfMemory;
@@ -268,38 +229,11 @@ pub fn get(
     };
     defer allocator.free(note_path);
 
-    const note: ?[]const u8 = blk: {
-        var file = std.Io.Dir.openFileAbsolute(io, note_path, .{}) catch |err| {
-            if (err == error.FileNotFound) break :blk null;
-            if (err == error.AccessDenied) break :blk null;
-            return PinError.FileSystem;
-        };
-        defer file.close(io);
-
-        const stat = file.stat(io) catch |err| {
-            if (err == error.AccessDenied) break :blk null;
-            return PinError.FileSystem;
-        };
-
-        if (stat.size > 1024 * 1024) {
-            break :blk null;
-        }
-
-        const content = allocator.alloc(u8, @intCast(stat.size)) catch {
-            break :blk null;
-        };
-
-        const bytes_read = file.readPositionalAll(io, content, 0) catch |err| {
-            allocator.free(content);
-            if (err == error.AccessDenied) break :blk null;
-            return PinError.FileSystem;
-        };
-
-        if (bytes_read < content.len) {
-            break :blk allocator.realloc(content, bytes_read) catch content[0..bytes_read];
-        }
-
-        break :blk content;
+    // The note is only a comment: the pin counts without it.
+    const note: ?[]const u8 = readNote(allocator, note_path) catch |err| blk: {
+        if (err == error.OutOfMemory) return PinError.OutOfMemory;
+        ctx.debug("cannot read the note of pin {s}: {s}", .{ pin_name, @errorName(err) });
+        break :blk null;
     };
 
     return Info{
@@ -311,10 +245,20 @@ pub fn get(
     };
 }
 
+/// The text of the note at `note_path`, or null when there is none.
+fn readNote(allocator: std.mem.Allocator, note_path: []const u8) !?[]const u8 {
+    const io = path_mod.currentIo();
+    return std.Io.Dir.cwd().readFileAlloc(io, note_path, allocator, .limited(1024 * 1024)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
+}
+
 pub fn list(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     gc_roots_dir: []const u8,
 ) PinError!List {
+    const allocator = ctx.allocator;
     const io = path_mod.currentIo();
     var result = List.init(allocator);
     errdefer result.deinit();
@@ -322,16 +266,13 @@ pub fn list(
     var dir = std.Io.Dir.openDirAbsolute(io, gc_roots_dir, .{ .iterate = true }) catch |err| {
         return switch (err) {
             error.FileNotFound => result,
-            error.AccessDenied => PinError.PermissionDenied,
-            else => PinError.FileSystem,
+            else => fsFailure(ctx, err, gc_roots_dir, "open the directory of pins"),
         };
     };
     defer dir.close(io);
 
     var iter = dir.iterate();
-    while (iter.next(io) catch {
-        return PinError.FileSystem;
-    }) |entry| {
+    while (iter.next(io) catch |err| return fsFailure(ctx, err, gc_roots_dir, "list the pins")) |entry| {
         if (std.mem.endsWith(u8, entry.name, ".note")) {
             continue;
         }
@@ -346,8 +287,12 @@ pub fn list(
             continue;
         }
 
-        const pin_info = get(allocator, gc_roots_dir, entry.name) catch {
-            continue;
+        const pin_info = get(ctx, gc_roots_dir, entry.name) catch |err| switch (err) {
+            // Not a pin: a link to somewhere else, or one removed meanwhile.
+            error.InvalidStorePath, error.PinNotFound => continue,
+            // A pin that cannot be read is still a pin. Leaving it out would
+            // let the package it holds be replaced.
+            else => return err,
         };
 
         result.pins.append(allocator, pin_info) catch {
@@ -361,11 +306,12 @@ pub fn list(
 }
 
 pub fn forPackage(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     gc_roots_dir: []const u8,
     package_name: []const u8,
 ) PinError!?[]const u8 {
-    var pins = try list(allocator, gc_roots_dir);
+    const allocator = ctx.allocator;
+    var pins = try list(ctx, gc_roots_dir);
     defer pins.deinit();
 
     for (pins.pins.items) |pin| {
@@ -379,10 +325,8 @@ pub fn forPackage(
     return null;
 }
 
-pub fn defaultName(store_path: []const u8) PinError![]const u8 {
-    const components = store.parseStorePath(store_path) catch {
-        return PinError.InvalidStorePath;
-    };
+pub fn defaultName(ctx: *mere.Context, store_path: []const u8) PinError![]const u8 {
+    const components = store.parseStorePath(store_path) catch |err| return ctx.remap(err, PinError.InvalidStorePath);
     return components.name;
 }
 
@@ -412,7 +356,7 @@ test "create and remove work correctly" {
     try create(&test_env.ctx, gc_roots, "my-pin", store_path, "Test pin note");
 
     // Verify pin exists
-    const pin_info = try get(allocator, gc_roots, "my-pin");
+    const pin_info = try get(&test_env.ctx, gc_roots, "my-pin");
     defer {
         var mutable = pin_info;
         mutable.deinit(allocator);
@@ -429,7 +373,7 @@ test "create and remove work correctly" {
     try remove(&test_env.ctx, gc_roots, "my-pin");
 
     // Verify pin is gone
-    try std.testing.expectError(PinError.PinNotFound, get(allocator, gc_roots, "my-pin"));
+    try std.testing.expectError(PinError.PinNotFound, get(&test_env.ctx, gc_roots, "my-pin"));
 }
 
 // Spec #22: Duplicate pin name is an error
@@ -537,7 +481,7 @@ test "createPin rolls back symlink when note creation fails" {
     );
 
     // Pin symlink must not remain after note failure.
-    try std.testing.expectError(PinError.PinNotFound, get(allocator, gc_roots, "rollback-pin"));
+    try std.testing.expectError(PinError.PinNotFound, get(&test_env.ctx, gc_roots, "rollback-pin"));
 }
 
 // Spec #22: List all pins
@@ -569,7 +513,7 @@ test "listPins returns all user pins" {
     try create(&test_env.ctx, gc_roots, "pin2", store2, "Note for pin2");
 
     // List pins
-    var pins = try list(allocator, gc_roots);
+    var pins = try list(&test_env.ctx, gc_roots);
     defer pins.deinit();
 
     try std.testing.expectEqual(@as(usize, 2), pins.pins.items.len);
@@ -615,7 +559,7 @@ test "listPins skips system roots" {
     try create(&test_env.ctx, gc_roots, "user-pin", store_path, null);
 
     // List pins - should only see the user pin
-    var pins = try list(allocator, gc_roots);
+    var pins = try list(&test_env.ctx, gc_roots);
     defer pins.deinit();
 
     try std.testing.expectEqual(@as(usize, 1), pins.pins.items.len);
@@ -645,20 +589,108 @@ test "getPinForPackage finds pin by package name" {
     try create(&test_env.ctx, gc_roots, "stable-app", store_path, null);
 
     // Find by package name (not pin name)
-    const pinned_path = try forPackage(allocator, gc_roots, "my-app");
+    const pinned_path = try forPackage(&test_env.ctx, gc_roots, "my-app");
     defer if (pinned_path) |p| allocator.free(p);
 
     try std.testing.expect(pinned_path != null);
     try std.testing.expectEqualStrings(store_path, pinned_path.?);
 
     // Non-existent package
-    const no_pin = try forPackage(allocator, gc_roots, "other-pkg");
+    const no_pin = try forPackage(&test_env.ctx, gc_roots, "other-pkg");
     try std.testing.expect(no_pin == null);
 }
 
 test "getDefaultPinName extracts package name" {
     const hash = repeat("2", 64);
     const path = "/mere/store/" ++ hash ++ "-my-package-1.2.3";
-    const name = try defaultName(path);
+    var ctx = mere.Context.init(std.testing.allocator, null);
+    defer ctx.deinit();
+    const name = try defaultName(&ctx, path);
     try std.testing.expectEqualStrings("my-package", name);
+}
+
+test "listing pins fails, and says why, when a pin cannot be read" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const gc_roots = try std.fs.path.join(allocator, &.{ test_env.path, "gc-roots" });
+    defer allocator.free(gc_roots);
+    const store_path = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store", repeat("a", 64) ++ "-test-pkg-1.0" });
+    defer allocator.free(store_path);
+    try path_mod.ensureDirExists(store_path);
+    try create(ctx, gc_roots, "my-pin", store_path, null);
+
+    // Its entries can be listed, but not followed.
+    const gc_roots_z = try allocator.dupeSentinel(u8, gc_roots, 0);
+    defer allocator.free(gc_roots_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(gc_roots_z, 0o444));
+    defer _ = std.c.chmod(gc_roots_z, 0o755);
+
+    var pins = list(ctx, gc_roots) catch |err| {
+        try std.testing.expectEqual(PinError.PermissionDenied, err);
+        return errors.expectExplained(ctx, err, .{ .subject = "gc-roots/my-pin", .details = "AccessDenied" });
+    };
+    pins.deinit();
+    return error.TestExpectedError;
+}
+
+test "a pin whose note cannot be read still counts" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const gc_roots = try std.fs.path.join(allocator, &.{ test_env.path, "gc-roots" });
+    defer allocator.free(gc_roots);
+    const store_path = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store", repeat("a", 64) ++ "-test-pkg-1.0" });
+    defer allocator.free(store_path);
+    try path_mod.ensureDirExists(store_path);
+    try create(ctx, gc_roots, "my-pin", store_path, null);
+    try test_env.tmp.dir.createDirPath(path_mod.currentIo(), "gc-roots/my-pin.note");
+
+    var pins = try list(ctx, gc_roots);
+    defer pins.deinit();
+    try std.testing.expectEqual(@as(usize, 1), pins.pins.items.len);
+    try std.testing.expectEqual(@as(?[]const u8, null), pins.pins.items[0].note);
+}
+
+test "removing a pin removes its note too, or fails and leaves both" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const gc_roots = try std.fs.path.join(allocator, &.{ test_env.path, "gc-roots" });
+    defer allocator.free(gc_roots);
+    const store_path = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store", repeat("a", 64) ++ "-test-pkg-1.0" });
+    defer allocator.free(store_path);
+    try path_mod.ensureDirExists(store_path);
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        try create(ctx, gc_roots, "my-pin", store_path, "a note");
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = index });
+        ctx.allocator = failing.allocator();
+        const result = removeLocked(ctx, gc_roots, "my-pin");
+        ctx.allocator = allocator;
+        if (result) |_| {
+            try std.testing.expectError(error.FileNotFound, test_env.tmp.dir.access(path_mod.currentIo(), "gc-roots/my-pin.note", .{}));
+            break;
+        } else |err| {
+            try std.testing.expectEqual(PinError.OutOfMemory, err);
+            try test_env.tmp.dir.access(path_mod.currentIo(), "gc-roots/my-pin.note", .{});
+            try remove(ctx, gc_roots, "my-pin");
+        }
+    }
 }

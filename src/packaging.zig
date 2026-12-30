@@ -95,9 +95,9 @@ pub const Packager = struct {
         }
 
         // Reject payload symlinks that escape the package boundary.
-        path_safety.validateStorePayload(self.ctx.allocator, config.staging_dir) catch |err| {
+        path_safety.validateStorePayload(self.ctx, config.staging_dir) catch |err| {
             self.ctx.debug("symlink validation failed in staging dir: {}", .{err});
-            return self.ctx.fail(switch (err) {
+            return self.ctx.remapOrFail(err, switch (err) {
                 path_safety.PathSafetyError.EscapesBoundary => PackagingError.SymlinkEscapesBoundary,
                 path_safety.PathSafetyError.SymlinkLoop => PackagingError.InvalidInput,
                 path_safety.PathSafetyError.ChainTooDeep => PackagingError.InvalidInput,

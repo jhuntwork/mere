@@ -218,7 +218,8 @@ pub fn collectActiveStatus(ctx: *Context) ActiveStatusError!TemplateStatus {
     var manifest = loadActiveSystemManifest(ctx) catch |err| switch (err) {
         error.NoActiveGeneration => return error.NoActiveGeneration,
         error.OutOfMemory => return ActiveStatusError.OutOfMemory,
-        else => return ActiveStatusError.FileSystem,
+        error.PermissionDenied => return ActiveStatusError.PermissionDenied,
+        error.FileSystem => return ActiveStatusError.FileSystem,
     };
     defer manifest.deinit();
 
@@ -331,9 +332,8 @@ fn walkTemplates(
     const allocator = ctx.allocator;
     var iter = dir.iterate();
     while (true) {
-        const entry = iter.next(path.currentIo()) catch {
-            return EtcError.FileSystem;
-        };
+        const entry = iter.next(path.currentIo()) catch |err|
+            return ctx.failFmt(EtcError.FileSystem, template_root, "failed to list /etc defaults in \"{s}\" ({s})", .{ relative_path, @errorName(err) });
         if (entry == null) break;
         const e = entry.?;
 
@@ -534,14 +534,14 @@ fn buildSortedPackageOrder(
     return order;
 }
 
-fn loadActiveSystemManifest(ctx: *Context) error{ NoActiveGeneration, OutOfMemory, FileSystem }!generation.GenerationManifest {
+fn loadActiveSystemManifest(ctx: *Context) error{ NoActiveGeneration, OutOfMemory, PermissionDenied, FileSystem }!generation.GenerationManifest {
     const profile_dir = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "profiles", "system" }) catch {
         return error.OutOfMemory;
     };
     defer ctx.allocator.free(profile_dir);
 
-    const current = generation.getCurrentGeneration(profile_dir) catch {
-        return error.FileSystem;
+    const current = generation.getCurrentGeneration(profile_dir) catch |err| {
+        return generationFailure(ctx, err, profile_dir, "find the active generation");
     } orelse {
         return error.NoActiveGeneration;
     };
@@ -556,9 +556,18 @@ fn loadActiveSystemManifest(ctx: *Context) error{ NoActiveGeneration, OutOfMemor
     };
     defer ctx.allocator.free(store_root);
 
-    return generation.readManifest(ctx.allocator, store_root, gen_dir) catch {
-        return error.FileSystem;
+    return generation.readManifest(ctx.allocator, store_root, gen_dir) catch |err| {
+        return generationFailure(ctx, err, gen_dir, "read the manifest of the active generation");
     };
+}
+
+fn generationFailure(ctx: *Context, err: generation.GenerationError, subject: []const u8, comptime doing: []const u8) error{ OutOfMemory, PermissionDenied, FileSystem } {
+    const failure: error{ PermissionDenied, FileSystem } = switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PermissionDenied => error.PermissionDenied,
+        else => error.FileSystem,
+    };
+    return ctx.failFmt(failure, subject, "failed to " ++ doing ++ " ({s})", .{@errorName(err)});
 }
 
 fn resolveRequestedEtcPath(ctx: *Context, raw_path: []const u8) error{OutOfMemory}![]u8 {
@@ -1266,4 +1275,25 @@ test "collectStatus reports differing and missing files" {
     const expected_first = try std.fs.path.join(allocator, &.{ etc_app_dir, "changed.conf" });
     defer allocator.free(expected_first);
     try std.testing.expectEqualStrings(expected_first, status.entries.items[0].etc_path);
+}
+
+test "an active system generation that cannot be read is explained" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path.currentIo();
+    try test_env.tmp.dir.createDirPath(io, "mere/profiles/system/gen-1");
+    try test_env.tmp.dir.symLink(io, "gen-1", "mere/profiles/system/current", .{});
+    try std.testing.expectError(ActiveStatusError.FileSystem, collectActiveStatus(ctx));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "system/gen-1", .details = "GenerationNotFound" });
+
+    ctx.resetDiagnostics();
+    try test_env.tmp.dir.deleteFile(io, "mere/profiles/system/current");
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "mere/profiles/system/current", .data = "a file" });
+    try std.testing.expectError(ActiveStatusError.FileSystem, collectActiveStatus(ctx));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "profiles/system", .details = "active generation" });
 }

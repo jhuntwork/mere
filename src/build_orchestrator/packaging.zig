@@ -277,14 +277,14 @@ fn prepareArtifactStaging(
         }
     }
 
-    if (cmake_fixup.fixupStagingDir(allocator, staging_dir)) |cr| {
+    if (cmake_fixup.fixupStagingDir(ctx, staging_dir)) |cr| {
         if (cr.files_fixed > 0) {
             ctx.debug("fixed cmake store paths in {d} files in {s}", .{ cr.files_fixed, staging_dir });
         }
     } else |err| {
         return switch (err) {
             error.OutOfMemory => ctx.fail(error.OutOfMemory, staging_dir, "failed to fix cmake store paths"),
-            error.FileSystem => ctx.fail(error.FileSystem, staging_dir, "failed to fix cmake store paths"),
+            error.FileSystem => ctx.addContext(error.FileSystem, "fixing cmake store paths", .{}),
         };
     }
 
@@ -2423,8 +2423,6 @@ fn readTestFile(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8)
     const size: usize = @intCast(stat.size);
     const buf = try allocator.alloc(u8, size);
     errdefer allocator.free(buf);
-    const read = file.readPositionalAll(io, buf, 0) catch {
-        return error.TestUnexpectedResult;
-    };
+    const read = try file.readPositionalAll(io, buf, 0);
     return buf[0..read];
 }

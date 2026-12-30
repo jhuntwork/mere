@@ -585,14 +585,7 @@ pub fn activateSystemLocked(ctx: *mere.Context, gen_num: u32, verify_store: bool
     defer ctx.allocator.free(profile_dir);
 
     // Verify generation exists
-    var gen_name_buf: [64]u8 = undefined;
-    const gen_name = std.mem.print(&gen_name_buf, "gen-{d}", .{gen_num}) catch {
-        return MereError.Internal;
-    };
-
-    const gen_path = std.fs.path.join(ctx.allocator, &.{ profile_dir, gen_name }) catch {
-        return MereError.OutOfMemory;
-    };
+    const gen_path = try generation_mod.getGenerationPath(ctx.allocator, profile_dir, gen_num);
     defer ctx.allocator.free(gen_path);
 
     std.Io.Dir.accessAbsolute(path.currentIo(), gen_path, .{}) catch |err| {

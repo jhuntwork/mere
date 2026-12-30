@@ -110,17 +110,13 @@ pub const WorkspaceManager = struct {
             tmp_dir,
         };
         for (root_dirs) |dir_path| {
-            path.ensureDirExists(dir_path) catch {
-                return WorkspaceError.DirectoryCreationFailed;
-            };
+            try self.createDir(dir_path);
         }
 
         // Create package directories (matching BuildWorkspace functionality)
         const pkg_root = try std.fs.path.join(allocator, &.{ recipe_root, "pkg" });
         defer allocator.free(pkg_root);
-        path.ensureDirExists(pkg_root) catch {
-            return WorkspaceError.DirectoryCreationFailed;
-        };
+        try self.createDir(pkg_root);
 
         // Create per-package directories
         for (r.packages.items) |pkg_entry| {
@@ -129,9 +125,7 @@ pub const WorkspaceManager = struct {
             }
             const pkg_dir = try std.fs.path.join(allocator, &.{ pkg_root, pkg_entry.name });
             defer allocator.free(pkg_dir);
-            path.ensureDirExists(pkg_dir) catch {
-                return WorkspaceError.DirectoryCreationFailed;
-            };
+            try self.createDir(pkg_dir);
         }
 
         return Workspace{
@@ -143,6 +137,11 @@ pub const WorkspaceManager = struct {
             .tmp_dir = tmp_dir,
             .allocator = allocator,
         };
+    }
+
+    fn createDir(self: *WorkspaceManager, dir_path: []const u8) WorkspaceError!void {
+        path.ensureDirExists(dir_path) catch |err|
+            return self.ctx.failFmt(WorkspaceError.DirectoryCreationFailed, dir_path, "failed to create a directory of the build workspace ({s})", .{@errorName(err)});
     }
 
     /// Clean up all build workspaces.
@@ -388,4 +387,21 @@ test "WorkspaceManager cleanup only removes managed workspace directories" {
     try std.testing.expectEqual(@as(usize, 1), removed);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(path.currentIo(), workspace.recipe_root, .{}));
     try std.Io.Dir.accessAbsolute(path.currentIo(), foreign_dir, .{});
+}
+
+test "a workspace directory that cannot be created is explained" {
+    var test_env = try test_helpers.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    try test_env.tmp.dir.createDirPath(path.currentIo(), "mere/dev");
+    try test_env.tmp.dir.writeFile(path.currentIo(), .{ .sub_path = "mere/dev/build", .data = "a file" });
+
+    var manager = WorkspaceManager.init(ctx);
+    var test_recipe = try createTestRecipe(ctx.allocator, "demo", "1.0", 1);
+    defer cleanupTestRecipe(&test_recipe);
+    try std.testing.expectError(WorkspaceError.DirectoryCreationFailed, manager.createWorkspace(&test_recipe));
+    try errors.expectExplained(ctx, error.DirectoryCreationFailed, .{ .subject = "mere/dev/build/demo-1.0-1", .details = "NotDir" });
 }

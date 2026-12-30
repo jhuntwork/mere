@@ -13,6 +13,16 @@ fn exitCodeForPinError(err: pin.PinError) u8 {
     };
 }
 
+/// The result for a failed pin operation: `user_message`, then the subject
+/// and details recorded for it.
+fn pinFailure(ctx: *mere.Context, err: pin.PinError, user_message: []const u8) !types.CommandResult {
+    return .{
+        .success = false,
+        .exit_code = exitCodeForPinError(err),
+        .message = try ctx.getDiagnosticContext().toErrorContext().formatWithMessage(ctx.allocator, user_message),
+    };
+}
+
 /// Pin command metadata
 const pin_meta = command.CommandMeta{
     .name = "pin",
@@ -88,7 +98,7 @@ pub fn handleAdd(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!ty
     const pin_name = if (args.getString("name")) |n|
         n
     else blk: {
-        const default_name = pin.defaultName(store_path) catch {
+        const default_name = pin.defaultName(ctx, store_path) catch {
             return types.CommandResult{
                 .success = false,
                 .exit_code = 2,
@@ -119,17 +129,7 @@ pub fn handleAdd(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!ty
             else => "operation failed",
         };
 
-        const error_ctx = ctx.getDiagnosticContext().toErrorContext();
-        const formatted_message = error_ctx.formatWithMessage(ctx.allocator, user_message) catch user_message;
-        defer if (formatted_message.ptr != user_message.ptr) ctx.allocator.free(formatted_message);
-
-        const exit_code = exitCodeForPinError(err);
-
-        return types.CommandResult{
-            .success = false,
-            .exit_code = exit_code,
-            .message = try ctx.allocator.dupe(u8, formatted_message),
-        };
+        return pinFailure(ctx, err, user_message);
     };
 
     const segments = [_]mere.ui.Segment{
@@ -170,17 +170,7 @@ pub fn handleRemove(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
             else => "operation failed",
         };
 
-        const error_ctx = ctx.getDiagnosticContext().toErrorContext();
-        const formatted_message = error_ctx.formatWithMessage(ctx.allocator, user_message) catch user_message;
-        defer if (formatted_message.ptr != user_message.ptr) ctx.allocator.free(formatted_message);
-
-        const exit_code = exitCodeForPinError(err);
-
-        return types.CommandResult{
-            .success = false,
-            .exit_code = exit_code,
-            .message = try ctx.allocator.dupe(u8, formatted_message),
-        };
+        return pinFailure(ctx, err, user_message);
     };
 
     const segments = [_]mere.ui.Segment{
@@ -206,17 +196,13 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     };
     defer ctx.allocator.free(gc_roots_dir);
 
-    var pins = pin.list(ctx.allocator, gc_roots_dir) catch |err| {
+    var pins = pin.list(ctx, gc_roots_dir) catch |err| {
         const user_message = switch (err) {
             pin.PinError.PermissionDenied => "permission denied listing pins",
             else => "failed to list pins",
         };
 
-        return types.CommandResult{
-            .success = false,
-            .exit_code = exitCodeForPinError(err),
-            .message = try ctx.allocator.dupe(u8, user_message),
-        };
+        return pinFailure(ctx, err, user_message);
     };
     defer pins.deinit();
 

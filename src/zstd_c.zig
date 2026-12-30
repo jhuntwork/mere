@@ -118,8 +118,8 @@ pub const ZstdReader = struct {
         while (true) {
             // If we need input, fill the input buffer
             if (self.in_pos == self.in_size) {
-                const n = std.Io.Reader.readSliceShort(self.src, self.in_buf) catch {
-                    return ZstdError.FileSystem;
+                const n = std.Io.Reader.readSliceShort(self.src, self.in_buf) catch |err| switch (err) {
+                    error.ReadFailed => return ZstdError.FileSystem,
                 };
                 if (n == 0) {
                     if (self.frame_complete) {
@@ -316,8 +316,8 @@ fn compressStreamToWriterInternal(
     };
 
     while (true) {
-        const n = std.Io.Reader.readSliceShort(reader, in_buf) catch {
-            return ZstdError.FileSystem;
+        const n = std.Io.Reader.readSliceShort(reader, in_buf) catch |err| switch (err) {
+            error.ReadFailed => return ZstdError.FileSystem,
         };
         if (n == 0) break;
         in_buf_c.src = in_buf.ptr;

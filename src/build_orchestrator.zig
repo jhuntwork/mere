@@ -990,13 +990,9 @@ fn createWorkspace(state: *BuildExecutionState, parsed_recipe: *const recipe.Rec
 
     var manager = workspace_manager.WorkspaceManager.init(ctx);
     const workspace = manager.createWorkspace(parsed_recipe) catch |err| {
-        const diag = ctx.getDiagnosticContext();
-        if (diag.details == null) {
-            ctx.setDiagnosticContext(parsed_recipe.name, "failed to create workspace");
-        }
         return switch (err) {
-            error.OutOfMemory => BuildError.OutOfMemory,
-            else => BuildError.WorkspaceCreationFailed,
+            error.OutOfMemory => ctx.fail(BuildError.OutOfMemory, parsed_recipe.name, "failed to create workspace"),
+            else => ctx.remapOrFail(err, BuildError.WorkspaceCreationFailed, parsed_recipe.name, "failed to create workspace"),
         };
     };
 

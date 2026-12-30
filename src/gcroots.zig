@@ -154,17 +154,19 @@ fn unkeepGenerationLocked(
     };
     defer allocator.free(keep_path);
 
+    // Before the marker goes, so that running out of memory cannot leave its
+    // note behind.
+    const note_path = std.fs.path.join(allocator, &.{ gen_path, KEEP_NOTE }) catch {
+        return GCRootsError.OutOfMemory;
+    };
+    defer allocator.free(note_path);
+
     std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), keep_path) catch |err| {
         switch (err) {
             error.FileNotFound => {},
             else => return mapGCRootFsError(err),
         }
     };
-
-    const note_path = std.fs.path.join(allocator, &.{ gen_path, KEEP_NOTE }) catch {
-        return;
-    };
-    defer allocator.free(note_path);
 
     ctx.ignore(deleteKeepNote(note_path), "removing the note of a generation no longer kept");
 }
@@ -1034,4 +1036,35 @@ test "deleteGeneration fails for active generation" {
     // Try to delete active generation - should fail
     const result = deleteGeneration(&test_env.ctx, gc_roots_dir, profile_dir, 1);
     try std.testing.expectError(GCRootsError.CannotDeleteActive, result);
+}
+
+test "unkeepGeneration removes the note too, or fails and leaves the marker" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const io = path_mod.currentIo();
+    const profile_dir = try std.fs.path.join(allocator, &.{ test_env.path, "system" });
+    defer allocator.free(profile_dir);
+    try test_env.tmp.dir.createDirPath(io, "system/gen-1");
+
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        try keepGeneration(ctx, profile_dir, 1, "a note");
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = index });
+        ctx.allocator = failing.allocator();
+        const result = unkeepGenerationLocked(ctx, profile_dir, 1);
+        ctx.allocator = allocator;
+        if (result) |_| {
+            try std.testing.expectError(error.FileNotFound, test_env.tmp.dir.access(io, "system/gen-1/" ++ KEEP_NOTE, .{}));
+            break;
+        } else |err| {
+            try std.testing.expectEqual(GCRootsError.OutOfMemory, err);
+            try std.testing.expect(try isExplicitlyKept(allocator, profile_dir, 1));
+        }
+    }
 }

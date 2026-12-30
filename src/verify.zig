@@ -317,16 +317,18 @@ fn verifyStore(
             verify_result.deinit(ctx.allocator);
         }
 
-        path_safety.validateStorePayload(ctx.allocator, entry_path) catch |err| {
+        path_safety.validateStorePayload(ctx, entry_path) catch |err| {
             const detail = switch (err) {
                 path_safety.PathSafetyError.EscapesBoundary => "symlink escapes store boundary",
                 path_safety.PathSafetyError.SymlinkLoop => "symlink loop detected",
                 path_safety.PathSafetyError.ChainTooDeep => "symlink chain too deep",
                 path_safety.PathSafetyError.InvalidSymlink => "invalid symlink",
                 path_safety.PathSafetyError.InvalidInput => "invalid symlink path",
-                path_safety.PathSafetyError.FileSystem => "failed to read symlink",
-                path_safety.PathSafetyError.OutOfMemory => "out of memory",
+                path_safety.PathSafetyError.FileSystem => ctx.reasonFor(err),
+                path_safety.PathSafetyError.OutOfMemory => return VerifyError.OutOfMemory,
             };
+            // The issue carries the reason; nothing has failed here.
+            ctx.diagnostic_context = null;
             result.store_issues += 1;
             try addIssue(ctx, result, .store, entry_path, detail);
         };

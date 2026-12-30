@@ -185,9 +185,8 @@ fn verifyManifestSignatureAndGetBytes(
 
     // A missing manifest means the package is invalid / not found as far as
     // import is concerned, not a signature failure.
-    std.Io.Dir.accessAbsolute(p.currentIo(), manifest_path, .{}) catch {
-        return ImportError.PackageNotFound;
-    };
+    std.Io.Dir.accessAbsolute(p.currentIo(), manifest_path, .{}) catch |err|
+        return ctx.failFmt(ImportError.PackageNotFound, manifest_path, "the package has no readable manifest ({s})", .{@errorName(err)});
 
     const result = sign.verifyManifestWithTrustedFingerprints(ctx, manifest_path, sig_path, format.signatureFormat(), trusted_fingerprints, loaded_keys) catch |err| {
         if (err == error.OutOfMemory) return ImportError.OutOfMemory;
@@ -2326,4 +2325,17 @@ test "storing a package in the pool refuses a link to a missing file" {
 
     try std.testing.expectError(ImportError.PackageImportFailed, storeArtifactAtomically(ctx, &pkg, source_path, test_env.path));
     try errors.expectExplained(ctx, error.PackageImportFailed, .{ .subject = canonical_name, .details = "missing file" });
+}
+
+test "a package without its manifest says which file is missing" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const format: manifest.Format = .v2;
+    try std.testing.expectError(ImportError.PackageNotFound, verifyManifestSignatureAndGetBytes(ctx, test_env.path, &.{"ab"}, &.{}, format));
+    try errors.expectExplained(ctx, error.PackageNotFound, .{ .subject = format.manifestFilename(), .details = "FileNotFound" });
 }
