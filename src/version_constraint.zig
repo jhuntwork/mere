@@ -5,6 +5,10 @@ pub const ConstraintError = error{
     InvalidConstraint,
 };
 
+/// `InvalidVersion` is about the package version being matched, not about the
+/// constraint.
+pub const MatchError = ConstraintError || error{InvalidVersion};
+
 pub const Operator = enum {
     eq,
     ne,
@@ -12,17 +16,6 @@ pub const Operator = enum {
     lte,
     gt,
     gte,
-
-    pub fn asString(self: Operator) []const u8 {
-        return switch (self) {
-            .eq => "=",
-            .ne => "!=",
-            .lt => "<",
-            .lte => "<=",
-            .gt => ">",
-            .gte => ">=",
-        };
-    }
 };
 
 pub const Requirement = struct {
@@ -32,6 +25,8 @@ pub const Requirement = struct {
 
 const ParsedClause = struct {
     op: Operator,
+    /// The operator as written: "=" and "==" mean the same.
+    op_text: []const u8,
     version_text: []const u8,
     release: ?u32 = null,
 };
@@ -81,14 +76,14 @@ pub fn canonicalizeConstraintExpr(allocator: std.mem.Allocator, expr: []const u8
         const clause = try parseClause(trimmed);
         if (!first) try out.appendSlice(allocator, ",");
         first = false;
-        try out.appendSlice(allocator, clause.op.asString());
+        try out.appendSlice(allocator, clause.op_text);
         try out.appendSlice(allocator, clause.version_text);
     }
 
     return out.toOwnedSlice(allocator);
 }
 
-pub fn matchesConstraintExpr(expr: []const u8, pkg_version: []const u8, pkg_release: u32) ConstraintError!bool {
+pub fn matchesConstraintExpr(expr: []const u8, pkg_version: []const u8, pkg_release: u32) MatchError!bool {
     try validateConstraintExpr(expr);
     var it = std.mem.splitScalar(u8, expr, ',');
     while (it.next()) |part| {
@@ -108,38 +103,26 @@ fn firstOperatorIndex(s: []const u8) ?usize {
 fn parseClause(clause: []const u8) ConstraintError!ParsedClause {
     if (clause.len == 0) return error.InvalidConstraint;
 
-    var op: Operator = .eq;
-    var rest = clause;
-
-    if (std.mem.startsWith(u8, rest, ">=")) {
-        op = .gte;
-        rest = rest[2..];
-    } else if (std.mem.startsWith(u8, rest, "<=")) {
-        op = .lte;
-        rest = rest[2..];
-    } else if (std.mem.startsWith(u8, rest, "!=")) {
-        op = .ne;
-        rest = rest[2..];
-    } else if (std.mem.startsWith(u8, rest, "=")) {
-        op = .eq;
-        rest = rest[1..];
-    } else if (std.mem.startsWith(u8, rest, ">")) {
-        op = .gt;
-        rest = rest[1..];
-    } else if (std.mem.startsWith(u8, rest, "<")) {
-        op = .lt;
-        rest = rest[1..];
-    } else {
-        op = .eq;
-    }
+    // Longer spellings first, so that ">=" is not read as ">".
+    const spellings = [_]struct { []const u8, Operator }{
+        .{ ">=", .gte }, .{ "<=", .lte }, .{ "!=", .ne }, .{ "==", .eq },
+        .{ "=", .eq },   .{ ">", .gt },   .{ "<", .lt },
+    };
+    const op_text, const op = for (spellings) |spelling| {
+        if (std.mem.startsWith(u8, clause, spelling[0])) break spelling;
+    } else .{ "=", .eq };
+    const rest = if (std.mem.startsWith(u8, clause, op_text)) clause[op_text.len..] else clause;
 
     const version_text = std.mem.trim(u8, rest, " \t\r\n");
     if (version_text.len == 0) return error.InvalidConstraint;
 
     const rel = parseOptionalRelease(version_text);
-    _ = version_mod.parseEpoch(stripReleaseSuffix(version_text, rel)) catch return error.InvalidConstraint;
+    _ = version_mod.parseEpoch(stripReleaseSuffix(version_text, rel)) catch |err| switch (err) {
+        error.InvalidInput => return error.InvalidConstraint,
+    };
     return .{
         .op = op,
+        .op_text = op_text,
         .version_text = version_text,
         .release = rel,
     };
@@ -153,15 +136,23 @@ fn parseOptionalRelease(version_text: []const u8) ?u32 {
     for (suffix) |c| {
         if (c < '0' or c > '9') return null;
     }
-    return std.fmt.parseInt(u32, suffix, 10) catch null;
+    return std.fmt.parseInt(u32, suffix, 10) catch |err| switch (err) {
+        // No release is this large, so the digits belong to the version.
+        error.Overflow => null,
+        error.InvalidCharacter => unreachable,
+    };
 }
 
-fn matchesClause(clause: ParsedClause, pkg_version: []const u8, pkg_release: u32) ConstraintError!bool {
+fn matchesClause(clause: ParsedClause, pkg_version: []const u8, pkg_release: u32) MatchError!bool {
     const compare_version_text = stripReleaseSuffix(clause.version_text, clause.release);
-    const cmp = if (clause.release) |rel|
-        version_mod.comparePackageVersions(pkg_version, pkg_release, compare_version_text, rel) catch return error.InvalidConstraint
+    const compared = if (clause.release) |rel|
+        version_mod.comparePackageVersions(pkg_version, pkg_release, compare_version_text, rel)
     else
-        version_mod.compareVersionStrings(pkg_version, compare_version_text) catch return error.InvalidConstraint;
+        version_mod.compareVersionStrings(pkg_version, compare_version_text);
+    const cmp = compared catch |err| switch (err) {
+        // parseClause has accepted the clause's own version.
+        error.InvalidInput => return error.InvalidVersion,
+    };
 
     return switch (clause.op) {
         .eq => cmp == .equal,
@@ -205,6 +196,19 @@ test "validateConstraintExpr rejects invalid epoch syntax in clause version" {
     try std.testing.expectError(error.InvalidConstraint, validateConstraintExpr("=:1.0"));
 }
 
-test "matchesConstraintExpr rejects invalid package version syntax" {
-    try std.testing.expectError(error.InvalidConstraint, matchesConstraintExpr(">=1.0", "abc:1.0", 1));
+test "a malformed package version is not reported as a malformed constraint" {
+    try std.testing.expectError(error.InvalidVersion, matchesConstraintExpr(">=1.0", "abc:1.0", 1));
+    try std.testing.expectError(error.InvalidVersion, matchesConstraintExpr("=1.0-2", "abc:1.0", 1));
+    try std.testing.expectError(error.InvalidConstraint, matchesConstraintExpr(">=abc:1.0", "1.0", 1));
+}
+
+test "an exact pin names a version with an epoch" {
+    try std.testing.expect(try matchesConstraintExpr("==1:2.0", "1:2.0", 3));
+    try std.testing.expect(try matchesConstraintExpr("==1:2.0-3", "1:2.0", 3));
+    try std.testing.expect(!(try matchesConstraintExpr("==1:2.0", "2.0", 3)));
+
+    // It is recorded the way it was written.
+    const expr = try canonicalizeConstraintExpr(std.testing.allocator, " == 1:2.0 ");
+    defer std.testing.allocator.free(expr);
+    try std.testing.expectEqualStrings("==1:2.0", expr);
 }
