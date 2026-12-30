@@ -1361,6 +1361,50 @@ test "profile apply makes a profile's requested packages exactly the file's" {
     try testing.expect((try mere.install.test_support.profileSelection(&ctx, "work", "B")) == null);
 }
 
+test "profile apply says what is wrong with the file" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    ctx.home_dir = ctx.root_path;
+
+    try tmp.dir.createDirPath(io, "directory");
+    try tmp.dir.writeFile(io, .{ .sub_path = "broken", .data = "profile {\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other", .data = "package \"A\"\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty", .data = "profile {\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "closed", .data = "profile {\n}\n" });
+    try tmp.dir.setFilePermissions(io, "closed", .fromMode(0), .{});
+
+    const cases = [_]struct { name: []const u8, detail: []const u8 }{
+        .{ .name = "missing", .detail = "the profile file could not be opened: FileNotFound" },
+        .{ .name = "directory", .detail = "the profile file could not be read: IsDir" },
+        .{ .name = "broken", .detail = "the profile file is not a valid profile.kdl" },
+        .{ .name = "other", .detail = "the profile file is not a valid profile.kdl" },
+        .{ .name = "empty", .detail = "the profile file names no packages" },
+        .{ .name = "closed", .detail = "the profile file could not be opened: AccessDenied" },
+    };
+    for (cases) |case| {
+        // Root reads the file whatever its mode.
+        if (mere.store.isPrivileged() and std.mem.eql(u8, case.name, "closed")) continue;
+        const file_path = try std.fs.path.join(testing.allocator, &.{ ctx.root_path, case.name });
+        defer testing.allocator.free(file_path);
+        var args = try makeArgs(&.{file_path});
+        defer args.deinit();
+        try args.flags.put("profile", .{ .string = "work" });
+        const result = try profile_cmd.handleApply(&ctx, &args);
+        defer freeResult(result);
+        try testing.expect(!result.success);
+        try testing.expectEqual(@as(u8, 2), result.exit_code);
+        try testing.expectEqualStrings(file_path, result.failure.?.subject.?);
+        try testing.expectEqualStrings(case.detail, result.failure.?.detail.?);
+        ctx.resetDiagnostics();
+    }
+}
+
 test "a lock whose constraint was edited past it is refused by shell and apply and resolved again by lock" {
     const testing = std.testing;
     const io = mere.path.currentIo();
