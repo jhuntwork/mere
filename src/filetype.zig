@@ -22,21 +22,19 @@ const known = [_]Signature{
     .{ .kind = .zst, .magic = "\x28\xB5\x2F\xFD" },
 };
 
-pub fn detect(file: *const std.Io.File) FileTypeError!Kind {
+/// The type of `file` by its first bytes; `Internal` when it is none of the
+/// known ones, and otherwise the error that kept it from being read.
+pub fn detect(file: *const std.Io.File) !Kind {
     const io = p.currentIo();
     var buffer: [512]u8 = undefined;
-    const read_bytes = file.readPositionalAll(io, &buffer, 0) catch {
-        return error.FileSystem;
-    };
+    const read_bytes = try file.readPositionalAll(io, &buffer, 0);
 
     if (read_bytes >= 262 and std.mem.eql(u8, buffer[257..262], "ustar")) {
         return .tar;
     }
 
     var header_buffer: [8]u8 = undefined;
-    const header_bytes = file.readPositionalAll(io, &header_buffer, 0) catch {
-        return error.FileSystem;
-    };
+    const header_bytes = try file.readPositionalAll(io, &header_buffer, 0);
 
     for (known) |sig| {
         if (header_bytes >= sig.magic.len and std.mem.eql(u8, header_buffer[0..sig.magic.len], sig.magic)) {

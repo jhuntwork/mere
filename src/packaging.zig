@@ -131,16 +131,8 @@ pub const Packager = struct {
         };
         pkg.scanDirectory(config.staging_dir) catch |err| {
             self.ctx.allocator.free(content_hash);
-            const diag = self.ctx.getDiagnosticContext();
-            if (diag.subject != null or diag.details != null) {
-                return PackagingError.CreationFailed;
-            }
-            return self.ctx.failFmt(
-                PackagingError.CreationFailed,
-                config.staging_dir,
-                "failed to scan staging directory ({s})",
-                .{@errorName(err)},
-            );
+            const failure: PackagingError = if (err == error.OutOfMemory) error.OutOfMemory else error.CreationFailed;
+            return self.ctx.remapOrFail(err, failure, config.staging_dir, "failed to scan staging directory");
         };
 
         // Apply explicit artifact arch override if set. Otherwise pkg.arch
@@ -946,4 +938,34 @@ test "Packager round-trips duplicate payload files as hard links" {
     var buf: [128]u8 = undefined;
     const len = try alpha_file.readPositionalAll(path_mod.currentIo(), &buf, 0);
     try std.testing.expectEqualStrings(duplicate_content, buf[0..len]);
+}
+
+test "a package that cannot be scanned names the file at fault" {
+    var test_env = try test_helpers.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+    try test_env.tmp.dir.createDirPath(io, "staging");
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "staging/libcut.so", .data = "\x7fELF\x02\x01" });
+    const staging_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "staging" });
+    defer ctx.allocator.free(staging_dir);
+
+    var test_recipe = try recipe.Recipe.init(ctx.allocator, ctx);
+    defer test_recipe.deinit();
+    test_recipe.name = try ctx.allocator.dupe(u8, "cut");
+    test_recipe.version = try ctx.allocator.dupe(u8, "1.0.0");
+    var test_artifact = try recipe.BuildArtifact.init(ctx.allocator);
+    defer test_artifact.deinit(ctx.allocator);
+
+    var packager = Packager{ .ctx = ctx };
+    try std.testing.expectError(PackagingError.CreationFailed, packager.createPackageArtifact(.{
+        .staging_dir = staging_dir,
+        .recipe = &test_recipe,
+        .artifact = &test_artifact,
+        .output_dir = test_env.path,
+    }));
+    try errors.expectExplained(ctx, PackagingError.CreationFailed, .{ .subject = "libcut.so" });
 }

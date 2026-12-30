@@ -347,27 +347,19 @@ pub const DirScanResult = struct {
     }
 };
 
-fn setScanDiagnosticContext(
+/// Return `err`, explained by `fmt` and naming the scanned entry, or the
+/// scanned directory when `entry_path` is null.
+fn scanFailure(
     ctx: *Context,
+    err: anytype,
     dir_path: []const u8,
     entry_path: ?[]const u8,
     comptime fmt: []const u8,
     args: anytype,
-) void {
-    const arena = ctx.getDiagArena();
-    const subject = if (entry_path) |entry|
-        std.fs.path.join(arena, &.{ dir_path, entry }) catch return
-    else
-        arena.dupe(u8, dir_path) catch return;
-    const details = arena.print(fmt, args) catch {
-        ctx.withDiagnosticContext(errors.DiagnosticContext.init().withSubject(subject));
-        return;
-    };
-    ctx.withDiagnosticContext(
-        errors.DiagnosticContext.init()
-            .withSubject(subject)
-            .withDetails(details),
-    );
+) @TypeOf(err) {
+    const entry = entry_path orelse return ctx.failFmt(err, dir_path, fmt, args);
+    const subject = std.fs.path.join(ctx.getDiagArena(), &.{ dir_path, entry }) catch dir_path;
+    return ctx.failFmt(err, subject, fmt, args);
 }
 
 /// Scan a directory for ELF dependencies/provisions.
@@ -379,44 +371,36 @@ pub fn scanDir(ctx: *Context, dir_path: []const u8, target_arch: []const u8) !Di
     errdefer result.deinit();
     // Open the directory
     var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch |err| {
-        setScanDiagnosticContext(ctx, dir_path, null, "package scan root open failed ({s})", .{@errorName(err)});
-        return err;
+        return scanFailure(ctx, err, dir_path, null, "package scan root open failed ({s})", .{@errorName(err)});
     };
     defer dir.close(io);
 
     var walker = dir.walk(ctx.allocator) catch |err| {
-        setScanDiagnosticContext(ctx, dir_path, null, "package scan ELF walker creation failed ({s})", .{@errorName(err)});
-        return err;
+        return scanFailure(ctx, err, dir_path, null, "package scan ELF walker creation failed ({s})", .{@errorName(err)});
     };
     defer walker.deinit();
 
     while (true) {
         const maybe_entry = walker.next(io) catch |err| {
-            setScanDiagnosticContext(ctx, dir_path, null, "package scan ELF walk failed ({s})", .{@errorName(err)});
-            return err;
+            return scanFailure(ctx, err, dir_path, null, "package scan ELF walk failed ({s})", .{@errorName(err)});
         };
         if (maybe_entry == null) break;
         const entry = maybe_entry.?;
         if (entry.kind != .file) continue;
 
         const file = dir.openFile(io, entry.path, .{}) catch |err| {
-            setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan ELF pass failed to open file ({s})", .{@errorName(err)});
-            return err;
+            return scanFailure(ctx, err, dir_path, entry.path, "package scan ELF pass failed to open file ({s})", .{@errorName(err)});
         };
         defer file.close(io);
 
         const abs_path = std.fs.path.join(ctx.allocator, &.{ dir_path, entry.path }) catch |err| {
-            setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan ELF pass failed to build absolute path ({s})", .{@errorName(err)});
-            return err;
+            return scanFailure(ctx, err, dir_path, entry.path, "package scan ELF pass failed to build absolute path ({s})", .{@errorName(err)});
         };
         defer ctx.allocator.free(abs_path);
 
         if (filetype.detect(&file)) |kind| {
             if (kind == .elf) {
-                const header = elf.readElfHeaderInfo(abs_path) catch |err| {
-                    setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan ELF pass failed to classify ELF header ({s})", .{@errorName(err)});
-                    return err;
-                };
+                const header = try elf.readElfHeaderInfo(ctx, abs_path);
                 switch (elf.runtimeMetadataScanDisposition(target_arch, header)) {
                     .scan => {},
                     .skip_non_runtime_type => {
@@ -438,11 +422,9 @@ pub fn scanDir(ctx: *Context, dir_path: []const u8, target_arch: []const u8) !Di
                 }
                 // Get ELF dependencies and provisions
                 var result_deps: ElfScanResult = scanElfMetadata(ctx, abs_path) catch |err| {
-                    const diag = ctx.getDiagnosticContext();
-                    if (diag.subject == null and diag.details == null) {
-                        setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan ELF pass failed to read ELF metadata ({s})", .{@errorName(err)});
-                    }
-                    return err;
+                    // The scan explains everything but a failed allocation.
+                    if (err != error.OutOfMemory) return err;
+                    return scanFailure(ctx, err, dir_path, entry.path, "package scan ELF pass ran out of memory", .{});
                 };
                 defer {
                     result_deps.deps.deinit();
@@ -452,13 +434,11 @@ pub fn scanDir(ctx: *Context, dir_path: []const u8, target_arch: []const u8) !Di
                 // Collect dependencies
                 for (result_deps.deps.items) |dep| {
                     var new_dep = Dependency.init(ctx.allocator, dep.resource, dep.dep_type) catch |err| {
-                        setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan ELF pass failed to record dependency '{s}' ({s})", .{ dep.resource, @errorName(err) });
-                        return err;
+                        return scanFailure(ctx, err, dir_path, entry.path, "package scan ELF pass failed to record dependency '{s}' ({s})", .{ dep.resource, @errorName(err) });
                     };
                     errdefer new_dep.deinit(ctx.allocator);
                     result.dependencies.append(new_dep) catch |err| {
-                        setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan ELF pass failed to append dependency '{s}' ({s})", .{ dep.resource, @errorName(err) });
-                        return err;
+                        return scanFailure(ctx, err, dir_path, entry.path, "package scan ELF pass failed to append dependency '{s}' ({s})", .{ dep.resource, @errorName(err) });
                     };
                     var owned_dep = dep;
                     owned_dep.deinit(ctx.allocator);
@@ -467,39 +447,37 @@ pub fn scanDir(ctx: *Context, dir_path: []const u8, target_arch: []const u8) !Di
                 // Collect provisions
                 for (result_deps.provisions.items) |prov| {
                     var new_prov = Provision.init(ctx.allocator, prov.resource, prov.prov_type) catch |err| {
-                        setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan ELF pass failed to record provision '{s}' ({s})", .{ prov.resource, @errorName(err) });
-                        return err;
+                        return scanFailure(ctx, err, dir_path, entry.path, "package scan ELF pass failed to record provision '{s}' ({s})", .{ prov.resource, @errorName(err) });
                     };
                     errdefer new_prov.deinit(ctx.allocator);
                     result.provisions.append(new_prov) catch |err| {
-                        setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan ELF pass failed to append provision '{s}' ({s})", .{ prov.resource, @errorName(err) });
-                        return err;
+                        return scanFailure(ctx, err, dir_path, entry.path, "package scan ELF pass failed to append provision '{s}' ({s})", .{ prov.resource, @errorName(err) });
                     };
                     var owned_prov = prov;
                     owned_prov.deinit(ctx.allocator);
                 }
             }
-        } else |err| {
-            ctx.debug("package scan: skipping filetype detection for {s}: {s}", .{ abs_path, @errorName(err) });
+        } else |err| switch (err) {
+            // Most files are of no type that `detect` knows.
+            error.Internal => {},
+            // One that cannot be read may be an ELF file with dependencies.
+            else => |e| return scanFailure(ctx, e, dir_path, entry.path, "package scan ELF pass failed to read file ({s})", .{@errorName(e)}),
         }
     }
 
     // Second pass: symlinks, script interpreter detection and bin discovery.
     {
         var dir2 = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch |err| {
-            setScanDiagnosticContext(ctx, dir_path, null, "package scan secondary root open failed ({s})", .{@errorName(err)});
-            return err;
+            return scanFailure(ctx, err, dir_path, null, "package scan secondary root open failed ({s})", .{@errorName(err)});
         };
         defer dir2.close(io);
         var walker2 = dir2.walk(ctx.allocator) catch |err| {
-            setScanDiagnosticContext(ctx, dir_path, null, "package scan secondary walker creation failed ({s})", .{@errorName(err)});
-            return err;
+            return scanFailure(ctx, err, dir_path, null, "package scan secondary walker creation failed ({s})", .{@errorName(err)});
         };
         defer walker2.deinit();
         while (true) {
             const maybe_entry = walker2.next(io) catch |err| {
-                setScanDiagnosticContext(ctx, dir_path, null, "package scan secondary walk failed ({s})", .{@errorName(err)});
-                return err;
+                return scanFailure(ctx, err, dir_path, null, "package scan secondary walk failed ({s})", .{@errorName(err)});
             };
             if (maybe_entry == null) break;
             const entry = maybe_entry.?;
@@ -507,8 +485,7 @@ pub fn scanDir(ctx: *Context, dir_path: []const u8, target_arch: []const u8) !Di
                 const symlink_name = std.fs.path.basename(entry.path);
                 var target_buf: [std.fs.max_path_bytes]u8 = undefined;
                 const target_len = dir2.readLink(io, entry.path, &target_buf) catch |err| {
-                    setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan symlink pass failed to read link ({s})", .{@errorName(err)});
-                    return err;
+                    return scanFailure(ctx, err, dir_path, entry.path, "package scan symlink pass failed to read link ({s})", .{@errorName(err)});
                 };
                 const target_path = target_buf[0..target_len];
                 // For relative symlinks, resolve relative to the symlink's directory
@@ -517,8 +494,7 @@ pub fn scanDir(ctx: *Context, dir_path: []const u8, target_arch: []const u8) !Di
                 else blk: {
                     const symlink_dir = std.fs.path.dirname(entry.path) orelse "";
                     const joined = std.fs.path.join(ctx.allocator, &.{ dir_path, symlink_dir, target_path }) catch |err| {
-                        setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan symlink pass failed to resolve target path ({s})", .{@errorName(err)});
-                        return err;
+                        return scanFailure(ctx, err, dir_path, entry.path, "package scan symlink pass failed to resolve target path ({s})", .{@errorName(err)});
                     };
                     break :blk joined;
                 };
@@ -531,8 +507,7 @@ pub fn scanDir(ctx: *Context, dir_path: []const u8, target_arch: []const u8) !Di
                         target_exists = false;
                         ctx.debug("package scan: symlink target missing for {s} -> {s}", .{ entry.path, target_path });
                     } else {
-                        setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan symlink pass failed to access target '{s}' ({s})", .{ target_path, @errorName(e) });
-                        return e;
+                        return scanFailure(ctx, e, dir_path, entry.path, "package scan symlink pass failed to access target '{s}' ({s})", .{ target_path, @errorName(e) });
                     }
                 };
                 // Detect ld-musl interpreter symlinks by name alone — the symlink
@@ -551,18 +526,15 @@ pub fn scanDir(ctx: *Context, dir_path: []const u8, target_arch: []const u8) !Di
                         std.mem.startsWith(u8, norm_interp, "lib/"))
                     {
                         const interp_path = std.fs.path.join(ctx.allocator, &.{ "/", norm_interp }) catch |err| {
-                            setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan symlink pass failed to build interpreter provision path ({s})", .{@errorName(err)});
-                            return err;
+                            return scanFailure(ctx, err, dir_path, entry.path, "package scan symlink pass failed to build interpreter provision path ({s})", .{@errorName(err)});
                         };
                         defer ctx.allocator.free(interp_path);
                         var interp_prov = Provision.init(ctx.allocator, interp_path, .elf_soname) catch |err| {
-                            setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan symlink pass failed to record interpreter provision '{s}' ({s})", .{ interp_path, @errorName(err) });
-                            return err;
+                            return scanFailure(ctx, err, dir_path, entry.path, "package scan symlink pass failed to record interpreter provision '{s}' ({s})", .{ interp_path, @errorName(err) });
                         };
                         errdefer interp_prov.deinit(ctx.allocator);
                         result.provisions.append(interp_prov) catch |err| {
-                            setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan symlink pass failed to append interpreter provision '{s}' ({s})", .{ interp_path, @errorName(err) });
-                            return err;
+                            return scanFailure(ctx, err, dir_path, entry.path, "package scan symlink pass failed to append interpreter provision '{s}' ({s})", .{ interp_path, @errorName(err) });
                         };
                     }
                 }
@@ -577,13 +549,11 @@ pub fn scanDir(ctx: *Context, dir_path: []const u8, target_arch: []const u8) !Di
                         if (kind == .elf) {
                             if (isSharedObjectBasename(symlink_name)) {
                                 var soname_prov = Provision.init(ctx.allocator, symlink_name, .elf_soname) catch |err| {
-                                    setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan symlink pass failed to record SONAME provision '{s}' ({s})", .{ symlink_name, @errorName(err) });
-                                    return err;
+                                    return scanFailure(ctx, err, dir_path, entry.path, "package scan symlink pass failed to record SONAME provision '{s}' ({s})", .{ symlink_name, @errorName(err) });
                                 };
                                 errdefer soname_prov.deinit(ctx.allocator);
                                 result.provisions.append(soname_prov) catch |err| {
-                                    setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan symlink pass failed to append SONAME provision '{s}' ({s})", .{ symlink_name, @errorName(err) });
-                                    return err;
+                                    return scanFailure(ctx, err, dir_path, entry.path, "package scan symlink pass failed to append SONAME provision '{s}' ({s})", .{ symlink_name, @errorName(err) });
                                 };
                             }
                         }
@@ -604,18 +574,15 @@ pub fn scanDir(ctx: *Context, dir_path: []const u8, target_arch: []const u8) !Di
                     std.mem.startsWith(u8, norm_path, "usr/sbin/"))
                 {
                     const full_path = std.fs.path.join(ctx.allocator, &.{ "/", norm_path }) catch |err| {
-                        setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan symlink pass failed to build bin provision path ({s})", .{@errorName(err)});
-                        return err;
+                        return scanFailure(ctx, err, dir_path, entry.path, "package scan symlink pass failed to build bin provision path ({s})", .{@errorName(err)});
                     };
                     defer ctx.allocator.free(full_path);
                     var new_prov = Provision.init(ctx.allocator, full_path, .bin) catch |err| {
-                        setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan symlink pass failed to record bin provision '{s}' ({s})", .{ full_path, @errorName(err) });
-                        return err;
+                        return scanFailure(ctx, err, dir_path, entry.path, "package scan symlink pass failed to record bin provision '{s}' ({s})", .{ full_path, @errorName(err) });
                     };
                     errdefer new_prov.deinit(ctx.allocator);
                     result.provisions.append(new_prov) catch |err| {
-                        setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan symlink pass failed to append bin provision '{s}' ({s})", .{ full_path, @errorName(err) });
-                        return err;
+                        return scanFailure(ctx, err, dir_path, entry.path, "package scan symlink pass failed to append bin provision '{s}' ({s})", .{ full_path, @errorName(err) });
                     };
                 }
             }
@@ -625,25 +592,23 @@ pub fn scanDir(ctx: *Context, dir_path: []const u8, target_arch: []const u8) !Di
             if (entry.kind == .file) {
                 // Compose absolute path for file operations
                 const abs = std.fs.path.join(ctx.allocator, &.{ dir_path, entry.path }) catch |err| {
-                    setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan script/bin pass failed to build absolute path ({s})", .{@errorName(err)});
-                    return err;
+                    return scanFailure(ctx, err, dir_path, entry.path, "package scan script/bin pass failed to build absolute path ({s})", .{@errorName(err)});
                 };
                 defer ctx.allocator.free(abs);
 
                 const f = std.Io.Dir.openFileAbsolute(io, abs, .{}) catch |err| {
-                    ctx.debug("package scan: skipping file open for {s}: {s}", .{ abs, @errorName(err) });
-                    continue;
+                    return scanFailure(ctx, err, dir_path, entry.path, "package scan script/bin pass failed to open file ({s})", .{@errorName(err)});
                 };
                 defer f.close(io);
                 const stat = f.stat(io) catch |err| {
-                    ctx.debug("package scan: skipping stat for {s}: {s}", .{ abs, @errorName(err) });
-                    continue;
+                    return scanFailure(ctx, err, dir_path, entry.path, "package scan script/bin pass failed to examine file ({s})", .{@errorName(err)});
                 };
                 const is_executable = (stat.permissions.toMode() & 0o111) != 0;
 
                 // Read a small header to detect shebangs
                 var header_buf: [256]u8 = undefined;
-                const read_len = f.readPositionalAll(io, header_buf[0..], 0) catch 0;
+                const read_len = f.readPositionalAll(io, header_buf[0..], 0) catch |err|
+                    return scanFailure(ctx, err, dir_path, entry.path, "package scan script/bin pass failed to read file ({s})", .{@errorName(err)});
                 if (is_executable and read_len >= 2 and header_buf[0] == '#' and header_buf[1] == '!') {
                     // Parse first line up to newline
                     var nl_index: usize = read_len;
@@ -676,8 +641,7 @@ pub fn scanDir(ctx: *Context, dir_path: []const u8, target_arch: []const u8) !Di
                             j += 1;
                         }
                         tokens.append(s[idx..j]) catch |err| {
-                            setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan script pass failed to tokenize shebang ({s})", .{@errorName(err)});
-                            return err;
+                            return scanFailure(ctx, err, dir_path, entry.path, "package scan script pass failed to tokenize shebang ({s})", .{@errorName(err)});
                         };
                         idx = j;
                     }
@@ -686,13 +650,11 @@ pub fn scanDir(ctx: *Context, dir_path: []const u8, target_arch: []const u8) !Di
                         if (normalizeShebangInterpreter(tokens.items)) |interpreter_resource| {
                             // Record dependency on the script interpreter
                             var new_dep = Dependency.init(ctx.allocator, interpreter_resource, DependencyType.script_interpreter) catch |err| {
-                                setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan script pass failed to record interpreter dependency '{s}' ({s})", .{ interpreter_resource, @errorName(err) });
-                                return err;
+                                return scanFailure(ctx, err, dir_path, entry.path, "package scan script pass failed to record interpreter dependency '{s}' ({s})", .{ interpreter_resource, @errorName(err) });
                             };
                             errdefer new_dep.deinit(ctx.allocator);
                             result.dependencies.append(new_dep) catch |err| {
-                                setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan script pass failed to append interpreter dependency '{s}' ({s})", .{ interpreter_resource, @errorName(err) });
-                                return err;
+                                return scanFailure(ctx, err, dir_path, entry.path, "package scan script pass failed to append interpreter dependency '{s}' ({s})", .{ interpreter_resource, @errorName(err) });
                             };
                         }
                     }
@@ -714,18 +676,15 @@ pub fn scanDir(ctx: *Context, dir_path: []const u8, target_arch: []const u8) !Di
                     // Check if file is executable
                     if (is_executable) { // Check if any execute bit is set
                         const full_path = std.fs.path.join(ctx.allocator, &.{ "/", norm_path }) catch |err| {
-                            setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan bin pass failed to build bin provision path ({s})", .{@errorName(err)});
-                            return err;
+                            return scanFailure(ctx, err, dir_path, entry.path, "package scan bin pass failed to build bin provision path ({s})", .{@errorName(err)});
                         };
                         defer ctx.allocator.free(full_path);
                         var new_prov = Provision.init(ctx.allocator, full_path, .bin) catch |err| {
-                            setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan bin pass failed to record bin provision '{s}' ({s})", .{ full_path, @errorName(err) });
-                            return err;
+                            return scanFailure(ctx, err, dir_path, entry.path, "package scan bin pass failed to record bin provision '{s}' ({s})", .{ full_path, @errorName(err) });
                         };
                         errdefer new_prov.deinit(ctx.allocator);
                         result.provisions.append(new_prov) catch |err| {
-                            setScanDiagnosticContext(ctx, dir_path, entry.path, "package scan bin pass failed to append bin provision '{s}' ({s})", .{ full_path, @errorName(err) });
-                            return err;
+                            return scanFailure(ctx, err, dir_path, entry.path, "package scan bin pass failed to append bin provision '{s}' ({s})", .{ full_path, @errorName(err) });
                         };
                     }
                 }
@@ -1109,4 +1068,49 @@ test "scanDirectory skips foreign-target ELF runtime metadata" {
     try pkg.scanDirectory(test_env.path);
     try std.testing.expectEqual(@as(usize, 0), pkg.dependencies.items.len);
     try std.testing.expectEqual(@as(usize, 0), pkg.provisions.items.len);
+}
+
+test "scanDirectory explains a damaged ELF file" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    var pkg = Package.init(ctx);
+    defer pkg.deinit();
+    pkg.arch = try ctx.allocator.dupe(u8, "x86_64");
+    try test_env.tmp.dir.writeFile(p.currentIo(), .{ .sub_path = "libcut.so", .data = "\x7fELF\x02\x01" });
+
+    try std.testing.expectError(error.InvalidInput, pkg.scanDirectory(test_env.path));
+    try errors.expectExplained(ctx, error.InvalidInput, .{ .subject = "libcut.so", .details = "too small to be a valid ELF" });
+}
+
+test "scanDirectory refuses a file it cannot read, but not a symlink to one outside" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = p.currentIo();
+    var pkg = Package.init(ctx);
+    defer pkg.deinit();
+    pkg.arch = try ctx.allocator.dupe(u8, "x86_64");
+
+    const secret = try test_env.tmp.dir.createFile(io, "secret", .{ .permissions = .fromMode(0) });
+    secret.close(io);
+    const outside = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "secret" });
+    defer ctx.allocator.free(outside);
+    try test_env.tmp.dir.createDirPath(io, "tree");
+    try test_env.tmp.dir.symLink(io, outside, "tree/link", .{});
+    const tree = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "tree" });
+    defer ctx.allocator.free(tree);
+    try pkg.scanDirectory(tree);
+
+    try std.testing.expectError(error.AccessDenied, pkg.scanDirectory(test_env.path));
+    try errors.expectExplained(ctx, error.AccessDenied, .{ .subject = "secret", .details = "failed to open file (AccessDenied)" });
 }
