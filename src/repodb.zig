@@ -323,6 +323,8 @@ pub const RepoDB = struct {
         // Do not destroy(self) here; owner is responsible for freeing memory.
     }
 
+    pub const malformed_version = "the repository lists it with a malformed version: {s}";
+
     pub const Listed = struct { name: []const u8, version: []const u8, release: u32 };
 
     pub fn listed(pkg: *const package.Package) Listed {
@@ -334,7 +336,7 @@ pub const RepoDB = struct {
     pub fn isNewer(self: *RepoDB, a: Listed, b: Listed) error{InvalidInput}!bool {
         const order = ver.comparePackageVersions(a.version, a.release, b.version, b.release) catch |err| {
             const malformed = if (ver.parseEpoch(a.version)) |_| b else |_| a;
-            return self.ctx.failFmt(err, malformed.name, "the repository lists it with a malformed version: {s}", .{malformed.version});
+            return self.ctx.failFmt(err, malformed.name, malformed_version, .{malformed.version});
         };
         return order == .greater;
     }

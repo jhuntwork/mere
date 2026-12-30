@@ -17,6 +17,4 @@
 2 ui/emit.zig
 2 ui/render_default.zig
 2 ui/render_progress.zig
-1 version.zig
-4 version_constraint.zig
 1 workspace_manager.zig

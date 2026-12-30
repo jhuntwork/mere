@@ -52,7 +52,9 @@ pub fn parseEpoch(version: []const u8) VersionError!ParsedVersion {
             return error.InvalidInput;
         }
         const epoch_str = version[0..colon_idx];
-        const epoch = std.fmt.parseInt(u32, epoch_str, 10) catch return error.InvalidInput;
+        const epoch = std.fmt.parseInt(u32, epoch_str, 10) catch |err| switch (err) {
+            error.Overflow, error.InvalidCharacter => return error.InvalidInput,
+        };
         return .{ .epoch = epoch, .version = version[colon_idx + 1 ..] };
     }
     return .{ .epoch = 0, .version = version };

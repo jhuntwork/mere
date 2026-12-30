@@ -6,6 +6,7 @@ const package = @import("package.zig");
 const pin = @import("pin.zig");
 const store = @import("store.zig");
 const RepoCache = @import("repocache.zig").RepoCache;
+const RepoDB = @import("repodb.zig").RepoDB;
 const version_constraint = @import("version_constraint.zig");
 const errors = @import("errors.zig");
 const builtin = @import("builtin");
@@ -564,22 +565,29 @@ fn packageProvidesRequirementResource(pkg: *const package.Package, requirement_n
     return false;
 }
 
-fn packageMatchesRequirement(pkg: *const package.Package, requirement: Requirement) ResolverError!bool {
+fn packageMatchesRequirement(ctx: *Context, pkg: *const package.Package, requirement: Requirement) ResolverError!bool {
     if (!packageProvidesRequirementResource(pkg, requirement.name)) return false;
     if (requirement.content_hash) |hash| {
         return pkg.content_hash.len > 0 and std.mem.eql(u8, pkg.content_hash, hash);
     }
     if (requirement.constraint_expr) |expr| {
-        const version = pkg.version orelse return ResolverError.InvalidInput;
-        const release = pkg.release orelse return ResolverError.InvalidInput;
-        return version_constraint.matchesConstraintExpr(expr, version, release) catch {
-            return ResolverError.InvalidInput;
-        };
+        return satisfiesConstraint(ctx, pkg, requirement.name, expr);
     }
     return true;
 }
 
+/// Whether `pkg` has a version that `expr`, a constraint on `requirement_name`,
+/// allows. Fails, saying which, when one of the two is malformed.
+fn satisfiesConstraint(ctx: *Context, pkg: *const package.Package, requirement_name: []const u8, expr: []const u8) ResolverError!bool {
+    const listed = RepoDB.listed(pkg);
+    return version_constraint.matchesConstraintExpr(expr, listed.version, listed.release) catch |err| switch (err) {
+        error.InvalidConstraint => ctx.failFmt(ResolverError.InvalidInput, requirement_name, "not a valid version constraint: {s}", .{expr}),
+        error.InvalidVersion => ctx.failFmt(ResolverError.InvalidInput, listed.name, RepoDB.malformed_version, .{listed.version}),
+    };
+}
+
 fn lookupSatisfiedGraphNode(
+    ctx: *Context,
     graph: *DependencyGraph,
     requirement: Requirement,
 ) ResolverError!?[]const u8 {
@@ -588,7 +596,7 @@ fn lookupSatisfiedGraphNode(
     while (iter.next()) |entry| {
         const node = entry.value_ptr;
         if (node.pkg == null) continue;
-        if (!try packageMatchesRequirement(&node.pkg.?, requirement)) continue;
+        if (!try packageMatchesRequirement(ctx, &node.pkg.?, requirement)) continue;
         if (matched) |existing| {
             if (!std.mem.eql(u8, existing, node.pkg_key)) return null;
         } else {
@@ -962,6 +970,7 @@ fn collectAndRankCandidates(
     allocator: std.mem.Allocator,
     enforce_unique_top_rank: bool,
     locks: ?LockFilter,
+    maybe_pin: ?*const pin.Info,
 ) ResolverError!std.ArrayList(Candidate) {
     var candidates = try collectCandidates(ctx, pkg_name, repocaches, target_arch, allocator);
     errdefer {
@@ -973,6 +982,20 @@ fn collectAndRankCandidates(
 
     if (candidates.items.len == 0) {
         return ctx.fail(ResolverError.PackageNotFound, pkg_name, null);
+    }
+
+    // Versions that cannot be compared have no order, and sorting them anyway
+    // could put an old one first. What the locks or the pin exclude does not
+    // matter.
+    for (candidates.items, 0..) |a, i| {
+        if (locks) |filter| if (!filter.admits(a)) continue;
+        if (maybe_pin) |pin_info| if (!matchesPin(pin_info, a)) continue;
+        for (candidates.items[i + 1 ..]) |b| {
+            if (locks) |filter| if (!filter.admits(b)) continue;
+            if (maybe_pin) |pin_info| if (!matchesPin(pin_info, b)) continue;
+            if (!std.mem.eql(u8, a.pkg.name.?, b.pkg.name.?)) continue;
+            _ = try a.repocache.repository.?.db.isNewer(RepoDB.listed(&a.pkg), RepoDB.listed(&b.pkg));
+        }
     }
 
     // Sort candidates by version, release, and priority, with the ones the
@@ -1144,17 +1167,12 @@ fn tryResolveCandidate(
     pins: []const pin.Info,
     preferred_selections: []const PreferredSelection,
     allocator: std.mem.Allocator,
-    maybe_pin: ?*const pin.Info,
     candidate: *Candidate,
     candidate_label: []const u8,
     decisions: *std.ArrayList(CandidateDecision),
     depth: usize,
     parent_txn: ?*GraphTxn,
 ) ResolverError!?[]const u8 {
-    if (!try ensureCandidateMatchesPin(allocator, maybe_pin, candidate.*, candidate_label, decisions)) {
-        return null;
-    }
-
     const pkg_key = allocator.print("{s}|{s}|{d}|{s}", .{
         candidate.pkg.name.?,
         candidate.pkg.version.?,
@@ -1291,6 +1309,9 @@ fn resolveCandidateDependencies(
             // A repository that cannot be read says nothing about this
             // candidate, so it is no reason to try an older one.
             if (err == error.CorruptData or err == error.OutOfMemory) return err;
+            // Nor is a malformed version or constraint: the older one would
+            // be chosen without a word.
+            if (err == error.InvalidInput) return ctx.addContext(err, "resolving the dependencies of {s}", .{candidate_label});
             const dep_diag = ctx.getDiagnosticContext();
             const reason = try formatDependencyFailureReason(allocator, requirement.name, err, dep_diag);
             try appendDecision(allocator, decisions, candidate_label, reason);
@@ -1351,7 +1372,7 @@ fn resolveRequirement(
         return resolved;
     }
 
-    if (try lookupSatisfiedGraphNode(graph, requirement)) |resolved| {
+    if (try lookupSatisfiedGraphNode(ctx, graph, requirement)) |resolved| {
         try cacheResolvedRequirement(resolved_requirements, allocator, requirement_label, resolved, txn);
         return resolved;
     }
@@ -1409,9 +1430,10 @@ fn resolveRequirement(
                     currentTargetArch(),
                     allocator,
                     false,
+                    locks,
                     null,
                 ) catch |err| switch (err) {
-                    error.CorruptData, error.OutOfMemory => return err,
+                    error.CorruptData, error.InvalidInput, error.OutOfMemory => return err,
                     else => break :skip_preferred,
                 };
                 defer {
@@ -1439,14 +1461,7 @@ fn resolveRequirement(
                 continue;
             }
             if (constraint) |expr| {
-                const matches = version_constraint.matchesConstraintExpr(
-                    expr,
-                    candidate.pkg.version.?,
-                    candidate.pkg.release.?,
-                ) catch {
-                    return ctx.fail(ResolverError.InvalidInput, requirement_label, "invalid version constraint");
-                };
-                if (!matches) continue;
+                if (!try satisfiesConstraint(ctx, &candidate.pkg, requirement.name, expr)) continue;
             }
 
             const resolved = try tryResolveCandidate(
@@ -1457,7 +1472,6 @@ fn resolveRequirement(
                 pins,
                 preferred_selections,
                 allocator,
-                null,
                 candidate,
                 candidate_label,
                 &decisions,
@@ -1479,6 +1493,7 @@ fn resolveRequirement(
         allocator,
         maybe_pin == null,
         locks,
+        maybe_pin,
     );
     defer {
         for (candidates.items) |*c| {
@@ -1499,15 +1514,9 @@ fn resolveRequirement(
             try appendDecision(allocator, &decisions, candidate_label, reason);
             continue;
         }
+        if (!try ensureCandidateMatchesPin(allocator, maybe_pin, candidate.*, candidate_label, &decisions)) continue;
         if (constraint) |expr| {
-            const matches = version_constraint.matchesConstraintExpr(
-                expr,
-                candidate.pkg.version.?,
-                candidate.pkg.release.?,
-            ) catch {
-                return ctx.fail(ResolverError.InvalidInput, requirement_label, "invalid version constraint");
-            };
-            if (!matches) {
+            if (!try satisfiesConstraint(ctx, &candidate.pkg, requirement.name, expr)) {
                 const reason = allocator.print("version constraint '{s}' not satisfied", .{expr}) catch {
                     return ResolverError.OutOfMemory;
                 };
@@ -1524,7 +1533,6 @@ fn resolveRequirement(
             pins,
             preferred_selections,
             allocator,
-            maybe_pin,
             candidate,
             candidate_label,
             &decisions,
@@ -3168,5 +3176,194 @@ test "resolve fails when a package cannot be read, instead of choosing another" 
         try std.testing.expectError(error.CorruptData, resolve(ctx, &.{name}, repocaches[0..], ctx.allocator));
         try errors.expectExplained(ctx, error.CorruptData, .{ .details = th.broken_row_reason, .frame = "looking up lib in repository 'repo'" });
         ctx.resetDiagnostics();
+    }
+}
+
+test "resolve finds a package pinned to a version with an epoch" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const repo_url = try allocator.print("file://{s}/repo", .{test_env.path});
+    defer allocator.free(repo_url);
+    var repocache = try RepoCache.init(ctx, "repo", repo_url, &.{}, 100);
+    defer repocache.deinit();
+    try initTestRepository(&repocache);
+    var repocaches = [_]*RepoCache{&repocache};
+
+    try insertVersionedTestPackage(ctx, &repocache, "A", "1:2.0.0", &.{});
+    try insertVersionedTestPackage(ctx, &repocache, "A", "1:3.0.0", &.{});
+
+    const requirements = [_]Requirement{.{ .name = "A", .constraint_expr = "==1:2.0.0" }};
+    var result = try withRequirements(ctx, &requirements, repocaches[0..], &.{}, allocator);
+    defer result.deinit();
+    try std.testing.expectEqualStrings("1:2.0.0", result.packages[0].pkg.version.?);
+}
+
+test "resolve names a malformed version instead of blaming the constraint" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const repo_url = try allocator.print("file://{s}/repo", .{test_env.path});
+    defer allocator.free(repo_url);
+    var repocache = try RepoCache.init(ctx, "repo", repo_url, &.{}, 100);
+    defer repocache.deinit();
+    try initTestRepository(&repocache);
+    var repocaches = [_]*RepoCache{&repocache};
+
+    try insertVersionedTestPackage(ctx, &repocache, "A", "abc:1.0", &.{});
+
+    const requirements = [_]Requirement{.{ .name = "A", .constraint_expr = ">=1" }};
+    const failure = withRequirements(ctx, &requirements, repocaches[0..], &.{}, allocator);
+    try std.testing.expectError(ResolverError.InvalidInput, failure);
+    try errors.expectExplained(ctx, error.InvalidInput, .{ .subject = "A", .details = "malformed version: abc:1.0" });
+}
+
+test "resolve explains a malformed constraint on a package already chosen" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const repo_url = try allocator.print("file://{s}/repo", .{test_env.path});
+    defer allocator.free(repo_url);
+    var repocache = try RepoCache.init(ctx, "repo", repo_url, &.{}, 100);
+    defer repocache.deinit();
+    try initTestRepository(&repocache);
+    var repocaches = [_]*RepoCache{&repocache};
+
+    try insertVersionedTestPackage(ctx, &repocache, "A", "1.0.0", &.{});
+
+    const requirements = [_]Requirement{ .{ .name = "A" }, .{ .name = "A", .constraint_expr = ">=abc:1" } };
+    const failure = withRequirements(ctx, &requirements, repocaches[0..], &.{}, allocator);
+    try std.testing.expectError(ResolverError.InvalidInput, failure);
+    try errors.expectExplained(ctx, error.InvalidInput, .{ .subject = "A", .details = "not a valid version constraint: >=abc:1" });
+}
+
+test "resolve does not choose between versions it cannot compare" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const repo_url = try allocator.print("file://{s}/repo", .{test_env.path});
+    defer allocator.free(repo_url);
+    var repocache = try RepoCache.init(ctx, "repo", repo_url, &.{}, 100);
+    defer repocache.deinit();
+    try initTestRepository(&repocache);
+    var repocaches = [_]*RepoCache{&repocache};
+
+    try insertVersionedTestPackage(ctx, &repocache, "A", "1.0.0", &.{});
+    try insertVersionedTestPackage(ctx, &repocache, "A", "abc:1.0", &.{});
+    try insertVersionedTestPackage(ctx, &repocache, "A", "2.0.0", &.{});
+
+    // With and without a selection to upgrade from.
+    const current = [_]PreferredSelection{.{
+        .name = "A",
+        .version = "1.0.0",
+        .release = 1,
+        .arch = currentTargetArch(),
+        .content_hash = "hash-A-1.0.0",
+    }};
+    const requirements = [_]Requirement{.{ .name = "A" }};
+    for ([_][]const PreferredSelection{ &.{}, &current }) |preferred| {
+        const failure = withRequirements(ctx, &requirements, repocaches[0..], preferred, allocator);
+        try std.testing.expectError(ResolverError.InvalidInput, failure);
+        try errors.expectExplained(ctx, error.InvalidInput, .{ .subject = "A", .details = "malformed version: abc:1.0" });
+        ctx.resetDiagnostics();
+    }
+
+    // An exact lock does not depend on the versions it excludes.
+    const locked = [_]Requirement{.{ .name = "A", .content_hash = "hash-A-2.0.0" }};
+    for ([_][]const PreferredSelection{ &.{}, &current }) |preferred| {
+        var result = try withRequirements(ctx, &locked, repocaches[0..], preferred, allocator);
+        defer result.deinit();
+        try std.testing.expectEqualStrings("2.0.0", result.packages[0].pkg.version.?);
+    }
+}
+
+test "resolve does not fall back to an older package over a malformed entry" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const repo_url = try allocator.print("file://{s}/repo", .{test_env.path});
+    defer allocator.free(repo_url);
+    var repocache = try RepoCache.init(ctx, "repo", repo_url, &.{}, 100);
+    defer repocache.deinit();
+    try initTestRepository(&repocache);
+    var repocaches = [_]*RepoCache{&repocache};
+
+    try insertVersionedTestPackage(ctx, &repocache, "A", "1.0.0", &.{});
+    try insertVersionedTestPackage(ctx, &repocache, "A", "abc:1.0", &.{});
+    try insertVersionedTestPackage(ctx, &repocache, "B", "1.0.0", &.{});
+    try insertVersionedTestPackage(ctx, &repocache, "app", "1.0.0", &.{});
+    try insertVersionedTestPackage(ctx, &repocache, "app", "2.0.0", &.{.{ .resource = "A", .dep_type = .elf_needed }});
+    try insertVersionedTestPackage(ctx, &repocache, "tool", "1.0.0", &.{});
+    try insertVersionedTestPackage(ctx, &repocache, "tool", "2.0.0", &.{.{ .resource = "B", .dep_type = .elf_needed, .version_constraint = ">=abc:1" }});
+
+    try std.testing.expectError(ResolverError.InvalidInput, resolve(ctx, &.{"app"}, repocaches[0..], allocator));
+    try errors.expectExplained(ctx, error.InvalidInput, .{ .subject = "A", .details = "malformed version: abc:1.0", .frame = "app-2.0.0" });
+    ctx.resetDiagnostics();
+    try std.testing.expectError(ResolverError.InvalidInput, resolve(ctx, &.{"tool"}, repocaches[0..], allocator));
+    try errors.expectExplained(ctx, error.InvalidInput, .{ .subject = "B", .details = "not a valid version constraint: >=abc:1", .frame = "tool-2.0.0" });
+}
+
+test "a pinned package does not depend on versions the pin excludes" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const repo_url = try allocator.print("file://{s}/repo", .{test_env.path});
+    defer allocator.free(repo_url);
+    var repocache = try RepoCache.init(ctx, "repo", repo_url, &.{}, 100);
+    defer repocache.deinit();
+    try initTestRepository(&repocache);
+    var repocaches = [_]*RepoCache{&repocache};
+
+    try insertVersionedTestPackage(ctx, &repocache, "A", "abc:1.0", &.{});
+    try insertVersionedTestPackage(ctx, &repocache, "A", "1.0.0", &.{});
+
+    const store_path = try std.fs.path.join(allocator, &.{ ctx.root_path, "mere", "store", repeat("a", 64) ++ "-A-1.0.0" });
+    defer allocator.free(store_path);
+    try @import("path.zig").ensureDirExists(store_path);
+    const gc_roots = try std.fs.path.join(allocator, &.{ ctx.root_path, "mere", "gc-roots" });
+    defer allocator.free(gc_roots);
+    try pin.create(ctx, gc_roots, "keep-a", store_path, null);
+
+    for ([_]?[]const u8{ null, ">=1" }) |constraint| {
+        const requirements = [_]Requirement{.{ .name = "A", .constraint_expr = constraint }};
+        var result = try withRequirements(ctx, &requirements, repocaches[0..], &.{}, allocator);
+        defer result.deinit();
+        try std.testing.expectEqualStrings("1.0.0", result.packages[0].pkg.version.?);
     }
 }
