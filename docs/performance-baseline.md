@@ -16,6 +16,10 @@ The benchmark constructs a signed local development repository and a fixed packa
 - `incremental_generation`: system generation construction using the preceding generated state as its parent.
 - `fast_activation`: manifest validation, `/etc` and boot policy processing, the atomic generation switch, and GC-root maintenance without recomputing store content hashes.
 - `full_store_activation`: the same activation path with store content hashes recomputed.
+- `profile_first_generation`: building a generation the size of a desktop system profile (120 packages, 33,000 entries) with no parent.
+- `profile_one_package_upgrade`: the same build with one package replaced, using the preceding generation as its parent.
+
+The two profile scenarios use store objects that hold only a projection index, and the allocator the CLI uses rather than the checking test allocator.
 
 Each fixture file holds 1024 bytes by default. Set `MERE_BENCH_BYTES_PER_FILE` to a larger value, up to 64 MiB, to measure content-hashing cost at realistic package sizes:
 

@@ -1,6 +1,7 @@
 const std = @import("std");
 const activation = @import("activation.zig");
 const archive = @import("archive.zig");
+const Context = @import("mere.zig").Context;
 const config = @import("config.zig");
 const download = @import("download.zig");
 const generation = @import("generation.zig");
@@ -24,6 +25,12 @@ const warm_install_samples = 9;
 const existing_object_samples = 5;
 const generation_samples = 7;
 const activation_samples = 11;
+
+/// About the size of a desktop system profile: 33,000 entries.
+const profile_package_count = 120;
+const profile_files_per_package = 275;
+const profile_files_per_dir = 25;
+const profile_samples = 7;
 
 fn monotonicNs() i128 {
     return std.Io.Clock.Timestamp.now(path.currentIo(), .awake).raw.toNanoseconds();
@@ -138,6 +145,92 @@ fn resetLeaves(ctx: anytype, fixture_root: []const u8, leaves: []const []const u
     }
 }
 
+/// Write a store object holding only a projection index, which is all that
+/// building a profile reads from a package without realizers.
+fn createProfileScalePackage(ctx: anytype, store_root: []const u8, index: usize, version: []const u8) !generation.PackageEntry {
+    const allocator = ctx.allocator;
+    const name = try allocator.print("scale-{d:0>3}", .{index});
+    errdefer allocator.free(name);
+    const content_hash = try allocator.print("{x:0>62}{s:0>2}", .{ index, version });
+    errdefer allocator.free(content_hash);
+    const store_path = try allocator.print("{s}/{s}-{s}-{s}", .{ store_root, content_hash, name, version });
+    errdefer allocator.free(store_path);
+
+    var projection = projection_index.Data.init(allocator);
+    defer projection.deinit();
+    for (0..profile_files_per_package) |file_index| {
+        const file_path = try allocator.print("usr/share/{s}/dir-{d:0>2}/file-{d:0>3}", .{
+            name,
+            file_index / profile_files_per_dir,
+            file_index,
+        });
+        defer allocator.free(file_path);
+        try projection.addPath(file_path);
+    }
+    try projection.canonicalize();
+    try path.ensureDirExists(store_path);
+    try projection_index.writeFile(allocator, store_path, &projection);
+
+    return .{
+        .name = name,
+        .version = version,
+        .release = 1,
+        .arch = test_helpers.host_arch,
+        .store_path = store_path,
+        .content_hash = content_hash,
+    };
+}
+
+fn freeProfileScalePackage(ctx: anytype, entry: generation.PackageEntry) void {
+    ctx.allocator.free(entry.name);
+    ctx.allocator.free(entry.store_path);
+    ctx.allocator.free(entry.content_hash);
+}
+
+const ProfileScaleTimes = struct {
+    first: [profile_samples]u64,
+    upgrade: [profile_samples]u64,
+};
+
+/// Build generations of a profile the size of a real system: from nothing,
+/// and from a parent that differs in one package.
+fn measureProfileScale(ctx: anytype, fixture_root: []const u8) !ProfileScaleTimes {
+    const allocator = ctx.allocator;
+    const store_root = try std.fs.path.join(allocator, &.{ fixture_root, "mere", "store" });
+    defer allocator.free(store_root);
+
+    var packages: [profile_package_count]generation.PackageEntry = undefined;
+    var created: usize = 0;
+    defer for (packages[0..created]) |entry| freeProfileScalePackage(ctx, entry);
+    for (&packages, 0..) |*entry, index| {
+        entry.* = try createProfileScalePackage(ctx, store_root, index, "1");
+        created += 1;
+    }
+    const other_version = try createProfileScalePackage(ctx, store_root, 0, "2");
+    defer freeProfileScalePackage(ctx, other_version);
+    var upgraded = packages;
+    upgraded[0] = other_version;
+
+    const profile_dir = try std.fs.path.join(allocator, &.{ fixture_root, "mere", "profiles", "scale-benchmark" });
+    defer allocator.free(profile_dir);
+    try path.ensureDirExists(profile_dir);
+
+    var times: ProfileScaleTimes = undefined;
+    var parent: u32 = 0;
+    for (&times.first) |*sample| {
+        const started_at = monotonicNs();
+        parent = try profile.createGeneration(ctx, profile_dir, store_root, &packages, null);
+        sample.* = elapsedNs(started_at);
+    }
+    for (&times.upgrade, 0..) |*sample, index| {
+        const selection = if (index % 2 == 0) &upgraded else &packages;
+        const started_at = monotonicNs();
+        parent = try profile.createGeneration(ctx, profile_dir, store_root, selection, parent);
+        sample.* = elapsedNs(started_at);
+    }
+    return times;
+}
+
 test "install and activation performance baseline" {
     var test_env = try test_helpers.createTestEnv();
     defer {
@@ -241,6 +334,12 @@ test "install and activation performance baseline" {
         sample.* = elapsedNs(started_at);
     }
 
+    // The test allocator checks every allocation, which would swamp the
+    // in-memory planning this measures. The CLI links libc and gets this one.
+    var profile_ctx = Context.init(std.heap.c_allocator, test_env.path);
+    defer profile_ctx.deinit();
+    var profile_times = try measureProfileScale(&profile_ctx, test_env.path);
+
     std.debug.print(
         "\nMere install/activation performance baseline\n" ++
             "fixture\tpackages={d}\tfiles_per_package={d}\tbytes_per_file={d}\tprivileged={}\n" ++
@@ -253,4 +352,10 @@ test "install and activation performance baseline" {
     printResult("incremental_generation", &generation_times);
     printResult("fast_activation", &fast_activation_times);
     printResult("full_store_activation", &full_activation_times);
+    std.debug.print(
+        "profile fixture\tpackages={d}\tentries={d}\n",
+        .{ profile_package_count, profile_package_count * profile_files_per_package },
+    );
+    printResult("profile_first_generation", &profile_times.first);
+    printResult("profile_one_package_upgrade", &profile_times.upgrade);
 }
