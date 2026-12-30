@@ -157,32 +157,6 @@ pub const PathConflictDetector = struct {
         return .added;
     }
 
-    pub fn recordConflict(
-        self: *PathConflictDetector,
-        profile_path: []const u8,
-        package_a: []const u8,
-        store_path_a: []const u8,
-        package_b: []const u8,
-        store_path_b: []const u8,
-    ) Std.OutOfMemory!void {
-        const target_a = std.fs.path.join(self.allocator, &.{ store_path_a, profile_path }) catch {
-            return error.OutOfMemory;
-        };
-        errdefer self.allocator.free(target_a);
-        const target_b = std.fs.path.join(self.allocator, &.{ store_path_b, profile_path }) catch {
-            return error.OutOfMemory;
-        };
-        errdefer self.allocator.free(target_b);
-
-        try self.addConflict(.{
-            .path = try self.allocator.dupe(u8, profile_path),
-            .package_a = try self.allocator.dupe(u8, package_a),
-            .package_b = try self.allocator.dupe(u8, package_b),
-            .target_a = target_a,
-            .target_b = target_b,
-        });
-    }
-
     /// Record that `path_a`, a file or link in one package, is a directory
     /// above `path_b` in another.
     fn recordNestedConflict(
@@ -271,43 +245,6 @@ pub const ProjectionStats = struct {
     materialized_entries: usize,
     reused_entries: usize,
     duration_ns: u64,
-};
-
-const ParentRealizationState = struct {
-    allocator: std.mem.Allocator,
-    realization_dir: []const u8,
-    manifest: generation.GenerationManifest,
-    realization: generation.RealizationData,
-    path_lookup: std.StringHashMap(u32),
-
-    fn init(
-        allocator: std.mem.Allocator,
-        realization_dir: []const u8,
-        manifest_data: generation.GenerationManifest,
-        realization_data: generation.RealizationData,
-    ) !ParentRealizationState {
-        var lookup = std.StringHashMap(u32).init(allocator);
-        errdefer lookup.deinit();
-        try lookup.ensureTotalCapacity(@intCast(realization_data.entries.items.len));
-        for (realization_data.entries.items) |entry| {
-            lookup.putAssumeCapacity(entry.path, entry.owner_package_index);
-        }
-
-        return .{
-            .allocator = allocator,
-            .realization_dir = realization_dir,
-            .manifest = manifest_data,
-            .realization = realization_data,
-            .path_lookup = lookup,
-        };
-    }
-
-    fn deinit(self: *ParentRealizationState) void {
-        self.path_lookup.deinit();
-        self.realization.deinit();
-        self.manifest.deinit();
-        self.allocator.free(self.realization_dir);
-    }
 };
 
 fn readPackageProjection(
@@ -410,7 +347,7 @@ fn buildProfileLocked(
 
     const started_at = std.Io.Clock.Timestamp.now(path.currentIo(), .awake).raw.toNanoseconds();
 
-    var result = try planProfileRealization(allocator, ctx, profile_root, store_root, sorted_packages, null);
+    var result = try planProfileRealization(allocator, ctx, profile_root, store_root, sorted_packages);
     errdefer result.deinit();
 
     if (result.conflicts.hasConflicts()) {
@@ -431,44 +368,33 @@ fn buildProfileLocked(
     return result;
 }
 
+/// Work out every entry of a profile from the selected packages alone. The
+/// parent generation is deliberately not an input: a mistake in it would be
+/// carried into every generation built after it.
 fn planProfileRealization(
     allocator: std.mem.Allocator,
     ctx: *Context,
     profile_root: []const u8,
     store_root: []const u8,
     packages: []const generation.PackageEntry,
-    parent_state: ?*const ParentRealizationState,
 ) ProfileError!ProjectionResult {
     var detector = PathConflictDetector.init(allocator);
     errdefer detector.deinit();
     var realization = generation.RealizationData.init(allocator);
     errdefer realization.deinit();
 
-    if (parent_state) |parent| {
-        try planProfileRealizationFromParent(
+    for (packages, 0..) |pkg, pkg_index| {
+        try addPackageProjectionToRealization(
             allocator,
             ctx,
             profile_root,
             store_root,
-            packages,
-            parent,
+            pkg.store_path,
+            pkg.name,
             &detector,
             &realization,
+            @intCast(pkg_index),
         );
-    } else {
-        for (packages, 0..) |pkg, pkg_index| {
-            try addPackageProjectionToRealization(
-                allocator,
-                ctx,
-                profile_root,
-                store_root,
-                pkg.store_path,
-                pkg.name,
-                &detector,
-                &realization,
-                @intCast(pkg_index),
-            );
-        }
     }
 
     realization.canonicalize() catch |err| {
@@ -548,141 +474,6 @@ fn detectNestedPaths(
     }
 }
 
-fn planProfileRealizationFromParent(
-    allocator: std.mem.Allocator,
-    ctx: *Context,
-    profile_root: []const u8,
-    store_root: []const u8,
-    packages: []const generation.PackageEntry,
-    parent_state: *const ParentRealizationState,
-    detector: *PathConflictDetector,
-    realization: *generation.RealizationData,
-) ProfileError!void {
-    var new_package_by_store_path = std.StringHashMap(u32).init(allocator);
-    defer new_package_by_store_path.deinit();
-    try new_package_by_store_path.ensureTotalCapacity(@intCast(packages.len));
-
-    for (packages, 0..) |pkg, pkg_index| {
-        new_package_by_store_path.putAssumeCapacity(pkg.store_path, @intCast(pkg_index));
-    }
-
-    var retained_parent_owners = std.AutoHashMap(u32, u32).init(allocator);
-    defer retained_parent_owners.deinit();
-    try retained_parent_owners.ensureTotalCapacity(@intCast(parent_state.manifest.packages.items.len));
-    var retained_store_paths = std.StringHashMap(void).init(allocator);
-    defer retained_store_paths.deinit();
-    try retained_store_paths.ensureTotalCapacity(@intCast(parent_state.manifest.packages.items.len));
-
-    for (parent_state.manifest.packages.items, 0..) |pkg, pkg_index| {
-        if (new_package_by_store_path.get(pkg.store_path)) |new_owner_index| {
-            retained_parent_owners.putAssumeCapacity(@intCast(pkg_index), new_owner_index);
-            retained_store_paths.putAssumeCapacity(pkg.store_path, {});
-        }
-    }
-
-    for (parent_state.realization.entries.items) |entry| {
-        const new_owner_index = retained_parent_owners.get(entry.owner_package_index) orelse continue;
-        try seedRetainedRealizationEntry(
-            ctx,
-            entry.path,
-            realization,
-            new_owner_index,
-        );
-    }
-
-    for (packages, 0..) |pkg, pkg_index| {
-        if (retained_store_paths.contains(pkg.store_path)) continue;
-
-        try addDeltaPackageProjectionToRealization(
-            allocator,
-            ctx,
-            profile_root,
-            store_root,
-            packages,
-            parent_state,
-            &retained_parent_owners,
-            pkg.store_path,
-            pkg.name,
-            detector,
-            realization,
-            @intCast(pkg_index),
-        );
-    }
-}
-
-fn seedRetainedRealizationEntry(
-    ctx: *Context,
-    projected_path: []const u8,
-    realization: *generation.RealizationData,
-    owner_package_index: u32,
-) ProfileError!void {
-    realization.addEntry(projected_path, owner_package_index) catch |err| {
-        return ctx.fail(switch (err) {
-            generation.GenerationError.OutOfMemory => ProfileError.OutOfMemory,
-            generation.GenerationError.InvalidManifest => ProfileError.InvalidInput,
-            else => ProfileError.FileSystem,
-        }, projected_path, "failed to seed retained generation realization");
-    };
-}
-
-fn addDeltaPackageProjectionToRealization(
-    allocator: std.mem.Allocator,
-    ctx: *Context,
-    profile_root: []const u8,
-    store_root: []const u8,
-    packages: []const generation.PackageEntry,
-    parent_state: *const ParentRealizationState,
-    retained_parent_owners: *const std.AutoHashMap(u32, u32),
-    store_path: []const u8,
-    pkg_name: []const u8,
-    detector: *PathConflictDetector,
-    realization: *generation.RealizationData,
-    owner_package_index: u32,
-) ProfileError!void {
-    if (!path_safety.isWithinBoundary(store_path, store_root)) {
-        return ctx.fail(ProfileError.InvalidInput, store_path, "store path outside store root");
-    }
-
-    var projection = try readPackageProjection(allocator, ctx, store_path);
-    defer projection.deinit();
-
-    for (projection.paths.items) |projected_path| {
-        if (lookupRetainedPathOwner(parent_state, retained_parent_owners, projected_path)) |retained_owner_index| {
-            const retained_pkg = packages[retained_owner_index];
-            // If the retained entry's store path matches the current package's store path,
-            // the path was already seeded correctly (or was misattributed in the parent
-            // realization but points to this same store path). Either way, not a conflict.
-            if (std.mem.eql(u8, retained_pkg.store_path, store_path)) continue;
-            detector.recordConflict(projected_path, retained_pkg.name, retained_pkg.store_path, pkg_name, store_path) catch {
-                return ctx.fail(ProfileError.OutOfMemory, projected_path, "failed to record retained path conflict");
-            };
-            continue;
-        }
-
-        try addRealizationEntry(
-            allocator,
-            ctx,
-            profile_root,
-            store_root,
-            store_path,
-            pkg_name,
-            projected_path,
-            detector,
-            realization,
-            owner_package_index,
-        );
-    }
-}
-
-fn lookupRetainedPathOwner(
-    parent_state: *const ParentRealizationState,
-    retained_parent_owners: *const std.AutoHashMap(u32, u32),
-    projected_path: []const u8,
-) ?u32 {
-    const parent_owner_index = parent_state.path_lookup.get(projected_path) orelse return null;
-    return retained_parent_owners.get(parent_owner_index);
-}
-
 /// Add a single package's projection to the in-memory realization plan.
 fn addPackageProjectionToRealization(
     allocator: std.mem.Allocator,
@@ -750,6 +541,7 @@ fn addRealizationEntry(
     defer allocator.free(store_target);
 
     path_safety.validateProfileSymlink(
+        allocator,
         profile_path,
         store_target,
         profile_root,
@@ -799,13 +591,17 @@ const TreeDirs = struct {
 /// Create the planned links below `profile_root`. Nothing is written through a
 /// symlink below that root, whatever the plan says: a projected link leads
 /// into the store, so following one would change a store object.
+///
+/// With `parent_path`, an entry the generation there already has with the same
+/// target is hard-linked rather than created, which is faster and shares its
+/// disk space. That never changes the result.
 fn applyRealization(
     allocator: std.mem.Allocator,
     ctx: *Context,
     profile_root: []const u8,
     packages: []const generation.PackageEntry,
     realization: *const generation.RealizationData,
-    parent_state: ?*const ParentRealizationState,
+    parent_path: ?[]const u8,
 ) ProfileError!ProjectionStats {
     var stats = ProjectionStats{
         .total_entries = realization.entries.items.len,
@@ -824,10 +620,10 @@ fn applyRealization(
     };
     defer dirs.deinit();
 
-    var parent_dirs: ?TreeDirs = if (parent_state) |parent_gen| .{
+    var parent_dirs: ?TreeDirs = if (parent_path) |parent_root| .{
         .allocator = allocator,
-        .root = path.openExistingDir(parent_gen.realization_dir) catch |err| {
-            return ctx.failFmt(mapDirError(err), parent_gen.realization_dir, "failed to open parent generation: {s}", .{@errorName(err)});
+        .root = path.openExistingDir(parent_root) catch |err| {
+            return ctx.failFmt(mapDirError(err), parent_root, "failed to open parent generation: {s}", .{@errorName(err)});
         },
         .create_missing = false,
     } else null;
@@ -844,9 +640,9 @@ fn applyRealization(
         };
         defer allocator.free(profile_path);
 
-        const parent_path = std.fs.path.dirname(entry.path) orelse "";
+        const dir_path = std.fs.path.dirname(entry.path) orelse "";
         const name = std.fs.path.basename(entry.path);
-        const dir = dirs.open(parent_path) catch |err| return switch (err) {
+        const dir = dirs.open(dir_path) catch |err| return switch (err) {
             error.NotDir, error.SymLinkLoop => ctx.fail(
                 ProfileError.FileSystem,
                 profile_path,
@@ -854,15 +650,6 @@ fn applyRealization(
             ),
             else => ctx.failFmt(mapDirError(err), profile_path, "failed to open parent directory: {s}", .{@errorName(err)}),
         };
-
-        if (parent_state) |parent_gen| {
-            if (parentProvides(parent_gen, entry.path, pkg.store_path)) {
-                if (try reuseParentEntry(ctx, &parent_dirs.?, parent_path, dir, name, profile_path)) {
-                    stats.reused_entries += 1;
-                    continue;
-                }
-            }
-        }
 
         const physical_target = std.fs.path.join(allocator, &.{ pkg.store_path, entry.path }) catch {
             return ctx.fail(ProfileError.OutOfMemory, pkg.store_path, "failed to construct store target path");
@@ -881,6 +668,13 @@ fn applyRealization(
         };
         defer allocator.free(store_target);
 
+        if (parent_dirs) |*opened| {
+            if (try reuseParentEntry(ctx, opened, dir_path, dir, name, store_target, profile_path)) {
+                stats.reused_entries += 1;
+                continue;
+            }
+        }
+
         publish.replaceSymlink(ctx, dir, store_target, name, .{ .guarantee = .atomic }) catch |err| {
             return ctx.failFmt(mapPublicationError(err), profile_path, "failed to replace profile symlink: {s}", .{@errorName(err)});
         };
@@ -898,33 +692,34 @@ fn mapDirError(err: anyerror) ProfileError {
     };
 }
 
-/// Whether the parent generation records `entry_path` as coming from the
-/// package at `store_path`.
-fn parentProvides(parent: *const ParentRealizationState, entry_path: []const u8, store_path: []const u8) bool {
-    const owner_index = parent.path_lookup.get(entry_path) orelse return false;
-    if (owner_index >= parent.manifest.packages.items.len) return false;
-    return std.mem.eql(u8, parent.manifest.packages.items[owner_index].store_path, store_path);
-}
-
-/// Hard-link the parent generation's entry into `dir`. Returns false when the
-/// entry's directory is not a real one in the parent, so that the caller
-/// creates the entry instead of linking whatever a symlink leads to.
+/// Hard-link the parent generation's entry into `dir`. Returns false, so that
+/// the caller creates the entry, unless the parent has a symlink to exactly
+/// `store_target` there, in a real directory rather than through a symlink.
 fn reuseParentEntry(
     ctx: *Context,
     parent_dirs: *TreeDirs,
-    parent_path: []const u8,
+    dir_path: []const u8,
     dir: std.Io.Dir,
     name: []const u8,
+    store_target: []const u8,
     profile_path: []const u8,
 ) ProfileError!bool {
     const io = path.currentIo();
-    const source_dir = parent_dirs.open(parent_path) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir, error.SymLinkLoop => {
+    const source_dir = parent_dirs.open(dir_path) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        error.NotDir, error.SymLinkLoop => {
             ctx.debug("creating {s} instead of reusing it: its directory in the parent generation: {s}", .{ profile_path, @errorName(err) });
             return false;
         },
         else => return ctx.failFmt(mapDirError(err), profile_path, "failed to open parent generation directory: {s}", .{@errorName(err)}),
     };
+
+    var target_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const target_len = source_dir.readLink(io, name, &target_buf) catch |err| switch (err) {
+        error.FileNotFound, error.NotLink => return false,
+        else => return ctx.failFmt(mapDirError(err), profile_path, "failed to read parent generation entry: {s}", .{@errorName(err)}),
+    };
+    if (!std.mem.eql(u8, target_buf[0..target_len], store_target)) return false;
 
     dir.deleteFile(io, name) catch |err| switch (err) {
         error.FileNotFound => {},
@@ -934,47 +729,6 @@ fn reuseParentEntry(
         return ctx.failFmt(mapDirError(err), profile_path, "failed to reuse parent generation entry: {s}", .{@errorName(err)});
     };
     return true;
-}
-
-fn loadParentRealizationState(
-    allocator: std.mem.Allocator,
-    ctx: *Context,
-    realization_dir: []const u8,
-) ProfileError!ParentRealizationState {
-    const owned_realization_dir = allocator.dupe(u8, realization_dir) catch {
-        return ctx.fail(ProfileError.OutOfMemory, realization_dir, "failed to duplicate parent realization path");
-    };
-    errdefer allocator.free(owned_realization_dir);
-
-    const store_root = std.fs.path.join(allocator, &.{ ctx.root_path, "mere", "store" }) catch {
-        return ctx.fail(ProfileError.OutOfMemory, realization_dir, "failed to construct store root path");
-    };
-    defer allocator.free(store_root);
-
-    var manifest_data = generation.readManifest(allocator, store_root, realization_dir) catch |err| {
-        return ctx.fail(switch (err) {
-            generation.GenerationError.OutOfMemory => ProfileError.OutOfMemory,
-            generation.GenerationError.PermissionDenied => ProfileError.PermissionDenied,
-            generation.GenerationError.GenerationNotFound => ProfileError.FileSystem,
-            generation.GenerationError.InvalidManifest, generation.GenerationError.ParseError => ProfileError.InvalidInput,
-            else => ProfileError.FileSystem,
-        }, realization_dir, "failed to read parent realization manifest");
-    };
-    errdefer manifest_data.deinit();
-
-    var realization_data = generation.readRealization(allocator, realization_dir) catch |err| {
-        return ctx.fail(switch (err) {
-            generation.GenerationError.OutOfMemory => ProfileError.OutOfMemory,
-            generation.GenerationError.PermissionDenied => ProfileError.PermissionDenied,
-            generation.GenerationError.InvalidManifest, generation.GenerationError.ParseError => ProfileError.InvalidInput,
-            else => ProfileError.FileSystem,
-        }, realization_dir, "failed to read parent realization");
-    };
-    errdefer realization_data.deinit();
-
-    return ParentRealizationState.init(allocator, owned_realization_dir, manifest_data, realization_data) catch {
-        return ctx.fail(ProfileError.OutOfMemory, realization_dir, "failed to build parent realization lookup");
-    };
 }
 
 fn mapPublicationError(err: publish.Error) ProfileError {
@@ -1371,14 +1125,13 @@ fn createGenerationWithRealizerRunner(
         try ensureRootOwnedPackages(ctx, sorted_packages);
     }
 
-    var parent_state = if (parent_generation) |parent_num| blk: {
-        const parent_dir = generation.getGenerationPath(ctx.allocator, profile_dir, parent_num) catch {
+    const parent_path = if (parent_generation) |parent_num|
+        generation.getGenerationPath(ctx.allocator, profile_dir, parent_num) catch {
             return ctx.fail(ProfileError.OutOfMemory, profile_dir, "failed to construct parent generation path");
-        };
-        defer ctx.allocator.free(parent_dir);
-        break :blk try loadParentRealizationState(ctx.allocator, ctx, parent_dir);
-    } else null;
-    defer if (parent_state) |*state| state.deinit();
+        }
+    else
+        null;
+    defer if (parent_path) |owned| ctx.allocator.free(owned);
 
     var result = try planProfileRealization(
         ctx.allocator,
@@ -1386,7 +1139,6 @@ fn createGenerationWithRealizerRunner(
         stage_path,
         store_root,
         sorted_packages,
-        if (parent_state) |*state| state else null,
     );
     defer result.deinit();
 
@@ -1403,7 +1155,7 @@ fn createGenerationWithRealizerRunner(
         stage_path,
         sorted_packages,
         &result.realization,
-        if (parent_state) |*state| state else null,
+        parent_path,
     );
     result.stats.materialized_entries = apply_stats.materialized_entries;
     result.stats.reused_entries = apply_stats.reused_entries;
@@ -1651,14 +1403,6 @@ test "createGeneration reports a nested path clash with a package kept from the 
         try path.ensureDirExists(profile_dir);
 
         const parent = try createGeneration(&test_env.ctx, profile_dir, store_root, &.{kept}, null);
-        // Without its projection the kept package can only be planned from
-        // the parent, so this proves the parent-based planner ran.
-        const projection_path = try std.fs.path.join(allocator, &.{ kept.store_path, package_manifest.PROJECTION_FILENAME });
-        defer allocator.free(projection_path);
-        try std.Io.Dir.deleteFileAbsolute(path.currentIo(), projection_path);
-        defer writeProjectionForTestPackage(allocator, kept.store_path) catch |err|
-            std.debug.panic("restoring a test projection: {s}", .{@errorName(err)});
-
         try std.testing.expectError(
             ProfileError.PathConflict,
             createGeneration(&test_env.ctx, profile_dir, store_root, &.{ owner, nested }, parent),
@@ -2478,153 +2222,62 @@ test "createGeneration reuses unchanged entries from parent generation" {
     try std.testing.expectEqual(statx1.ino, statx2.ino);
 }
 
-test "createGeneration does not reread projection.v1 for unchanged parent package" {
+test "createGeneration refuses a kept package whose projection.v1 is missing" {
     const th = @import("test_helpers.zig");
     var test_env = try th.createTestEnv();
     defer {
         test_env.cleanup();
         std.testing.allocator.destroy(test_env);
     }
-
     const allocator = test_env.ctx.allocator;
     const store_root = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store" });
     defer allocator.free(store_root);
-    try path.ensureDirExists(store_root);
-
-    const pkg_a_path = try std.fs.path.join(allocator, &.{ store_root, test_content_hash ++ "-pkg-a-1.0" });
-    defer allocator.free(pkg_a_path);
-    const pkg_a_bin = try std.fs.path.join(allocator, &.{ pkg_a_path, "bin" });
-    defer allocator.free(pkg_a_bin);
-    try path.ensureDirExists(pkg_a_bin);
-    const pkg_a_file = try std.fs.path.join(allocator, &.{ pkg_a_bin, "a" });
-    defer allocator.free(pkg_a_file);
-    {
-        var f = try std.Io.Dir.createFileAbsolute(path.currentIo(), pkg_a_file, .{});
-        defer f.close(path.currentIo());
-        try f.writeStreamingAll(path.currentIo(), "a");
-    }
-    try writeProjectionForTestPackage(allocator, pkg_a_path);
-
-    const pkg_b_path = try std.fs.path.join(allocator, &.{ store_root, test_content_hash_b ++ "-pkg-b-1.0" });
-    defer allocator.free(pkg_b_path);
-    const pkg_b_bin = try std.fs.path.join(allocator, &.{ pkg_b_path, "bin" });
-    defer allocator.free(pkg_b_bin);
-    try path.ensureDirExists(pkg_b_bin);
-    const pkg_b_file = try std.fs.path.join(allocator, &.{ pkg_b_bin, "b" });
-    defer allocator.free(pkg_b_file);
-    {
-        var f = try std.Io.Dir.createFileAbsolute(path.currentIo(), pkg_b_file, .{});
-        defer f.close(path.currentIo());
-        try f.writeStreamingAll(path.currentIo(), "b");
-    }
-    try writeProjectionForTestPackage(allocator, pkg_b_path);
-
+    const package = try writeTestPackage(allocator, store_root, "aaa", test_content_hash, &.{.{ .path = "bin/tool" }});
+    defer allocator.free(package.store_path);
     const profile_dir = try std.fs.path.join(allocator, &.{ test_env.path, "profiles", "dev" });
     defer allocator.free(profile_dir);
     try path.ensureDirExists(profile_dir);
+    const parent = try createGeneration(&test_env.ctx, profile_dir, store_root, &.{package}, null);
 
-    const pkg_b_entry = generation.PackageEntry{
-        .name = "pkg-b",
-        .version = "1.0",
-        .release = 1,
-        .arch = "x86_64",
-        .store_path = pkg_b_path,
-        .content_hash = test_content_hash_b,
-    };
-
-    const gen1_packages = [_]generation.PackageEntry{
-        testPackageEntry("pkg-a", pkg_a_path),
-    };
-    const gen1 = try createGeneration(&test_env.ctx, profile_dir, store_root, &gen1_packages, null);
-    try std.testing.expectEqual(@as(u32, 1), gen1);
-
-    const projection_path = try std.fs.path.join(allocator, &.{ pkg_a_path, package_manifest.PROJECTION_FILENAME });
+    const projection_path = try std.fs.path.join(allocator, &.{ package.store_path, package_manifest.PROJECTION_FILENAME });
     defer allocator.free(projection_path);
     try std.Io.Dir.deleteFileAbsolute(path.currentIo(), projection_path);
 
-    const gen2_packages = [_]generation.PackageEntry{
-        testPackageEntry("pkg-a", pkg_a_path),
-        pkg_b_entry,
-    };
-    const gen2 = try createGeneration(&test_env.ctx, profile_dir, store_root, &gen2_packages, 1);
-    try std.testing.expectEqual(@as(u32, 2), gen2);
-
-    const gen2_a_link = try std.fs.path.join(allocator, &.{ profile_dir, "gen-2", "bin", "a" });
-    defer allocator.free(gen2_a_link);
-    const gen2_b_link = try std.fs.path.join(allocator, &.{ profile_dir, "gen-2", "bin", "b" });
-    defer allocator.free(gen2_b_link);
-
-    // gen-2 carries both entries. Their targets are logical /mere/store paths
-    // that only resolve where the store is mounted at /mere, so assert the
-    // symlinks exist (readlink does not follow) rather than opening them.
-    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
-    _ = try std.Io.Dir.readLinkAbsolute(path.currentIo(), gen2_a_link, &link_buf);
-    _ = try std.Io.Dir.readLinkAbsolute(path.currentIo(), gen2_b_link, &link_buf);
+    try std.testing.expectError(
+        ProfileError.InvalidStoreLayout,
+        createGeneration(&test_env.ctx, profile_dir, store_root, &.{package}, parent),
+    );
+    try errors.expectExplained(&test_env.ctx, ProfileError.InvalidStoreLayout, .{});
 }
 
-test "createGeneration detects conflicts against retained parent paths" {
+test "createGeneration detects conflicts with a package kept from the parent" {
     const th = @import("test_helpers.zig");
     var test_env = try th.createTestEnv();
     defer {
         test_env.cleanup();
         std.testing.allocator.destroy(test_env);
     }
-
     const allocator = test_env.ctx.allocator;
-    const store_root = try std.fs.path.join(allocator, &.{ test_env.path, "store" });
+    const store_root = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store" });
     defer allocator.free(store_root);
-
-    const pkg_a_path = try std.fs.path.join(allocator, &.{ store_root, "pkg-a-1.0" });
-    defer allocator.free(pkg_a_path);
-    const pkg_a_bin = try std.fs.path.join(allocator, &.{ pkg_a_path, "bin" });
-    defer allocator.free(pkg_a_bin);
-    try path.ensureDirExists(pkg_a_bin);
-    const pkg_a_file = try std.fs.path.join(allocator, &.{ pkg_a_bin, "tool" });
-    defer allocator.free(pkg_a_file);
-    {
-        var f = try std.Io.Dir.createFileAbsolute(path.currentIo(), pkg_a_file, .{});
-        defer f.close(path.currentIo());
-        try f.writeStreamingAll(path.currentIo(), "a");
-    }
-    try writeProjectionForTestPackage(allocator, pkg_a_path);
-
-    const pkg_b_path = try std.fs.path.join(allocator, &.{ store_root, "pkg-b-1.0" });
-    defer allocator.free(pkg_b_path);
-    const pkg_b_bin = try std.fs.path.join(allocator, &.{ pkg_b_path, "bin" });
-    defer allocator.free(pkg_b_bin);
-    try path.ensureDirExists(pkg_b_bin);
-    const pkg_b_file = try std.fs.path.join(allocator, &.{ pkg_b_bin, "tool" });
-    defer allocator.free(pkg_b_file);
-    {
-        var f = try std.Io.Dir.createFileAbsolute(path.currentIo(), pkg_b_file, .{});
-        defer f.close(path.currentIo());
-        try f.writeStreamingAll(path.currentIo(), "b");
-    }
-    try writeProjectionForTestPackage(allocator, pkg_b_path);
+    const kept = try writeTestPackage(allocator, store_root, "pkg-a", test_content_hash, &.{.{ .path = "bin/tool" }});
+    defer allocator.free(kept.store_path);
+    const added = try writeTestPackage(allocator, store_root, "pkg-b", test_content_hash_b, &.{.{ .path = "bin/tool" }});
+    defer allocator.free(added.store_path);
 
     const profile_dir = try std.fs.path.join(allocator, &.{ test_env.path, "profiles", "dev" });
     defer allocator.free(profile_dir);
     try path.ensureDirExists(profile_dir);
+    const parent = try createGeneration(&test_env.ctx, profile_dir, store_root, &.{kept}, null);
 
-    const gen1_packages = [_]generation.PackageEntry{
-        testPackageEntry("pkg-a", pkg_a_path),
-    };
-    const gen1 = try createGeneration(&test_env.ctx, profile_dir, store_root, &gen1_packages, null);
-    try std.testing.expectEqual(@as(u32, 1), gen1);
-
-    const gen2_packages = [_]generation.PackageEntry{
-        testPackageEntry("pkg-a", pkg_a_path),
-        testPackageEntry("pkg-b", pkg_b_path),
-    };
     try std.testing.expectError(
         ProfileError.PathConflict,
-        createGeneration(&test_env.ctx, profile_dir, store_root, &gen2_packages, 1),
+        createGeneration(&test_env.ctx, profile_dir, store_root, &.{ kept, added }, parent),
     );
 
-    const abandoned_generation = try std.fs.path.join(allocator, &.{ profile_dir, "gen-2" });
+    const abandoned_generation = try generation.getGenerationPath(allocator, profile_dir, parent + 1);
     defer allocator.free(abandoned_generation);
     try std.testing.expect(!path.fileExists(abandoned_generation));
-
     const abandoned_staging = try allocator.print("{s}.staging", .{abandoned_generation});
     defer allocator.free(abandoned_staging);
     try std.testing.expect(!path.fileExists(abandoned_staging));
@@ -3032,110 +2685,177 @@ test "PathConflict format message" {
     try std.testing.expect(std.mem.indexOf(u8, msg, "pkg2") != null);
 }
 
-test "createGeneration no false conflict when parent realization misattributes paths to retained package" {
-    // Regression test: if a parent realization incorrectly attributes package B's
-    // paths to package A's owner index, and a new generation adds package B while
-    // retaining package A, the delta build must not report a false conflict.
-    // This mirrors a real corruption scenario where iptables files were attributed
-    // to s6's index across many generations.
+/// Every entry of a generation with its link target, and the bytes of its
+/// realization index: what must not depend on how the generation was reached.
+/// The caller passes an arena.
+fn describeGeneration(arena: std.mem.Allocator, gen_path: []const u8) ![]const u8 {
+    const io = path.currentIo();
+    var dir = try std.Io.Dir.openDirAbsolute(io, gen_path, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(arena);
+    defer walker.deinit();
+    var lines: std.ArrayList([]const u8) = .empty;
+    while (try walker.next(io)) |entry| {
+        // The generation's own number and parent are recorded here.
+        if (std.mem.eql(u8, entry.path, "profile.kdl")) continue;
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const target = if (entry.kind == .sym_link) buf[0..try entry.dir.readLink(io, entry.basename, &buf)] else "";
+        try lines.append(arena, try arena.print("{s} {s} {s}", .{ entry.path, @tagName(entry.kind), target }));
+    }
+    std.mem.sort([]const u8, lines.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+
+    const realization = try generation.readRealization(arena, gen_path);
+    for (realization.entries.items) |entry| {
+        try lines.append(arena, try arena.print("{s} owner {d}", .{ entry.path, entry.owner_package_index }));
+    }
+    return std.mem.join(arena, "\n", lines.items);
+}
+
+test "createGeneration builds the same generation whatever its parent holds" {
     const th = @import("test_helpers.zig");
     var test_env = try th.createTestEnv();
     defer {
         test_env.cleanup();
         std.testing.allocator.destroy(test_env);
     }
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = path.currentIo();
+    const ctx = &test_env.ctx;
 
-    const allocator = test_env.ctx.allocator;
-    const store_root = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store" });
-    defer allocator.free(store_root);
-    try path.ensureDirExists(store_root);
+    const store_root = try std.fs.path.join(arena, &.{ test_env.path, "mere", "store" });
+    const a = try writeTestPackage(arena, store_root, "aaa", test_content_hash, &.{.{ .path = "bin/atool" }});
+    const b = try writeTestPackage(arena, store_root, "bbb", test_content_hash_b, &.{.{ .path = "bin/btool" }});
 
-    const profile_dir = try std.fs.path.join(allocator, &.{ test_env.path, "profiles", "test" });
-    defer allocator.free(profile_dir);
-    try path.ensureDirExists(profile_dir);
-
-    // pkg-a: retained across both generations, owns bin/atool
-    const pkg_a_hash = "aaaa000000000000000000000000000000000000000000000000000000000000";
-    const pkg_a_path = try std.fs.path.join(allocator, &.{ store_root, pkg_a_hash ++ "-pkg-a-1.0" });
-    defer allocator.free(pkg_a_path);
-    {
-        const bin = try std.fs.path.join(allocator, &.{ pkg_a_path, "bin" });
-        defer allocator.free(bin);
-        try path.ensureDirExists(bin);
-        const f_path = try std.fs.path.join(allocator, &.{ bin, "atool" });
-        defer allocator.free(f_path);
-        var f = try std.Io.Dir.createFileAbsolute(path.currentIo(), f_path, .{});
-        defer f.close(path.currentIo());
-        try f.writeStreamingAll(path.currentIo(), "a");
-    }
-    try writeProjectionForTestPackage(allocator, pkg_a_path);
-
-    // pkg-b: new in gen2, owns bin/btool
-    const pkg_b_hash = "bbbb000000000000000000000000000000000000000000000000000000000000";
-    const pkg_b_path = try std.fs.path.join(allocator, &.{ store_root, pkg_b_hash ++ "-pkg-b-1.0" });
-    defer allocator.free(pkg_b_path);
-    {
-        const bin = try std.fs.path.join(allocator, &.{ pkg_b_path, "bin" });
-        defer allocator.free(bin);
-        try path.ensureDirExists(bin);
-        const f_path = try std.fs.path.join(allocator, &.{ bin, "btool" });
-        defer allocator.free(f_path);
-        var f = try std.Io.Dir.createFileAbsolute(path.currentIo(), f_path, .{});
-        defer f.close(path.currentIo());
-        try f.writeStreamingAll(path.currentIo(), "b");
-    }
-    try writeProjectionForTestPackage(allocator, pkg_b_path);
-
-    // Build gen1 with only pkg-a
-    const gen1_packages = [_]generation.PackageEntry{
-        testPackageEntry("pkg-a", pkg_a_path),
+    const IndexRow = struct { []const u8, u32 };
+    const Tamper = union(enum) {
+        nothing,
+        /// Replace the parent's realization index with these rows.
+        index: []const IndexRow,
+        index_missing,
+        index_malformed,
+        /// Replace the parent's `bin/btool`.
+        entry_missing,
+        entry_is_file,
+        entry_target: []const u8,
     };
-    const gen1 = try createGeneration(&test_env.ctx, profile_dir, store_root, &gen1_packages, null);
-    try std.testing.expectEqual(@as(u32, 1), gen1);
-
-    // Corrupt gen1's realization: overwrite it so bin/btool is attributed to
-    // pkg-a's index (0) instead of not existing — simulating the real-world bug.
-    const gen1_path = try std.fs.path.join(allocator, &.{ profile_dir, "gen-1" });
-    defer allocator.free(gen1_path);
-    {
-        var corrupt = generation.RealizationData.init(allocator);
-        defer corrupt.deinit();
-        try corrupt.addEntry("bin/atool", 0); // correct
-        try corrupt.addEntry("bin/btool", 0); // misattributed: belongs to pkg-b but tagged as pkg-a
-        try corrupt.canonicalize();
-        const encoded = try corrupt.encode(allocator);
-        defer allocator.free(encoded);
-        const rlz_path = try std.fs.path.join(allocator, &.{ gen1_path, "realization.v1" });
-        defer allocator.free(rlz_path);
-        var rlz_file = try std.Io.Dir.createFileAbsolute(path.currentIo(), rlz_path, .{});
-        defer rlz_file.close(path.currentIo());
-        try rlz_file.writeStreamingAll(path.currentIo(), encoded);
-    }
-
-    // Build gen2: retain pkg-a, add pkg-b. Without the fix this would false-conflict
-    // on bin/btool (retained under pkg-a's index vs new pkg-b claiming it).
-    const gen2_packages = [_]generation.PackageEntry{
-        testPackageEntry("pkg-a", pkg_a_path),
-        testPackageEntry("pkg-b", pkg_b_path),
+    const cases = [_]struct {
+        parent: []const generation.PackageEntry,
+        tamper: Tamper,
+        next: []const generation.PackageEntry,
+    }{
+        .{ .parent = &.{ a, b }, .tamper = .nothing, .next = &.{ b, a } },
+        .{ .parent = &.{a}, .tamper = .{ .index = &.{ .{ "bin/atool", 0 }, .{ "bin/btool", 0 } } }, .next = &.{ a, b } },
+        .{ .parent = &.{ a, b }, .tamper = .{ .index = &.{ .{ "bin/atool", 0 }, .{ "bin/btool", 0 } } }, .next = &.{ a, b } },
+        .{ .parent = &.{ a, b }, .tamper = .{ .index = &.{.{ "bin/atool", 0 }} }, .next = &.{ a, b } },
+        .{ .parent = &.{ a, b }, .tamper = .{ .index = &.{ .{ "bin/atool", 0 }, .{ "bin/btool", 9 } } }, .next = &.{ a, b } },
+        .{ .parent = &.{ a, b }, .tamper = .{ .index = &.{ .{ "bin/atool", 0 }, .{ "bin/btool", 0 } } }, .next = &.{a} },
+        .{ .parent = &.{ a, b }, .tamper = .index_missing, .next = &.{ a, b } },
+        .{ .parent = &.{ a, b }, .tamper = .index_malformed, .next = &.{ a, b } },
+        .{ .parent = &.{ a, b }, .tamper = .entry_missing, .next = &.{ a, b } },
+        .{ .parent = &.{ a, b }, .tamper = .entry_is_file, .next = &.{ a, b } },
+        .{ .parent = &.{ a, b }, .tamper = .{ .entry_target = "/mere/store/other/bin/btool" }, .next = &.{ a, b } },
     };
-    const gen2 = try createGeneration(&test_env.ctx, profile_dir, store_root, &gen2_packages, gen1);
-    try std.testing.expectEqual(@as(u32, 2), gen2);
 
-    // Verify gen2 realization has bin/btool attributed to pkg-b (index 1 in sorted order)
-    const gen2_path = try std.fs.path.join(allocator, &.{ profile_dir, "gen-2" });
-    defer allocator.free(gen2_path);
-    const gen2_realization = try generation.readRealization(allocator, gen2_path);
-    defer @constCast(&gen2_realization).deinit();
+    var failed: usize = 0;
+    for (cases, 0..) |case, i| {
+        const fresh_dir = try arena.print("{s}/profiles/fresh-{d}", .{ test_env.path, i });
+        try path.ensureDirExists(fresh_dir);
+        const fresh = try createGeneration(ctx, fresh_dir, store_root, case.next, null);
+        const expected = try describeGeneration(arena, try generation.getGenerationPath(arena, fresh_dir, fresh));
 
-    var btool_owner: ?u32 = null;
-    for (gen2_realization.entries.items) |entry| {
-        if (std.mem.eql(u8, entry.path, "bin/btool")) {
-            btool_owner = entry.owner_package_index;
-            break;
+        const profile_dir = try arena.print("{s}/profiles/child-{d}", .{ test_env.path, i });
+        try path.ensureDirExists(profile_dir);
+        const parent = try createGeneration(ctx, profile_dir, store_root, case.parent, null);
+        const parent_path = try generation.getGenerationPath(arena, profile_dir, parent);
+        var parent_dir = try path.openExistingDir(parent_path);
+        defer parent_dir.close(io);
+        switch (case.tamper) {
+            .nothing => {},
+            .index => |rows| {
+                var index = generation.RealizationData.init(arena);
+                for (rows) |row| try index.addEntry(row[0], row[1]);
+                try index.canonicalize();
+                try parent_dir.deleteFile(io, generation.REALIZATION_FILENAME);
+                try parent_dir.writeFile(io, .{ .sub_path = generation.REALIZATION_FILENAME, .data = try index.encode(arena) });
+            },
+            .index_missing => try parent_dir.deleteFile(io, generation.REALIZATION_FILENAME),
+            .index_malformed => {
+                try parent_dir.deleteFile(io, generation.REALIZATION_FILENAME);
+                try parent_dir.writeFile(io, .{ .sub_path = generation.REALIZATION_FILENAME, .data = "not an index" });
+            },
+            .entry_missing => try parent_dir.deleteFile(io, "bin/btool"),
+            .entry_is_file => {
+                try parent_dir.deleteFile(io, "bin/btool");
+                try parent_dir.writeFile(io, .{ .sub_path = "bin/btool", .data = "not a link" });
+            },
+            .entry_target => |target| {
+                try parent_dir.deleteFile(io, "bin/btool");
+                try parent_dir.symLink(io, target, "bin/btool", .{});
+            },
+        }
+
+        const child = createGeneration(ctx, profile_dir, store_root, case.next, parent) catch |err| {
+            std.debug.print("case {d} ({s}): {s}\n", .{ i, @tagName(case.tamper), @errorName(err) });
+            ctx.resetDiagnostics();
+            failed += 1;
+            continue;
+        };
+        const actual = try describeGeneration(arena, try generation.getGenerationPath(arena, profile_dir, child));
+        if (!std.mem.eql(u8, expected, actual)) {
+            std.debug.print("case {d} ({s}) expected:\n{s}\nactual:\n{s}\n", .{ i, @tagName(case.tamper), expected, actual });
+            failed += 1;
         }
     }
-    // pkg-a sorts before pkg-b, so pkg-b is at index 1
-    try std.testing.expectEqual(@as(?u32, 1), btool_owner);
+    try std.testing.expectEqual(@as(usize, 0), failed);
+}
+
+test "createGeneration does not depend on the generations in between" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ctx = &test_env.ctx;
+
+    const store_root = try std.fs.path.join(arena, &.{ test_env.path, "mere", "store" });
+    const a = try writeTestPackage(arena, store_root, "aaa", test_content_hash, &.{
+        .{ .path = "share/common/a" },
+        .{ .path = "lib/liba.so.1" },
+        .{ .path = "lib/liba.so", .link = "liba.so.1" },
+    });
+    const b = try writeTestPackage(arena, store_root, "bbb", test_content_hash_b, &.{
+        .{ .path = "share/common/b" },
+        .{ .path = "bin/tool" },
+    });
+    const c = try writeTestPackage(arena, store_root, "bbb", "c0c0c00000000000000000000000000000000000000000000000000000000000", &.{
+        .{ .path = "share/common/b" },
+        .{ .path = "bin/new-tool" },
+    });
+
+    const profile_dir = try std.fs.path.join(arena, &.{ test_env.path, "profiles", "dev" });
+    try path.ensureDirExists(profile_dir);
+    const selections = [_][]const generation.PackageEntry{ &.{ a, b }, &.{ c, a }, &.{}, &.{ b, a }, &.{c}, &.{ b, a } };
+    var parent: ?u32 = null;
+    for (selections, 0..) |selection, i| {
+        parent = try createGeneration(ctx, profile_dir, store_root, selection, parent);
+        const fresh_dir = try arena.print("{s}/profiles/fresh-{d}", .{ test_env.path, i });
+        try path.ensureDirExists(fresh_dir);
+        const fresh = try createGeneration(ctx, fresh_dir, store_root, selection, null);
+        try std.testing.expectEqualStrings(
+            try describeGeneration(arena, try generation.getGenerationPath(arena, fresh_dir, fresh)),
+            try describeGeneration(arena, try generation.getGenerationPath(arena, profile_dir, parent.?)),
+        );
+    }
 }
 
 test "generation realizers use contributor inputs and block publication on failure" {

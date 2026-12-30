@@ -186,32 +186,31 @@ pub fn validateStorePayload(
 }
 
 pub fn validateProfileSymlink(
+    allocator: std.mem.Allocator,
     symlink_dest: []const u8,
     symlink_target: []const u8,
     profile_root: []const u8,
     store_root: []const u8,
 ) PathSafetyError!void {
-    const alloc = std.heap.page_allocator;
-
-    const normalized_dest = std.fs.path.resolve(alloc, &[_][]const u8{symlink_dest}) catch {
+    const normalized_dest = std.fs.path.resolve(allocator, &[_][]const u8{symlink_dest}) catch {
         return PathSafetyError.OutOfMemory;
     };
-    defer alloc.free(normalized_dest);
+    defer allocator.free(normalized_dest);
 
-    const normalized_target = std.fs.path.resolve(alloc, &[_][]const u8{symlink_target}) catch {
+    const normalized_target = std.fs.path.resolve(allocator, &[_][]const u8{symlink_target}) catch {
         return PathSafetyError.OutOfMemory;
     };
-    defer alloc.free(normalized_target);
+    defer allocator.free(normalized_target);
 
-    const normalized_profile_root = std.fs.path.resolve(alloc, &[_][]const u8{profile_root}) catch {
+    const normalized_profile_root = std.fs.path.resolve(allocator, &[_][]const u8{profile_root}) catch {
         return PathSafetyError.OutOfMemory;
     };
-    defer alloc.free(normalized_profile_root);
+    defer allocator.free(normalized_profile_root);
 
-    const normalized_store_root = std.fs.path.resolve(alloc, &[_][]const u8{store_root}) catch {
+    const normalized_store_root = std.fs.path.resolve(allocator, &[_][]const u8{store_root}) catch {
         return PathSafetyError.OutOfMemory;
     };
-    defer alloc.free(normalized_store_root);
+    defer allocator.free(normalized_store_root);
 
     if (!isWithinBoundary(normalized_dest, normalized_profile_root)) {
         return PathSafetyError.EscapesBoundary;
@@ -377,6 +376,7 @@ test "resolveWithinBoundary detects loops" {
 
 test "validateProfileSymlink rejects destination outside profile" {
     const result = validateProfileSymlink(
+        std.testing.allocator,
         "/etc/passwd", // outside profile
         "/mere/store/pkg/file",
         "/mere/profiles/system/gen-1",
@@ -387,6 +387,7 @@ test "validateProfileSymlink rejects destination outside profile" {
 
 test "validateProfileSymlink rejects target outside store" {
     const result = validateProfileSymlink(
+        std.testing.allocator,
         "/mere/profiles/system/gen-1/bin/foo",
         "/etc/evil", // outside store
         "/mere/profiles/system/gen-1",
@@ -397,6 +398,7 @@ test "validateProfileSymlink rejects target outside store" {
 
 test "validateProfileSymlink accepts valid symlink" {
     try validateProfileSymlink(
+        std.testing.allocator,
         "/mere/profiles/system/gen-1/bin/foo",
         "/mere/store/abc123-pkg-1.0/bin/foo",
         "/mere/profiles/system/gen-1",
@@ -406,6 +408,7 @@ test "validateProfileSymlink accepts valid symlink" {
 
 test "validateProfileSymlink rejects normalized destination escape" {
     const result = validateProfileSymlink(
+        std.testing.allocator,
         "/mere/profiles/system/gen-1/../outside/bin/foo",
         "/mere/store/abc123-pkg-1.0/bin/foo",
         "/mere/profiles/system/gen-1",
@@ -416,6 +419,7 @@ test "validateProfileSymlink rejects normalized destination escape" {
 
 test "validateProfileSymlink rejects normalized target escape" {
     const result = validateProfileSymlink(
+        std.testing.allocator,
         "/mere/profiles/system/gen-1/bin/foo",
         "/mere/store/../etc/evil",
         "/mere/profiles/system/gen-1",
