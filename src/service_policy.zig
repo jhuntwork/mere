@@ -235,7 +235,7 @@ fn fixturePackage(
         try service.command.append(ctx.allocator, try ctx.allocator.dupe(u8, "/bin/true"));
         try data.services.append(ctx.allocator, service);
     }
-    try meta.writeFile(ctx.allocator, dir, &data);
+    try meta.writeFile(ctx, dir, &data);
     return .{
         .name = package_name,
         .version = "1",

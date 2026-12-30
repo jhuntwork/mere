@@ -76,6 +76,24 @@ pub const Packager = struct {
 
     const Self = @This();
 
+    /// Fail with `fallback` because of `err`, or with OutOfMemory if that is
+    /// what it was: with the record a lower layer left for it, or a new one
+    /// that names it.
+    fn failFrom(self: *Self, err: anyerror, subject: []const u8, comptime details: []const u8, fallback: PackagingError) PackagingError {
+        const failure = if (err == error.OutOfMemory) PackagingError.OutOfMemory else fallback;
+        if (self.ctx.diagnostic_context) |record| {
+            if (record.err != null and record.explains(err)) return self.ctx.remap(err, failure);
+        }
+        return self.ctx.failFmt(failure, subject, details ++ " ({s})", .{@errorName(err)});
+    }
+
+    /// Fail because hashing `dir` failed, naming the file and what could not
+    /// be done with it.
+    fn hashFailure(self: *Self, err: anyerror, diag: *const hash.HashDiag, dir: []const u8) PackagingError {
+        if (err == error.OutOfMemory) return self.ctx.fail(PackagingError.OutOfMemory, dir, "failed to compute content hash");
+        return self.ctx.failFmt(PackagingError.CreationFailed, diag.path orelse dir, "failed to compute content hash: {s} ({s})", .{ diag.action orelse "read", @errorName(diag.os_error orelse err) });
+    }
+
     fn fail(self: *Self, subject: []const u8, details: []const u8, err: PackagingError) PackagingError {
         return self.ctx.fail(err, subject, details);
     }
@@ -110,13 +128,16 @@ pub const Packager = struct {
 
         // Deduplicate before hashing so the manifest content_hash matches
         // what import will compute after extracting the archive.
-        const deduplication = archive.deduplicate(self.ctx, config.staging_dir) catch {
-            return self.fail(config.staging_dir, "failed to deduplicate staging directory", PackagingError.CreationFailed);
+        const deduplication = archive.deduplicate(self.ctx, config.staging_dir) catch |err| {
+            return self.failFrom(err, config.staging_dir, "failed to deduplicate staging directory", PackagingError.CreationFailed);
         };
 
-        var content_hash = hash.calculateStoreContentHash(self.ctx.allocator, config.staging_dir, null) catch {
-            return self.fail(config.staging_dir, "failed to compute content hash", PackagingError.CreationFailed);
+        var hash_diag: hash.HashDiag = .{};
+        defer hash_diag.deinit(self.ctx.allocator);
+        var content_hash = hash.calculateStoreContentHash(self.ctx.allocator, config.staging_dir, &hash_diag) catch |err| {
+            return self.hashFailure(err, &hash_diag, config.staging_dir);
         };
+        errdefer self.ctx.allocator.free(content_hash);
 
         var pkg = package.Package.init(self.ctx);
         defer pkg.deinit();
@@ -126,11 +147,9 @@ pub const Packager = struct {
         // of arch-independence.
         const initial_arch = config.recipe.arch orelse @tagName(builtin.target.cpu.arch);
         pkg.arch = self.ctx.allocator.dupe(u8, initial_arch) catch |err| {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(initial_arch, "failed to copy architecture", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
+            return self.failFrom(err, initial_arch, "failed to copy architecture", PackagingError.CreationFailed);
         };
         pkg.scanDirectory(config.staging_dir) catch |err| {
-            self.ctx.allocator.free(content_hash);
             const failure: PackagingError = if (err == error.OutOfMemory) error.OutOfMemory else error.CreationFailed;
             return self.ctx.remapOrFail(err, failure, config.staging_dir, "failed to scan staging directory");
         };
@@ -138,31 +157,28 @@ pub const Packager = struct {
         // Apply explicit artifact arch override if set. Otherwise pkg.arch
         // already holds recipe.arch (or host arch) from the initial assignment.
         if (config.artifact.arch) |override| {
-            if (pkg.arch) |old| self.ctx.allocator.free(old);
-            pkg.arch = self.ctx.allocator.dupe(u8, override) catch |err| {
-                self.ctx.allocator.free(content_hash);
-                return self.fail(override, "failed to copy architecture override", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
+            const arch = self.ctx.allocator.dupe(u8, override) catch |err| {
+                return self.failFrom(err, override, "failed to copy architecture override", PackagingError.CreationFailed);
             };
+            if (pkg.arch) |old| self.ctx.allocator.free(old);
+            pkg.arch = arch;
         }
 
         if (pkg.content_hash.len == 0) {
             pkg.content_hash = self.ctx.allocator.dupe(u8, content_hash) catch |err| {
-                self.ctx.allocator.free(content_hash);
-                return self.fail(config.staging_dir, "failed to copy content hash", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
+                return self.failFrom(err, config.staging_dir, "failed to copy content hash", PackagingError.CreationFailed);
             };
         }
 
         const pkg_name = if (config.artifact.name.len > 0) config.artifact.name else config.recipe.name;
         if (pkg.name == null) {
             pkg.name = self.ctx.allocator.dupe(u8, pkg_name) catch |err| {
-                self.ctx.allocator.free(content_hash);
-                return self.fail(pkg_name, "failed to copy package name", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
+                return self.failFrom(err, pkg_name, "failed to copy package name", PackagingError.CreationFailed);
             };
         }
         if (pkg.version == null) {
             pkg.version = self.ctx.allocator.dupe(u8, config.recipe.version) catch |err| {
-                self.ctx.allocator.free(content_hash);
-                return self.fail(config.recipe.version, "failed to copy package version", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
+                return self.failFrom(err, config.recipe.version, "failed to copy package version", PackagingError.CreationFailed);
             };
         }
         if (pkg.release == null) {
@@ -170,19 +186,16 @@ pub const Packager = struct {
         }
 
         const mere_dir = self.ctx.allocator.print("{s}/{s}", .{ config.staging_dir, manifest.META_DIR }) catch |err| {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(config.staging_dir, "failed to build .mere directory path", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
+            return self.failFrom(err, config.staging_dir, "failed to build .mere directory path", PackagingError.CreationFailed);
         };
         defer self.ctx.allocator.free(mere_dir);
-        path_mod.ensureDirExists(mere_dir) catch {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(mere_dir, "failed to create .mere directory", PackagingError.FileSystem);
+        path_mod.ensureDirExists(mere_dir) catch |err| {
+            return self.failFrom(err, mere_dir, "failed to create .mere directory", PackagingError.FileSystem);
         };
 
         var content_hash_bytes: [32]u8 = undefined;
-        _ = std.fmt.hexToBytes(&content_hash_bytes, content_hash) catch {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(content_hash, "invalid content hash hex", PackagingError.InvalidInput);
+        _ = std.fmt.hexToBytes(&content_hash_bytes, content_hash) catch |err| {
+            return self.failFrom(err, content_hash, "invalid content hash hex", PackagingError.InvalidInput);
         };
 
         var pkg_manifest = manifest.PackageManifestV1{
@@ -196,35 +209,29 @@ pub const Packager = struct {
         };
 
         const manifest_data = pkg_manifest.encode(self.ctx.allocator) catch |err| {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(mere_dir, "failed to encode manifest", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
+            return self.failFrom(err, mere_dir, "failed to encode manifest", PackagingError.CreationFailed);
         };
         defer self.ctx.allocator.free(manifest_data);
 
         const manifest_path = self.ctx.allocator.print("{s}/{s}", .{ config.staging_dir, manifest.MANIFEST_FILENAME }) catch |err| {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(config.staging_dir, "failed to build manifest path", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
+            return self.failFrom(err, config.staging_dir, "failed to build manifest path", PackagingError.CreationFailed);
         };
         defer self.ctx.allocator.free(manifest_path);
 
-        var manifest_file = std.Io.Dir.createFileAbsolute(io, manifest_path, .{}) catch {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(manifest_path, "failed to create manifest file", PackagingError.FileSystem);
+        var manifest_file = std.Io.Dir.createFileAbsolute(io, manifest_path, .{}) catch |err| {
+            return self.failFrom(err, manifest_path, "failed to create manifest file", PackagingError.FileSystem);
         };
         defer manifest_file.close(io);
-        manifest_file.writeStreamingAll(io, manifest_data) catch {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(manifest_path, "failed to write manifest", PackagingError.FileSystem);
+        manifest_file.writeStreamingAll(io, manifest_data) catch |err| {
+            return self.failFrom(err, manifest_path, "failed to write manifest", PackagingError.FileSystem);
         };
 
         const secret_key_path = self.ctx.signing_key_path orelse blk: {
             if (self.ctx.home_dir) |home| {
                 break :blk self.ctx.allocator.print("{s}/.mere/keys/mere.key", .{home}) catch |err| {
-                    self.ctx.allocator.free(content_hash);
-                    return self.fail(home, "failed to build default signing key path", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
+                    return self.failFrom(err, home, "failed to build default signing key path", PackagingError.CreationFailed);
                 };
             } else {
-                self.ctx.allocator.free(content_hash);
                 return self.fail("signing_key_path", "no home_dir configured", PackagingError.SigningFailed);
             }
         };
@@ -232,42 +239,35 @@ pub const Packager = struct {
         defer if (owns_key_path) self.ctx.allocator.free(secret_key_path);
 
         const secret_key = sign.SecretKey.loadFromFile(self.ctx, secret_key_path) catch |err| {
-            self.ctx.allocator.free(content_hash);
             return self.ctx.remapOrFail(err, PackagingError.SigningFailed, secret_key_path, "failed to load secret key");
         };
 
-        const signature = sign.signBytes(secret_key.key[0..], manifest_data) catch {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(secret_key_path, "failed to sign manifest", PackagingError.SigningFailed);
+        const signature = sign.signBytes(secret_key.key[0..], manifest_data) catch |err| {
+            return self.failFrom(err, secret_key_path, "failed to sign manifest", PackagingError.SigningFailed);
         };
 
         const manifest_sig_path = self.ctx.allocator.print("{s}/{s}", .{ config.staging_dir, manifest.MANIFEST_SIG_FILENAME }) catch |err| {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(config.staging_dir, "failed to build manifest signature path", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
+            return self.failFrom(err, config.staging_dir, "failed to build manifest signature path", PackagingError.CreationFailed);
         };
         defer self.ctx.allocator.free(manifest_sig_path);
 
         var sig_file = std.Io.Dir.createFileAbsolute(io, manifest_sig_path, .{}) catch |err| {
-            self.ctx.allocator.free(content_hash);
             return self.ctx.failFmt(PackagingError.FileSystem, manifest_sig_path, "failed to create the manifest signature ({s})", .{@errorName(err)});
         };
         defer sig_file.close(io);
         sig_file.writeStreamingAll(io, &signature) catch |err| {
-            self.ctx.allocator.free(content_hash);
             return self.ctx.failFmt(PackagingError.FileSystem, manifest_sig_path, "failed to write the manifest signature ({s})", .{@errorName(err)});
         };
 
         var pkg_meta = meta.Data.init(self.ctx.allocator);
         defer pkg_meta.deinit();
 
-        pkg_meta.populateFromPackage(pkg) catch {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(config.staging_dir, "failed to populate meta from package", PackagingError.CreationFailed);
+        pkg_meta.populateFromPackage(pkg) catch |err| {
+            return self.failFrom(err, config.staging_dir, "failed to populate meta from package", PackagingError.CreationFailed);
         };
         for (config.injected_dependencies) |dep| {
-            pkg_meta.addDependencyWithConstraint(dep.dep_type, dep.value, dep.version_constraint) catch {
-                self.ctx.allocator.free(content_hash);
-                return self.fail(config.staging_dir, "failed to inject package dependency metadata", PackagingError.CreationFailed);
+            pkg_meta.addDependencyWithConstraint(dep.dep_type, dep.value, dep.version_constraint) catch |err| {
+                return self.failFrom(err, config.staging_dir, "failed to inject package dependency metadata", PackagingError.CreationFailed);
             };
         }
 
@@ -284,15 +284,10 @@ pub const Packager = struct {
             for (config.recipe.sources.items) |src| {
                 if (src.url.len > 0) {
                     const expanded = recipe.interpolate(source_allocator, self.ctx, src.url, config.recipe, vars_ptr) catch |err| {
-                        self.ctx.allocator.free(content_hash);
-                        return switch (err) {
-                            error.OutOfMemory => self.fail(config.staging_dir, "failed to expand source URL", PackagingError.OutOfMemory),
-                            else => self.fail(config.staging_dir, "failed to expand source URL", PackagingError.InvalidInput),
-                        };
+                        return self.failFrom(err, src.url, "failed to expand source URL", PackagingError.InvalidInput);
                     };
-                    source_urls.append(self.ctx.allocator, expanded) catch {
-                        self.ctx.allocator.free(content_hash);
-                        return self.fail(config.staging_dir, "failed to collect source URLs", PackagingError.OutOfMemory);
+                    source_urls.append(self.ctx.allocator, expanded) catch |err| {
+                        return self.failFrom(err, config.staging_dir, "failed to collect source URLs", PackagingError.OutOfMemory);
                     };
                 }
             }
@@ -301,52 +296,47 @@ pub const Packager = struct {
                 config.recipe.url,
                 config.recipe.licenses.items,
                 source_urls.items,
-            ) catch {
-                self.ctx.allocator.free(content_hash);
-                return self.fail(config.staging_dir, "failed to populate recipe metadata", PackagingError.CreationFailed);
+            ) catch |err| {
+                return self.failFrom(err, config.staging_dir, "failed to populate recipe metadata", PackagingError.CreationFailed);
             };
         }
 
         if (config.artifact.services.items.len > 0) {
             for (config.artifact.services.items) |service| {
-                pkg_meta.addService(service) catch {
-                    self.ctx.allocator.free(content_hash);
-                    return self.fail(config.staging_dir, "failed to populate service metadata", PackagingError.CreationFailed);
+                pkg_meta.addService(service) catch |err| {
+                    return self.failFrom(err, config.staging_dir, "failed to populate service metadata", PackagingError.CreationFailed);
                 };
             }
         }
         for (config.artifact.realizers.items) |realizer| {
-            pkg_meta.addRealizer(realizer) catch {
-                self.ctx.allocator.free(content_hash);
-                return self.fail(config.staging_dir, "failed to populate realizer metadata", PackagingError.CreationFailed);
+            pkg_meta.addRealizer(realizer) catch |err| {
+                return self.failFrom(err, config.staging_dir, "failed to populate realizer metadata", PackagingError.CreationFailed);
             };
         }
 
-        meta.writeFile(self.ctx.allocator, config.staging_dir, &pkg_meta) catch {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(config.staging_dir, "failed to write meta.kdl", PackagingError.FileSystem);
+        meta.writeFile(self.ctx, config.staging_dir, &pkg_meta) catch |err| {
+            return self.failFrom(err, config.staging_dir, "failed to write meta.kdl", PackagingError.FileSystem);
         };
 
         // meta.kdl is part of the v4 store identity. Manifest v5 selects that
         // identity while retaining the domain-separated signature envelope.
+        const final_content_hash = hash.calculateStoreContentHashV4(self.ctx.allocator, config.staging_dir, &hash_diag) catch |err| {
+            return self.hashFailure(err, &hash_diag, config.staging_dir);
+        };
         self.ctx.allocator.free(content_hash);
-        content_hash = hash.calculateStoreContentHashV4(self.ctx.allocator, config.staging_dir, null) catch {
-            return self.fail(config.staging_dir, "failed to compute v4 content hash", PackagingError.CreationFailed);
+        content_hash = final_content_hash;
+        const pkg_content_hash = self.ctx.allocator.dupe(u8, content_hash) catch |err| {
+            return self.failFrom(err, config.staging_dir, "failed to copy content hash", PackagingError.CreationFailed);
         };
         if (pkg.content_hash.len > 0) self.ctx.allocator.free(pkg.content_hash);
-        pkg.content_hash = self.ctx.allocator.dupe(u8, content_hash) catch |err| {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(config.staging_dir, "failed to copy content hash", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
-        };
+        pkg.content_hash = pkg_content_hash;
 
         var final_content_hash_bytes: [32]u8 = undefined;
-        _ = std.fmt.hexToBytes(&final_content_hash_bytes, content_hash) catch {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(content_hash, "invalid content hash hex", PackagingError.InvalidInput);
+        _ = std.fmt.hexToBytes(&final_content_hash_bytes, content_hash) catch |err| {
+            return self.failFrom(err, content_hash, "invalid content hash hex", PackagingError.InvalidInput);
         };
         pkg_manifest.content_hash = final_content_hash_bytes;
         manifest.writeManifestV5(self.ctx, config.staging_dir, &pkg_manifest, &secret_key.key) catch |err| {
-            self.ctx.allocator.free(content_hash);
             return self.ctx.remapOrFail(err, switch (err) {
                 error.OutOfMemory => PackagingError.OutOfMemory,
                 error.SigningFailed => PackagingError.SigningFailed,
@@ -354,9 +344,9 @@ pub const Packager = struct {
             }, config.staging_dir, "failed to write final manifest");
         };
 
-        var projection = projection_index.deriveFromPayload(self.ctx.allocator, config.staging_dir) catch |err| {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(
+        var projection = projection_index.deriveFromPayload(self.ctx, config.staging_dir) catch |err| {
+            return self.failFrom(
+                err,
                 config.staging_dir,
                 "failed to derive projection.v1",
                 switch (err) {
@@ -369,9 +359,9 @@ pub const Packager = struct {
         };
         defer projection.deinit();
 
-        projection_index.writeFile(self.ctx.allocator, config.staging_dir, &projection) catch |err| {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(
+        projection_index.writeFile(self.ctx, config.staging_dir, &projection) catch |err| {
+            return self.failFrom(
+                err,
                 config.staging_dir,
                 "failed to write projection.v1",
                 switch (err) {
@@ -383,9 +373,9 @@ pub const Packager = struct {
             );
         };
 
-        projection_index.validateAgainstPayload(self.ctx.allocator, config.staging_dir, &projection) catch |err| {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(
+        projection_index.validateAgainstPayload(self.ctx, config.staging_dir, &projection) catch |err| {
+            return self.failFrom(
+                err,
                 config.staging_dir,
                 "projection.v1 does not match staged payload",
                 switch (err) {
@@ -404,53 +394,44 @@ pub const Packager = struct {
             pkg.release orelse 1,
             pkg.arch orelse "any",
         }) catch |err| {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(config.output_dir, "failed to build temporary archive path", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
+            return self.failFrom(err, config.output_dir, "failed to build temporary archive path", PackagingError.CreationFailed);
         };
         defer self.ctx.allocator.free(archive_temp);
 
-        archive.createPackageArchive(self.ctx, config.staging_dir, archive_temp) catch {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(config.staging_dir, "failed to create package artifact", PackagingError.CreationFailed);
+        archive.createPackageArchive(self.ctx, config.staging_dir, archive_temp) catch |err| {
+            return self.failFrom(err, config.staging_dir, "failed to create package artifact", PackagingError.CreationFailed);
         };
 
-        const archive_hash = hash.calculateFileHash(self.ctx, archive_temp) catch {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(archive_temp, "failed to compute archive hash", PackagingError.CreationFailed);
+        const archive_hash = hash.calculateFileHash(self.ctx, archive_temp) catch |err| {
+            return self.failFrom(err, archive_temp, "failed to compute archive hash", PackagingError.CreationFailed);
         };
         errdefer self.ctx.allocator.free(archive_hash);
 
         pkg.archive_hash = self.ctx.allocator.dupe(u8, archive_hash) catch |err| {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(archive_hash, "failed to copy archive hash", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
+            return self.failFrom(err, archive_hash, "failed to copy archive hash", PackagingError.CreationFailed);
         };
 
-        const archive_file_name = pkg.canonicalArchiveName() catch {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(pkg_name, "failed to build archive filename", PackagingError.InvalidInput);
+        const archive_file_name = pkg.canonicalArchiveName() catch |err| {
+            return self.failFrom(err, pkg_name, "failed to build archive filename", PackagingError.InvalidInput);
         };
         defer self.ctx.allocator.free(archive_file_name);
 
         const archive_final = self.ctx.allocator.print("{s}/{s}", .{ config.output_dir, archive_file_name }) catch |err| {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(config.output_dir, "failed to build output archive path", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
+            return self.failFrom(err, config.output_dir, "failed to build output archive path", PackagingError.CreationFailed);
         };
         errdefer self.ctx.allocator.free(archive_final);
 
-        std.Io.Dir.renameAbsolute(archive_temp, archive_final, io) catch {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(archive_final, "failed to finalize package archive path", PackagingError.FileSystem);
+        std.Io.Dir.renameAbsolute(archive_temp, archive_final, io) catch |err| {
+            return self.failFrom(err, archive_final, "failed to finalize package archive path", PackagingError.FileSystem);
         };
 
         const result_package_name = self.ctx.allocator.dupe(u8, pkg_name) catch |err| {
-            self.ctx.allocator.free(content_hash);
-            return self.fail(pkg_name, "failed to copy package name", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
+            return self.failFrom(err, pkg_name, "failed to copy package name", PackagingError.CreationFailed);
         };
         errdefer self.ctx.allocator.free(result_package_name);
 
         const result_signature = self.ctx.allocator.dupe(u8, &signature) catch |err| {
-            self.ctx.allocator.free(content_hash);
-            return self.fail("manifest signature", "failed to copy package signature", if (err == error.OutOfMemory) PackagingError.OutOfMemory else PackagingError.CreationFailed);
+            return self.failFrom(err, "manifest signature", "failed to copy package signature", PackagingError.CreationFailed);
         };
         errdefer self.ctx.allocator.free(result_signature);
 
@@ -602,7 +583,7 @@ test "Packager creates package artifacts with metadata independently" {
     defer _projf.close(path_mod.currentIo());
 }
 
-test "createPackageArtifact does not double-free archive_hash when the final allocation fails" {
+test "createPackageArtifact frees everything once whichever allocation fails" {
     var test_env = try test_helpers.createTestEnv();
     defer {
         test_env.cleanup();
@@ -630,6 +611,7 @@ test "createPackageArtifact does not double-free archive_hash when the final all
 
     var test_artifact = try recipe.BuildArtifact.init(test_env.ctx.allocator);
     defer test_artifact.deinit(test_env.ctx.allocator);
+    test_artifact.arch = try test_env.ctx.allocator.dupe(u8, "any");
 
     const real_allocator = test_env.ctx.allocator;
 
@@ -646,42 +628,33 @@ test "createPackageArtifact does not double-free archive_hash when the final all
         }
     }.call;
 
-    // First pass: run to completion to learn exactly how many allocations
-    // createPackageArtifact performs on its happy path, so the fail_index
-    // below tracks the real last allocation instead of a brittle magic number.
-    const staging_dry = try makeStaging(real_allocator, test_env.path, "staging_dry");
-    defer real_allocator.free(staging_dry);
+    const staging = try makeStaging(real_allocator, test_env.path, "staging");
+    defer real_allocator.free(staging);
 
-    var counting_allocator = std.testing.FailingAllocator.init(real_allocator, .{});
-    test_env.ctx.allocator = counting_allocator.allocator();
-    var dry_result = try packager.createPackageArtifact(.{
-        .staging_dir = staging_dry,
-        .recipe = &test_recipe,
-        .artifact = &test_artifact,
-        .output_dir = test_env.path,
-    });
-    dry_result.deinit(test_env.ctx.allocator);
-    test_env.ctx.allocator = real_allocator;
-    const total_allocs = counting_allocator.alloc_index;
-
-    // Second pass: fail at the LAST allocation on the happy path (the
-    // `result_signature` dupe). Before the fix, the error branch for that
-    // dupe manually freed `archive_hash` even though an `errdefer` registered
-    // earlier for `archive_hash` was still armed, causing a double-free.
-    const staging_fail = try makeStaging(real_allocator, test_env.path, "staging_fail");
-    defer real_allocator.free(staging_fail);
-
-    var failing_allocator = std.testing.FailingAllocator.init(real_allocator, .{ .fail_index = total_allocs - 1 });
-    test_env.ctx.allocator = failing_allocator.allocator();
+    // Fail each allocation in turn until none is left to fail.
     defer test_env.ctx.allocator = real_allocator;
-
-    const result = packager.createPackageArtifact(.{
-        .staging_dir = staging_fail,
-        .recipe = &test_recipe,
-        .artifact = &test_artifact,
-        .output_dir = test_env.path,
-    });
-    try std.testing.expectError(PackagingError.OutOfMemory, result);
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        test_env.ctx.resetDiagnostics();
+        var failing = std.testing.FailingAllocator.init(real_allocator, .{ .fail_index = fail_index });
+        test_env.ctx.allocator = failing.allocator();
+        defer {
+            test_env.ctx.resetDiagnostics();
+            test_env.ctx.allocator = real_allocator;
+        }
+        var result = packager.createPackageArtifact(.{
+            .staging_dir = staging,
+            .recipe = &test_recipe,
+            .artifact = &test_artifact,
+            .output_dir = test_env.path,
+        }) catch |err| {
+            try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expectEqual(PackagingError.OutOfMemory, err);
+            continue;
+        };
+        result.deinit(test_env.ctx.allocator);
+        if (!failing.has_induced_failure) break;
+    }
 }
 
 test "Packager handles signing and metadata generation" {
@@ -1008,4 +981,35 @@ test "a package that cannot be signed says what is wrong with the key" {
         .output_dir = test_env.path,
     }));
     try errors.expectExplained(ctx, error.SigningFailed, .{ .subject = "own.key", .details = "not a Mere secret key file" });
+}
+
+test "a staging directory that cannot be written says why" {
+    var test_env = try test_helpers.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+    try test_env.tmp.dir.createDirPath(io, "staging");
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "staging/.mere", .data = "a file" });
+    const staging_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "staging" });
+    defer ctx.allocator.free(staging_dir);
+
+    var test_recipe = try recipe.Recipe.init(ctx.allocator, ctx);
+    defer test_recipe.deinit();
+    test_recipe.name = try ctx.allocator.dupe(u8, "demo");
+    test_recipe.version = try ctx.allocator.dupe(u8, "1.0");
+    test_recipe.release = 1;
+    var test_artifact = try recipe.BuildArtifact.init(ctx.allocator);
+    defer test_artifact.deinit(ctx.allocator);
+
+    var packager = Packager.init(ctx);
+    try std.testing.expectError(PackagingError.FileSystem, packager.createPackageArtifact(.{
+        .staging_dir = staging_dir,
+        .recipe = &test_recipe,
+        .artifact = &test_artifact,
+        .output_dir = test_env.path,
+    }));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "staging/.mere", .details = "NotDir" });
 }

@@ -208,6 +208,10 @@ fn collectGarbageAtPathsWithPackagePool(
     var result = GCResult.init(allocator);
     errdefer result.deinit();
 
+    // Without knowing which generation is active, neither it nor its packages
+    // are safe from what follows.
+    const current_gen = try activeSystemGeneration(ctx, profiles_dir);
+
     // Step 1: Collect reachable store paths from gc-roots
     var reachable = try collectReachable(ctx, gc_roots_dir);
     defer {
@@ -318,7 +322,7 @@ fn collectGarbageAtPathsWithPackagePool(
     }
 
     // Step 5: Prune unkept generations
-    try pruneGenerations(ctx, profiles_dir, gcroots.DEFAULT_RETENTION_COUNT, options, &result);
+    try pruneGenerations(ctx, profiles_dir, current_gen, gcroots.DEFAULT_RETENTION_COUNT, options, &result);
     try maintainNamedProfiles(ctx, profiles_dir, gcroots.DEFAULT_RETENTION_COUNT, options, &skipped_profiles, &result);
 
     return result;
@@ -523,9 +527,23 @@ fn isValidArchiveHash(archive_hash: []const u8) bool {
     return true;
 }
 
+/// The active system generation, or null when there is none.
+fn activeSystemGeneration(ctx: *mere.Context, profiles_dir: []const u8) GCError!?u32 {
+    const profile_dir = std.fs.path.join(ctx.allocator, &.{ profiles_dir, "system" }) catch {
+        return ctx.fail(GCError.OutOfMemory, profiles_dir, "out of memory building system profile path");
+    };
+    defer ctx.allocator.free(profile_dir);
+    return generation.getCurrentGeneration(ctx, profile_dir) catch |err| return ctx.remapOrFail(err, switch (err) {
+        error.OutOfMemory => GCError.OutOfMemory,
+        error.PermissionDenied => GCError.PermissionDenied,
+        else => GCError.FileSystem,
+    }, profile_dir, "failed to read the current generation");
+}
+
 fn pruneGenerations(
     ctx: *mere.Context,
     profiles_dir: []const u8,
+    current_gen: ?u32,
     retention_count: u32,
     options: GCOptions,
     result: *GCResult,
@@ -541,24 +559,22 @@ fn pruneGenerations(
     };
     defer allocator.free(store_root);
 
-    const all_gens = generation.listGenerations(allocator, store_root, system_profile_dir) catch |err| switch (err) {
+    const all_gens = generation.listGenerations(ctx, store_root, system_profile_dir) catch |err| switch (err) {
         generation.GenerationError.ProfilesNotFound => return,
         generation.GenerationError.OutOfMemory => return ctx.fail(GCError.OutOfMemory, system_profile_dir, "out of memory listing generations"),
-        generation.GenerationError.PermissionDenied => return ctx.fail(GCError.PermissionDenied, system_profile_dir, "permission denied listing generations"),
-        else => return ctx.fail(GCError.FileSystem, system_profile_dir, "failed to list generations"),
+        generation.GenerationError.PermissionDenied => return ctx.remapOrFail(err, GCError.PermissionDenied, system_profile_dir, "permission denied listing generations"),
+        else => return ctx.remapOrFail(err, GCError.FileSystem, system_profile_dir, "failed to list generations"),
     };
     defer allocator.free(all_gens);
 
     if (all_gens.len == 0) return;
 
-    const kept_gens = gcroots.getKeptGenerations(allocator, store_root, system_profile_dir, retention_count) catch |err| switch (err) {
+    const kept_gens = gcroots.getKeptGenerations(ctx, store_root, system_profile_dir, retention_count) catch |err| switch (err) {
         gcroots.GCRootsError.OutOfMemory => return ctx.fail(GCError.OutOfMemory, system_profile_dir, "out of memory determining kept generations"),
-        gcroots.GCRootsError.PermissionDenied => return ctx.fail(GCError.PermissionDenied, system_profile_dir, "permission denied reading keep markers"),
-        else => return ctx.fail(GCError.FileSystem, system_profile_dir, "failed to determine kept generations"),
+        gcroots.GCRootsError.PermissionDenied => return ctx.remapOrFail(err, GCError.PermissionDenied, system_profile_dir, "permission denied reading keep markers"),
+        else => return ctx.remapOrFail(err, GCError.FileSystem, system_profile_dir, "failed to determine kept generations"),
     };
     defer allocator.free(kept_gens);
-
-    const current_gen = try readCurrentGeneration(ctx, system_profile_dir);
 
     for (all_gens) |gen| {
         if (isKeptGeneration(gen, current_gen, kept_gens)) continue;
@@ -903,24 +919,6 @@ fn isKeptGeneration(gen: u32, current: ?u32, kept: []const u32) bool {
     return false;
 }
 
-fn readCurrentGeneration(ctx: *mere.Context, profile_dir: []const u8) GCError!?u32 {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const current_path = std.mem.print(&path_buf, "{s}/{s}", .{ profile_dir, generation.CURRENT_SYMLINK }) catch {
-        return ctx.fail(GCError.FileSystem, profile_dir, "failed to build current symlink path");
-    };
-
-    var target_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const target_len = std.Io.Dir.readLinkAbsolute(path_mod.currentIo(), current_path, &target_buf) catch |err| {
-        return switch (err) {
-            error.FileNotFound => null,
-            error.AccessDenied => ctx.fail(GCError.PermissionDenied, current_path, "permission denied reading current symlink"),
-            else => ctx.fail(GCError.FileSystem, current_path, "failed to read current symlink"),
-        };
-    };
-
-    return generation.parseGenerationNumber(target_buf[0..target_len]);
-}
-
 /// Collect all reachable store paths from GC roots.
 ///
 /// Returns a set of store paths that should be kept.
@@ -1021,10 +1019,10 @@ fn collectFromRoot(
         };
         defer allocator.free(store_root);
 
-        var manifest = generation.readManifest(allocator, store_root, root_target) catch |err| {
+        var manifest = generation.readManifest(ctx, store_root, root_target) catch |err| {
             return switch (err) {
                 error.OutOfMemory => ctx.fail(GCError.OutOfMemory, root_target, "out of memory reading generation manifest"),
-                error.PermissionDenied => ctx.fail(GCError.PermissionDenied, root_target, "permission denied reading generation manifest"),
+                error.PermissionDenied => ctx.remapOrFail(err, GCError.PermissionDenied, root_target, "permission denied reading generation manifest"),
                 error.FileSystem,
                 error.InvalidManifest,
                 error.GenerationNotFound,
@@ -1034,7 +1032,7 @@ fn collectFromRoot(
                 error.NoCurrentGeneration,
                 error.NoPreviousGeneration,
                 error.UnsafeManifest,
-                => ctx.fail(GCError.FileSystem, root_target, "failed to read generation manifest"),
+                => ctx.remapOrFail(err, GCError.FileSystem, root_target, "failed to read generation manifest"),
             };
         };
         defer manifest.deinit();
@@ -1550,6 +1548,35 @@ fn deletedEndsWith(result: GCResult, suffix: []const u8) bool {
         if (std.mem.endsWith(u8, p, suffix)) return true;
     }
     return false;
+}
+
+test "collectGarbage deletes nothing when it cannot tell which is current" {
+    var f = try NamedGcFixture.init();
+    defer f.deinit();
+    const io = path_mod.currentIo();
+    for ([_][]const u8{ "gen-1", "gen-2", "gen-3", "gen-4" }, 1..) |name, number| {
+        try f.realization("system", name, @intCast(number), name);
+    }
+    var dir = try f.profile("system");
+    defer dir.close(io);
+    // It leads to gen-1, but not by the name mere gives it.
+    try dir.symLink(io, "../system/gen-1", "current", .{});
+
+    // Another profile, so that there is something to keep.
+    try f.realization("dev", "gen-1", 1, "one");
+    var dev = try f.profile("dev");
+    defer dev.close(io);
+    try dev.symLink(io, "gen-1", "current", .{});
+    try dev.symLink(io, "current", "root", .{});
+
+    const package = try f.object("gen-1");
+    defer f.env.ctx.allocator.free(package);
+
+    try std.testing.expectError(GCError.FileSystem, f.run(false));
+    try errors.expectExplained(&f.env.ctx, GCError.FileSystem, .{ .subject = "system/current", .details = "../system/gen-1" });
+    try std.testing.expect(f.exists("system/gen-1"));
+    // Its packages are still there too.
+    try std.Io.Dir.accessAbsolute(io, package, .{});
 }
 
 test "collectGarbage prunes a named profile's generations outside its kept set" {

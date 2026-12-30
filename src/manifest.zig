@@ -250,24 +250,20 @@ pub fn readManifestFileForFormat(ctx: *Context, dir_path: []const u8, format: Fo
     defer ctx.allocator.free(manifest_path);
 
     const io = path.currentIo();
-    const file = path.openExistingFile(manifest_path) catch |err| {
-        return switch (err) {
-            error.FileNotFound => ManifestError.InvalidInput,
-            error.AccessDenied => ManifestError.PermissionDenied,
-            else => ManifestError.FileSystem,
-        };
-    };
+    const file = path.openExistingFile(manifest_path) catch |err| return ctx.failFmt(@as(ManifestError, switch (err) {
+        error.FileNotFound => ManifestError.InvalidInput,
+        error.AccessDenied => ManifestError.PermissionDenied,
+        else => ManifestError.FileSystem,
+    }), manifest_path, "failed to open the package manifest ({s})", .{@errorName(err)});
     defer file.close(io);
 
-    const stat = file.stat(io) catch |err| {
-        return switch (err) {
-            error.AccessDenied => ManifestError.PermissionDenied,
-            else => ManifestError.FileSystem,
-        };
-    };
+    const stat = file.stat(io) catch |err| return ctx.failFmt(@as(ManifestError, switch (err) {
+        error.AccessDenied => ManifestError.PermissionDenied,
+        else => ManifestError.FileSystem,
+    }), manifest_path, "failed to examine the package manifest ({s})", .{@errorName(err)});
 
     if (stat.size > 1024 * 1024) {
-        return ManifestError.InvalidInput;
+        return ctx.fail(ManifestError.InvalidInput, manifest_path, "the package manifest is too large");
     }
 
     const buffer = ctx.allocator.alloc(u8, @intCast(stat.size)) catch {
@@ -275,15 +271,13 @@ pub fn readManifestFileForFormat(ctx: *Context, dir_path: []const u8, format: Fo
     };
     errdefer ctx.allocator.free(buffer);
 
-    const bytes_read = file.readPositionalAll(io, buffer, 0) catch |err| {
-        return switch (err) {
-            error.AccessDenied => ManifestError.PermissionDenied,
-            else => ManifestError.FileSystem,
-        };
-    };
+    const bytes_read = file.readPositionalAll(io, buffer, 0) catch |err| return ctx.failFmt(@as(ManifestError, switch (err) {
+        error.AccessDenied => ManifestError.PermissionDenied,
+        else => ManifestError.FileSystem,
+    }), manifest_path, "failed to read the package manifest ({s})", .{@errorName(err)});
 
     if (bytes_read != stat.size) {
-        return ManifestError.FileSystem;
+        return ctx.fail(ManifestError.FileSystem, manifest_path, "the package manifest changed while it was read");
     }
 
     return buffer;

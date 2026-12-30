@@ -105,9 +105,9 @@ fn createBenchmarkPackage(ctx: anytype, fixture_root: []const u8, package_index:
     };
     try manifest.writeManifest(ctx, staging, &package_manifest, &secret_key.key);
 
-    var projection = try projection_index.deriveFromPayload(ctx.allocator, staging);
+    var projection = try projection_index.deriveFromPayload(ctx, staging);
     defer projection.deinit();
-    try projection_index.writeFile(ctx.allocator, staging, &projection);
+    try projection_index.writeFile(ctx, staging, &projection);
 
     const archive_path = try ctx.allocator.print("{s}/archives/{s}.mpk", .{ fixture_root, name });
     defer ctx.allocator.free(archive_path);
@@ -169,7 +169,7 @@ fn createProfileScalePackage(ctx: anytype, store_root: []const u8, index: usize,
     }
     try projection.canonicalize();
     try path.ensureDirExists(store_path);
-    try projection_index.writeFile(allocator, store_path, &projection);
+    try projection_index.writeFile(ctx, store_path, &projection);
 
     return .{
         .name = name,
@@ -291,7 +291,7 @@ test "install and activation performance baseline" {
     defer ctx.allocator.free(named_profile_dir);
     const named_root = try profile.getRootPath(ctx.allocator, named_profile_dir);
     defer ctx.allocator.free(named_root);
-    var installed_manifest = try generation.readManifest(ctx.allocator, store_root, named_root);
+    var installed_manifest = try generation.readManifest(ctx, store_root, named_root);
     defer installed_manifest.deinit();
 
     const generation_profile_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "profiles", "generation-benchmark" });

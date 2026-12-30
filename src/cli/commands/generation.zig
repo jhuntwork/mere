@@ -341,8 +341,7 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     defer ctx.allocator.free(gc_roots_dir);
 
     // Get current generation
-    const current = generation_mod.getCurrentGeneration(profile_dir) catch |err| {
-        ctx.setDiagnosticContextFmt(profile_dir, "failed to read current generation: {s}", .{@errorName(err)});
+    const current = generation_mod.getCurrentGeneration(ctx, profile_dir) catch |err| {
         return try command.errorResult(ctx, err, "failed to read current generation");
     };
 
@@ -352,7 +351,7 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     defer ctx.allocator.free(store_root);
 
     // Get all generations
-    const all_gens = generation_mod.listGenerations(ctx.allocator, store_root, profile_dir) catch |err| {
+    const all_gens = generation_mod.listGenerations(ctx, store_root, profile_dir) catch |err| {
         const msg = switch (err) {
             generation_mod.GenerationError.FileSystem => "failed to read generations directory",
             else => "failed to list generations",

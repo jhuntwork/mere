@@ -486,7 +486,7 @@ test "reconcileDinit materializes metadata and removes stale services" {
     old_service.service_type = .daemon;
     try old_service.command.append(allocator, try allocator.dupe(u8, "/bin/old"));
     try old_meta.services.append(allocator, old_service);
-    try meta.writeFile(allocator, old_pkg, &old_meta);
+    try meta.writeFile(&test_env.ctx, old_pkg, &old_meta);
 
     var new_meta = meta.Data.init(allocator);
     defer new_meta.deinit();
@@ -496,7 +496,7 @@ test "reconcileDinit materializes metadata and removes stale services" {
     new_service.essential = true;
     try new_service.up.append(allocator, try allocator.dupe(u8, "/bin/new"));
     try new_meta.services.append(allocator, new_service);
-    try meta.writeFile(allocator, new_pkg, &new_meta);
+    try meta.writeFile(&test_env.ctx, new_pkg, &new_meta);
 
     const old_hash = try allocator.dupe(u8, "old-hash");
     defer allocator.free(old_hash);
@@ -556,7 +556,7 @@ fn writeEssentialFixture(ctx: *mere.Context, arena: std.mem.Allocator, root: []c
     service.essential = essential;
     try service.command.append(ctx.allocator, try ctx.allocator.dupe(u8, "/bin/true"));
     try data.services.append(ctx.allocator, service);
-    try meta.writeFile(ctx.allocator, dir, &data);
+    try meta.writeFile(ctx, dir, &data);
     return .{ .name = name, .version = "1", .release = 1, .arch = "any", .store_path = dir, .content_hash = repeat("0", 64) };
 }
 
@@ -672,7 +672,7 @@ test "reconcileDinit writes service arguments that contain spaces as one word" {
     try service.command.append(env.ctx.allocator, try env.ctx.allocator.dupe(u8, "-c"));
     try service.command.append(env.ctx.allocator, try env.ctx.allocator.dupe(u8, "echo one && echo two"));
     try data.services.append(env.ctx.allocator, service);
-    try meta.writeFile(env.ctx.allocator, entry.store_path, &data);
+    try meta.writeFile(&env.ctx, entry.store_path, &data);
 
     try reconcileDinit(&env.ctx, &.{entry}, &.{});
 

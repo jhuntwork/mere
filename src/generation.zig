@@ -853,35 +853,45 @@ pub fn parseGenerationNumber(dir_name: []const u8) ?u32 {
     };
 }
 
-pub fn getCurrentGeneration(profile_dir: []const u8) GenerationError!?u32 {
+/// The GenerationError for a failed file operation on `subject`, recording
+/// what was being done and why it failed.
+fn readFailure(ctx: *mere.Context, err: anyerror, subject: []const u8, comptime doing: []const u8) GenerationError {
+    const failure: GenerationError = switch (err) {
+        error.OutOfMemory => return GenerationError.OutOfMemory,
+        error.AccessDenied, error.PermissionDenied => GenerationError.PermissionDenied,
+        else => GenerationError.FileSystem,
+    };
+    return ctx.failFmt(failure, subject, "failed to " ++ doing ++ " ({s})", .{@errorName(err)});
+}
+
+/// The generation `current` names, or null when there is no `current`.
+pub fn getCurrentGeneration(ctx: *mere.Context, profile_dir: []const u8) GenerationError!?u32 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const current_path = std.mem.print(&path_buf, "{s}/{s}", .{ profile_dir, CURRENT_SYMLINK }) catch |err| switch (err) {
-        error.NoSpaceLeft => return GenerationError.InvalidInput,
+        error.NoSpaceLeft => return ctx.fail(GenerationError.InvalidInput, profile_dir, "the path of the profile is too long"),
     };
 
     var target_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const target_len = std.Io.Dir.readLinkAbsolute(path_mod.currentIo(), current_path, &target_buf) catch |err| {
-        return switch (err) {
-            error.FileNotFound => null,
-            error.AccessDenied => GenerationError.PermissionDenied,
-            else => GenerationError.FileSystem,
-        };
+    const target_len = std.Io.Dir.readLinkAbsolute(path_mod.currentIo(), current_path, &target_buf) catch |err| return switch (err) {
+        error.FileNotFound => null,
+        else => readFailure(ctx, err, current_path, "read which generation is current"),
     };
-
-    return parseGenerationNumber(target_buf[0..target_len]) orelse GenerationError.InvalidInput;
+    const target = target_buf[0..target_len];
+    return parseGenerationNumber(target) orelse
+        ctx.failFmt(GenerationError.InvalidInput, current_path, "it points to \"{s}\", which is not a generation", .{target});
 }
 
+/// The complete generations of a profile, ascending. Caller frees the slice
+/// with the Context's allocator.
 pub fn listGenerations(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     store_root: []const u8,
     profile_dir: []const u8,
 ) GenerationError![]u32 {
-    var dir = std.Io.Dir.openDirAbsolute(path_mod.currentIo(), profile_dir, .{ .iterate = true }) catch |err| {
-        return switch (err) {
-            error.FileNotFound => GenerationError.ProfilesNotFound,
-            error.AccessDenied => GenerationError.PermissionDenied,
-            else => GenerationError.FileSystem,
-        };
+    const allocator = ctx.allocator;
+    var dir = std.Io.Dir.openDirAbsolute(path_mod.currentIo(), profile_dir, .{ .iterate = true }) catch |err| return switch (err) {
+        error.FileNotFound => GenerationError.ProfilesNotFound,
+        else => readFailure(ctx, err, profile_dir, "open the profile"),
     };
     defer dir.close(path_mod.currentIo());
 
@@ -890,12 +900,7 @@ pub fn listGenerations(
 
     var iter = dir.iterate();
     while (true) {
-        const entry = iter.next(path_mod.currentIo()) catch |err| {
-            return switch (err) {
-                error.AccessDenied => GenerationError.PermissionDenied,
-                else => GenerationError.FileSystem,
-            };
-        };
+        const entry = iter.next(path_mod.currentIo()) catch |err| return readFailure(ctx, err, profile_dir, "list the generations");
         if (entry == null) break;
         const e = entry.?;
 
@@ -907,12 +912,17 @@ pub fn listGenerations(
             };
             defer allocator.free(gen_path);
 
-            var manifest = readManifest(allocator, store_root, gen_path) catch |err| {
+            const prior_record = ctx.diagnostic_context;
+            var manifest = readManifest(ctx, store_root, gen_path) catch |err| {
                 switch (err) {
+                    // Not a complete generation. Leaving it out is no failure.
                     GenerationError.GenerationNotFound,
                     GenerationError.InvalidManifest,
                     GenerationError.ParseError,
-                    => continue,
+                    => {
+                        ctx.diagnostic_context = prior_record;
+                        continue;
+                    },
                     else => return err,
                 }
             };
@@ -933,16 +943,16 @@ pub fn listGenerations(
 }
 
 pub fn findPreviousGeneration(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     store_root: []const u8,
     profile_dir: []const u8,
 ) GenerationError!u32 {
-    const current = try getCurrentGeneration(profile_dir) orelse {
+    const current = try getCurrentGeneration(ctx, profile_dir) orelse {
         return GenerationError.NoCurrentGeneration;
     };
 
-    const all_gens = try listGenerations(allocator, store_root, profile_dir);
-    defer allocator.free(all_gens);
+    const all_gens = try listGenerations(ctx, store_root, profile_dir);
+    defer ctx.allocator.free(all_gens);
 
     var previous: ?u32 = null;
     for (all_gens) |gen| {
@@ -991,8 +1001,10 @@ test "listGenerations ignores generation without profile.kdl" {
     defer manifest3.deinit();
     try writeManifest(&test_env.ctx, gen3_path, &manifest3);
 
-    const gens = try listGenerations(allocator, "/unused", profile_dir);
+    test_env.ctx.recordFailure(error.GenerationNotFound, "earlier", null);
+    const gens = try listGenerations(&test_env.ctx, "/unused", profile_dir);
     defer allocator.free(gens);
+    try mere.errors.expectExplained(&test_env.ctx, error.GenerationNotFound, .{ .subject = "earlier" });
 
     try std.testing.expectEqual(@as(usize, 2), gens.len);
     try std.testing.expectEqual(@as(u32, 1), gens[0]);
@@ -1024,7 +1036,7 @@ test "listGenerations returns sorted list" {
         try writeManifest(&test_env.ctx, gen_path, &manifest);
     }
 
-    const gens = try listGenerations(allocator, "/unused", profile_dir);
+    const gens = try listGenerations(&test_env.ctx, "/unused", profile_dir);
     defer allocator.free(gens);
 
     try std.testing.expectEqual(@as(usize, 4), gens.len);
@@ -1048,7 +1060,7 @@ test "getCurrentGeneration returns null when no active generation" {
     var profile_dir_handle = try path_mod.makePathAndOpenDir(profile_dir);
     profile_dir_handle.close(path_mod.currentIo());
 
-    const current = try getCurrentGeneration(profile_dir);
+    const current = try getCurrentGeneration(&test_env.ctx, profile_dir);
     try std.testing.expectEqual(@as(?u32, null), current);
 }
 
@@ -1067,7 +1079,7 @@ test "getCurrentGeneration rejects malformed active generation target" {
     defer profile_dir_handle.close(path_mod.currentIo());
     try profile_dir_handle.symLink(path_mod.currentIo(), "not-a-generation", CURRENT_SYMLINK, .{});
 
-    try std.testing.expectError(GenerationError.InvalidInput, getCurrentGeneration(profile_dir));
+    try std.testing.expectError(GenerationError.InvalidInput, getCurrentGeneration(&test_env.ctx, profile_dir));
 }
 
 test "findPreviousGeneration returns previous generation" {
@@ -1100,7 +1112,7 @@ test "findPreviousGeneration returns previous generation" {
     current_handle.deleteFile(path_mod.currentIo(), CURRENT_SYMLINK) catch {};
     try current_handle.symLink(path_mod.currentIo(), "gen-3", CURRENT_SYMLINK, .{});
 
-    const previous = try findPreviousGeneration(allocator, "/unused", profile_dir);
+    const previous = try findPreviousGeneration(&test_env.ctx, "/unused", profile_dir);
     try std.testing.expectEqual(@as(u32, 2), previous);
 }
 
@@ -1132,7 +1144,7 @@ test "findPreviousGeneration fails when no previous generation" {
     current_handle.deleteFile(path_mod.currentIo(), CURRENT_SYMLINK) catch {};
     try current_handle.symLink(path_mod.currentIo(), "gen-1", CURRENT_SYMLINK, .{});
 
-    const result = findPreviousGeneration(allocator, "/unused", profile_dir);
+    const result = findPreviousGeneration(&test_env.ctx, "/unused", profile_dir);
     try std.testing.expectError(GenerationError.NoPreviousGeneration, result);
 }
 
@@ -1150,7 +1162,7 @@ test "findPreviousGeneration fails when no current generation" {
     var profile_dir_handle = try path_mod.makePathAndOpenDir(profile_dir);
     profile_dir_handle.close(path_mod.currentIo());
 
-    const result = findPreviousGeneration(allocator, "/unused", profile_dir);
+    const result = findPreviousGeneration(&test_env.ctx, "/unused", profile_dir);
     try std.testing.expectError(GenerationError.NoCurrentGeneration, result);
 }
 
@@ -1160,22 +1172,28 @@ pub fn formatGenerationName(allocator: std.mem.Allocator, generation: u32) Gener
     };
 }
 
-pub fn readManifest(allocator: std.mem.Allocator, store_root: []const u8, generation_dir: []const u8) GenerationError!GenerationManifest {
+/// Read the manifest of the generation at `generation_dir`.
+pub fn readManifest(ctx: *mere.Context, store_root: []const u8, generation_dir: []const u8) GenerationError!GenerationManifest {
+    const allocator = ctx.allocator;
     const manifest_path = std.fs.path.join(allocator, &.{ generation_dir, MANIFEST_FILENAME }) catch {
         return GenerationError.OutOfMemory;
     };
     defer allocator.free(manifest_path);
 
-    const io = path_mod.currentIo();
-    var file = path_mod.openExistingFile(manifest_path) catch |err| {
+    var file = path_mod.openExistingFile(manifest_path) catch |err| return switch (err) {
+        error.FileNotFound => ctx.failFmt(GenerationError.GenerationNotFound, manifest_path, "failed to open the generation manifest ({s})", .{@errorName(err)}),
+        else => readFailure(ctx, err, manifest_path, "open the generation manifest"),
+    };
+    defer file.close(path_mod.currentIo());
+    var cause: ?anyerror = null;
+    return readManifestFile(allocator, store_root, file, &cause) catch |err| {
+        if (cause) |why| return readFailure(ctx, why, manifest_path, "read the generation manifest");
         return switch (err) {
-            error.FileNotFound => GenerationError.GenerationNotFound,
-            error.AccessDenied => GenerationError.PermissionDenied,
-            else => GenerationError.FileSystem,
+            error.OutOfMemory => err,
+            error.UnsafeManifest => ctx.failFmt(err, manifest_path, "the generation manifest is not a regular file of a safe size, or changed while it was read ({s})", .{@errorName(err)}),
+            else => ctx.failFmt(err, manifest_path, "the generation manifest is not valid ({s})", .{@errorName(err)}),
         };
     };
-    defer file.close(io);
-    return readManifestFile(allocator, store_root, file);
 }
 
 /// Read the manifest of the generation open as `generation_dir`, relative to
@@ -1222,7 +1240,8 @@ pub fn readManifestAt(allocator: std.mem.Allocator, store_root: []const u8, gene
     if (opened.dev_major != expected.dev_major or opened.dev_minor != expected.dev_minor or opened.ino != expected.ino) {
         return GenerationError.UnsafeManifest;
     }
-    return readManifestFile(allocator, store_root, file);
+    var cause: ?anyerror = null;
+    return readManifestFile(allocator, store_root, file, &cause);
 }
 
 fn statFd(fd: std.os.linux.fd_t) GenerationError!std.os.linux.Statx {
@@ -1240,9 +1259,12 @@ fn statFd(fd: std.os.linux.fd_t) GenerationError!std.os.linux.Statx {
 
 const max_manifest_bytes = 16 * 1024 * 1024;
 
-fn readManifestFile(allocator: std.mem.Allocator, store_root: []const u8, file: std.Io.File) GenerationError!GenerationManifest {
+/// Read and parse the manifest open as `file`. When the file system is at
+/// fault, `cause` is set to its error.
+fn readManifestFile(allocator: std.mem.Allocator, store_root: []const u8, file: std.Io.File, cause: *?anyerror) GenerationError!GenerationManifest {
     const io = path_mod.currentIo();
     const stat = file.stat(io) catch |err| {
+        cause.* = err;
         return switch (err) {
             error.AccessDenied => GenerationError.PermissionDenied,
             else => GenerationError.FileSystem,
@@ -1263,6 +1285,7 @@ fn readManifestFile(allocator: std.mem.Allocator, store_root: []const u8, file: 
     defer allocator.free(buffer);
 
     const bytes_read = file.readPositionalAll(io, buffer, 0) catch |err| {
+        cause.* = err;
         return switch (err) {
             error.AccessDenied => GenerationError.PermissionDenied,
             else => GenerationError.FileSystem,
@@ -1742,7 +1765,7 @@ test "writeManifest and readManifest" {
     // Read it back
     const store_root = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store" });
     defer allocator.free(store_root);
-    var read_manifest = try readManifest(allocator, store_root, gen_dir);
+    var read_manifest = try readManifest(&test_env.ctx, store_root, gen_dir);
     defer read_manifest.deinit();
 
     try std.testing.expectEqual(@as(?u32, 1), read_manifest.generation);

@@ -169,8 +169,7 @@ fn switchProfileGenerationInternal(
         return .{ .outcome = .committed_needs_repair, .failure = err };
     };
     gcroots.updateRoots(ctx, store_root, gc_roots_dir, profile_dir, gcroots.DEFAULT_RETENTION_COUNT) catch |err| {
-        const mapped = mapGCRootError(err);
-        ctx.recordFailure(mapped, gc_roots_dir, "generation committed; GC roots need repair");
+        const mapped = rootsNeedRepair(ctx, err, gc_roots_dir);
         return .{ .outcome = .committed_needs_repair, .failure = mapped };
     };
     fault_injection.hit(.gc_roots_after_update) catch |err| switch (err) {
@@ -254,15 +253,15 @@ fn activateSystemGenerationInternal(
     // provider. Skipping it elsewhere keeps rollback away from a damaged
     // generation, alternate-root activation and other providers working.
     if (service_policy.appliesTo(ctx)) {
-        const previous_num = generation.getCurrentGeneration(profile_dir) catch |err|
-            return ctx.fail(generationFailure(err, ActivationError.FileSystem), profile_dir, "could not read the current generation");
+        const previous_num = generation.getCurrentGeneration(ctx, profile_dir) catch |err|
+            return ctx.remapOrFail(err, generationFailure(err, ActivationError.FileSystem), profile_dir, "could not read the current generation");
         if (previous_num) |number| {
             const previous_path = try generation.getGenerationPath(ctx.allocator, profile_dir, number);
             defer ctx.allocator.free(previous_path);
             const store_root = try std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store" });
             defer ctx.allocator.free(store_root);
-            var previous = generation.readManifest(ctx.allocator, store_root, previous_path) catch |err|
-                return ctx.failFmt(generationFailure(err, ActivationError.CorruptData), previous_path, "could not read the current generation's manifest: {s}", .{@errorName(err)});
+            var previous = generation.readManifest(ctx, store_root, previous_path) catch |err|
+                return ctx.remapOrFail(err, generationFailure(err, ActivationError.CorruptData), previous_path, "could not read the current generation's manifest");
             defer previous.deinit();
             service_policy.checkTransition(ctx, previous.packages.items, manifest.packages.items) catch |err| {
                 return switch (err) {
@@ -288,8 +287,8 @@ fn activateSystemGenerationInternal(
     if (provider == .dinit) {
         const target_path = try generation.getGenerationPath(ctx.allocator, profile_dir, gen_num);
         defer ctx.allocator.free(target_path);
-        const current_num = generation.getCurrentGeneration(profile_dir) catch |err|
-            return ctx.fail(generationFailure(err, ActivationError.FileSystem), profile_dir, "could not read the current generation");
+        const current_num = generation.getCurrentGeneration(ctx, profile_dir) catch |err|
+            return ctx.remapOrFail(err, generationFailure(err, ActivationError.FileSystem), profile_dir, "could not read the current generation");
         if (current_num == gen_num) {
             service_reconcile.finalizeDinitBackup(ctx.allocator, target_path) catch |err| {
                 return ctx.failFmt(mapReconcileError(err), "dinit", "cannot repair the previous service-tree backup: {s}", .{@errorName(err)});
@@ -411,8 +410,7 @@ fn activateSystemGenerationInternal(
         return result;
     };
     gcroots.updateRoots(ctx, store_root_b, gc_roots_dir, profile_dir, gcroots.DEFAULT_RETENTION_COUNT) catch |err| {
-        const mapped = mapGCRootError(err);
-        ctx.recordFailure(mapped, gc_roots_dir, "generation committed; GC roots need repair");
+        const mapped = rootsNeedRepair(ctx, err, gc_roots_dir);
         const result = committedResult(.committed_needs_repair, mapped, etc_result.copied, etc_result.skipped, etc_result.differing, boot_artifacts_staged);
         etc_result.deinit();
         return result;
@@ -447,13 +445,13 @@ pub fn repairSystemGeneration(
     const profile_dir = try getProfileDir(ctx.allocator, ctx.root_path, "system");
     defer ctx.allocator.free(profile_dir);
 
-    const gen_num = generation.getCurrentGeneration(profile_dir) catch |err| {
-        return switch (err) {
+    const gen_num = generation.getCurrentGeneration(ctx, profile_dir) catch |err| {
+        return ctx.remap(err, switch (err) {
             generation.GenerationError.OutOfMemory => ActivationError.OutOfMemory,
             generation.GenerationError.PermissionDenied => ActivationError.PermissionDenied,
             generation.GenerationError.InvalidInput => ActivationError.InvalidInput,
             else => ActivationError.FileSystem,
-        };
+        });
     } orelse return ActivationError.GenerationNotFound;
 
     var profile_handle = path_mod.openExistingDir(profile_dir) catch |err| {
@@ -478,7 +476,7 @@ pub fn repairSystemGeneration(
     // store object. If validation reports corruption, GC still sees the active
     // generation and cannot collect its reachable objects.
     gcroots.ensureCurrentRootForProfile(ctx, gc_roots_dir, profile_dir) catch |err| {
-        return ctx.fail(mapGCRootError(err), gc_roots_dir, "failed to protect the active generation during repair");
+        return ctx.remapOrFail(err, mapGCRootError(err), gc_roots_dir, "failed to protect the active generation during repair");
     };
     service_reconcile.finalizeDinitBackup(ctx.allocator, current_generation_path) catch |err| {
         return ctx.failFmt(mapReconcileError(err), "dinit", "failed to repair the previous service-tree backup: {s}", .{@errorName(err)});
@@ -490,7 +488,7 @@ pub fn repairSystemGeneration(
     try failAt(ctx, .gc_root_update, gc_roots_dir);
     try checkFault(ctx, .gc_roots_before_update, gc_roots_dir);
     gcroots.updateRoots(ctx, store_root, gc_roots_dir, profile_dir, gcroots.DEFAULT_RETENTION_COUNT) catch |err| {
-        return ctx.fail(mapGCRootError(err), gc_roots_dir, "failed to repair GC roots after activation");
+        return ctx.remapOrFail(err, mapGCRootError(err), gc_roots_dir, "failed to repair GC roots after activation");
     };
     try checkFault(ctx, .gc_roots_after_update, gc_roots_dir);
 }
@@ -508,13 +506,13 @@ pub fn stageCurrentSystemBootArtifacts(
     const profile_dir = try getProfileDir(ctx.allocator, ctx.root_path, "system");
     defer ctx.allocator.free(profile_dir);
 
-    const gen_num = generation.getCurrentGeneration(profile_dir) catch |err| {
-        return switch (err) {
+    const gen_num = generation.getCurrentGeneration(ctx, profile_dir) catch |err| {
+        return ctx.remap(err, switch (err) {
             generation.GenerationError.OutOfMemory => ActivationError.OutOfMemory,
             generation.GenerationError.PermissionDenied => ActivationError.PermissionDenied,
             generation.GenerationError.ProfilesNotFound => ActivationError.GenerationNotFound,
             else => ActivationError.FileSystem,
-        };
+        });
     } orelse return ActivationError.GenerationNotFound;
 
     var manifest = try loadValidatedTargetManifest(ctx, profile_dir, gen_num, verificationEnabled(verification));
@@ -609,30 +607,15 @@ fn loadValidatedTargetManifest(
     };
     defer ctx.allocator.free(store_root);
 
-    var manifest = generation.readManifest(ctx.allocator, store_root, gen_path) catch |err| {
-        const detail = switch (err) {
-            generation.GenerationError.GenerationNotFound,
-            generation.GenerationError.InvalidManifest,
-            generation.GenerationError.ParseError,
-            generation.GenerationError.UnsafeManifest,
-            => "profile.kdl missing or invalid",
-            generation.GenerationError.NoCurrentGeneration,
-            generation.GenerationError.NoPreviousGeneration,
-            => "unexpected generation query error",
-            generation.GenerationError.PermissionDenied => "permission denied reading profile.kdl",
-            generation.GenerationError.FileSystem => "failed to read profile.kdl",
-            generation.GenerationError.OutOfMemory => "out of memory",
-            generation.GenerationError.InvalidInput => "invalid manifest path",
-            generation.GenerationError.ProfilesNotFound => "profile directory missing",
-        };
-        return ctx.fail(switch (err) {
+    var manifest = generation.readManifest(ctx, store_root, gen_path) catch |err| {
+        return ctx.remapOrFail(err, switch (err) {
             generation.GenerationError.OutOfMemory => ActivationError.OutOfMemory,
             generation.GenerationError.InvalidManifest,
             generation.GenerationError.ParseError,
             => ActivationError.CorruptData,
             generation.GenerationError.GenerationNotFound => ActivationError.ManifestNotFound,
             else => ActivationError.FileSystem,
-        }, manifest_path, detail);
+        }, manifest_path, "failed to read the generation manifest");
     };
     errdefer manifest.deinit();
 
@@ -921,6 +904,13 @@ fn mapEtcError(err: etc.EtcError) ActivationError {
     };
 }
 
+/// The failure to report when a generation is active but its GC roots could
+/// not be updated because of `err`, recorded with what caused it.
+fn rootsNeedRepair(ctx: *mere.Context, err: gcroots.GCRootsError, gc_roots_dir: []const u8) ActivationError {
+    const failure = ctx.remapOrFail(err, mapGCRootError(err), gc_roots_dir, "failed to update the GC roots");
+    return ctx.addContext(failure, "generation committed; GC roots need repair", .{});
+}
+
 fn mapGCRootError(err: gcroots.GCRootsError) ActivationError {
     return switch (err) {
         gcroots.GCRootsError.OutOfMemory => ActivationError.OutOfMemory,
@@ -1032,7 +1022,7 @@ test "switchProfileGeneration creates atomic symlink" {
     _ = switchProfileGeneration(&test_env.ctx, "system", 1, .fast);
 
     // Verify symlink was created
-    const current = try generation.getCurrentGeneration(profile_dir);
+    const current = try generation.getCurrentGeneration(&test_env.ctx, profile_dir);
     try std.testing.expectEqual(@as(?u32, 1), current);
 }
 
@@ -1098,7 +1088,7 @@ test "switchProfileGeneration cleans up stale temp symlink" {
     _ = switchProfileGeneration(&test_env.ctx, "system", 1, .fast);
 
     // Verify correct generation is active
-    const current = try generation.getCurrentGeneration(profile_dir);
+    const current = try generation.getCurrentGeneration(&test_env.ctx, profile_dir);
     try std.testing.expectEqual(@as(?u32, 1), current);
 }
 
@@ -1136,13 +1126,13 @@ test "switchProfileGeneration can switch between generations" {
     }
 
     _ = switchProfileGeneration(&test_env.ctx, "system", 1, .fast);
-    try std.testing.expectEqual(@as(?u32, 1), try generation.getCurrentGeneration(profile_dir));
+    try std.testing.expectEqual(@as(?u32, 1), try generation.getCurrentGeneration(&test_env.ctx, profile_dir));
 
     _ = switchProfileGeneration(&test_env.ctx, "system", 2, .fast);
-    try std.testing.expectEqual(@as(?u32, 2), try generation.getCurrentGeneration(profile_dir));
+    try std.testing.expectEqual(@as(?u32, 2), try generation.getCurrentGeneration(&test_env.ctx, profile_dir));
 
     _ = switchProfileGeneration(&test_env.ctx, "system", 1, .fast);
-    try std.testing.expectEqual(@as(?u32, 1), try generation.getCurrentGeneration(profile_dir));
+    try std.testing.expectEqual(@as(?u32, 1), try generation.getCurrentGeneration(&test_env.ctx, profile_dir));
 }
 
 test "switchProfileGeneration creates GC roots" {
@@ -1475,7 +1465,7 @@ test "activateSystemGeneration rolls back created /etc files and does not switch
     try std.testing.expectEqual(ActivationOutcome.not_committed, activation_result.outcome);
     try std.testing.expectEqual(ActivationError.PermissionDenied, activation_result.failure.?);
 
-    try std.testing.expectEqual(@as(?u32, 1), try generation.getCurrentGeneration(profile_dir));
+    try std.testing.expectEqual(@as(?u32, 1), try generation.getCurrentGeneration(&test_env.ctx, profile_dir));
 
     std.Io.Dir.accessAbsolute(io, created_file, .{}) catch |err| {
         try std.testing.expectEqual(error.FileNotFound, err);
@@ -1551,7 +1541,7 @@ test "system profile activation rejects mismatched content hash without verify-s
     try std.testing.expectEqual(ActivationError.CorruptData, activation_result.failure.?);
 
     // Should not have switched
-    try std.testing.expectEqual(@as(?u32, 1), try generation.getCurrentGeneration(profile_dir));
+    try std.testing.expectEqual(@as(?u32, 1), try generation.getCurrentGeneration(&test_env.ctx, profile_dir));
 }
 
 // A damaged current generation must not block activation when the service
@@ -1602,7 +1592,7 @@ test "system activation does not read the current generation when service policy
     // The test root is not the host root, so the policy does not apply and the
     // damaged current generation must not be consulted.
     _ = activateSystemGeneration(&test_env.ctx, 2, .fast);
-    try std.testing.expectEqual(@as(?u32, 2), try generation.getCurrentGeneration(profile_dir));
+    try std.testing.expectEqual(@as(?u32, 2), try generation.getCurrentGeneration(&test_env.ctx, profile_dir));
 }
 
 test "service tree failures keep their failure class" {
@@ -1707,7 +1697,7 @@ pub const RollbackFixture = struct {
             service.service_type = .daemon;
             try service.command.append(env.ctx.allocator, try env.ctx.allocator.dupe(u8, "/bin/true"));
             try data.services.append(env.ctx.allocator, service);
-            try meta.writeFile(env.ctx.allocator, staging, &data);
+            try meta.writeFile(&env.ctx, staging, &data);
             const digest = try hash.calculateStoreContentHash(env.ctx.allocator, staging, null);
             defer env.ctx.allocator.free(digest);
             const final = try std.fs.path.join(a, &.{ store_root, try a.print("{s}-{s}-1.0", .{ digest, service_name }) });
@@ -1736,7 +1726,7 @@ pub const RollbackFixture = struct {
     }
 
     pub fn current(self: *RollbackFixture) !?u32 {
-        return generation.getCurrentGeneration(self.profile_dir);
+        return generation.getCurrentGeneration(&self.env.ctx, self.profile_dir);
     }
 };
 
@@ -1879,7 +1869,7 @@ test "etc checkpoint failure rolls back files copied before the pointer switch" 
     defer allocator.free(store_root);
     const target_path = try generation.getGenerationPath(allocator, fx.profile_dir, 2);
     defer allocator.free(target_path);
-    var manifest = try generation.readManifest(allocator, store_root, target_path);
+    var manifest = try generation.readManifest(&fx.env.ctx, store_root, target_path);
     defer manifest.deinit();
     const package_path = manifest.packages.items[0].store_path;
     const template_dir = try std.fs.path.join(allocator, &.{ package_path, "etc-defaults", "restart-test" });
@@ -1919,7 +1909,7 @@ test "boot checkpoint failure rolls back staged artifacts before the pointer swi
     defer allocator.free(store_root);
     const target_path = try generation.getGenerationPath(allocator, fx.profile_dir, 2);
     defer allocator.free(target_path);
-    var manifest = try generation.readManifest(allocator, store_root, target_path);
+    var manifest = try generation.readManifest(&fx.env.ctx, store_root, target_path);
     defer manifest.deinit();
     const package_path = manifest.packages.items[0].store_path;
     const boot_source = try std.fs.path.join(allocator, &.{ package_path, "boot" });
@@ -1983,6 +1973,31 @@ test "profile switch reports committed GC-root repair separately" {
 
     setFailurePointForTest(null);
     try repairSystemGeneration(&fx.env.ctx, .fast);
+}
+
+test "a GC-root failure names the older generation that cannot be read" {
+    var fx = try RollbackFixture.init(&.{}, &.{});
+    defer fx.deinit();
+    const ctx = &fx.env.ctx;
+    const a = fx.arena.allocator();
+    const io = path_mod.currentIo();
+    try fx.makeGeneration(a, try std.fs.path.join(a, &.{ fx.env.path, "mere", "store" }), 3, &.{});
+    try fx.env.tmp.dir.deleteFile(io, "mere/profiles/system/gen-2/profile.kdl");
+    try fx.env.tmp.dir.symLink(io, "profile.kdl", "mere/profiles/system/gen-2/profile.kdl", .{});
+    const reason: errors.Explanation = .{ .subject = "gen-2/profile.kdl", .details = "SymLinkLoop" };
+
+    const switched = switchProfileGeneration(ctx, "system", 1, .fast);
+    try std.testing.expectEqual(ActivationOutcome.committed_needs_repair, switched.outcome);
+    try errors.expectExplained(ctx, switched.failure.?, reason);
+
+    ctx.resetDiagnostics();
+    const activated = activateSystemGeneration(ctx, 3, .fast);
+    try std.testing.expectEqual(ActivationOutcome.committed_needs_repair, activated.outcome);
+    try errors.expectExplained(ctx, activated.failure.?, reason);
+
+    ctx.resetDiagnostics();
+    try std.testing.expectError(ActivationError.FileSystem, repairSystemGeneration(ctx, .fast));
+    try errors.expectExplained(ctx, ActivationError.FileSystem, reason);
 }
 
 test "GC-root failure after commit leaves the new generation active" {

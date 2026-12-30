@@ -3,6 +3,7 @@ const kdl = @import("kdl.zig");
 const manifest = @import("manifest.zig");
 const errors = @import("errors.zig");
 const path = @import("path.zig");
+const Context = @import("mere.zig").Context;
 
 const Std = errors.StandardErrors;
 pub const MetaError = Std.OutOfMemory || Std.FileSystem || Std.PermissionDenied || Std.InvalidInput || error{ParseError};
@@ -660,7 +661,18 @@ pub fn readFile(allocator: std.mem.Allocator, dir_path: []const u8) MetaError!Da
     return Data.parse(allocator, buffer);
 }
 
-pub fn writeFile(allocator: std.mem.Allocator, dir_path: []const u8, pkg_meta: *const Data) MetaError!void {
+/// The MetaError for a failed file operation on `subject`, recording what
+/// was being done and why it failed.
+fn writeFailure(ctx: *Context, err: anyerror, subject: []const u8, comptime doing: []const u8) MetaError {
+    return ctx.failFmt(@as(MetaError, switch (err) {
+        error.OutOfMemory => MetaError.OutOfMemory,
+        error.AccessDenied, error.PermissionDenied => MetaError.PermissionDenied,
+        else => MetaError.FileSystem,
+    }), subject, "failed to " ++ doing ++ " ({s})", .{@errorName(err)});
+}
+
+pub fn writeFile(ctx: *Context, dir_path: []const u8, pkg_meta: *const Data) MetaError!void {
+    const allocator = ctx.allocator;
     const io = path.currentIo();
     const content = try pkg_meta.encode(allocator);
     defer allocator.free(content);
@@ -673,32 +685,17 @@ pub fn writeFile(allocator: std.mem.Allocator, dir_path: []const u8, pkg_meta: *
         return MetaError.OutOfMemory;
     };
     defer allocator.free(meta_dir_path);
-    path.ensureDirExists(meta_dir_path) catch |err| {
-        return switch (err) {
-            error.AccessDenied => MetaError.PermissionDenied,
-            else => MetaError.FileSystem,
-        };
-    };
+    path.ensureDirExists(meta_dir_path) catch |err| return writeFailure(ctx, err, meta_dir_path, "create the metadata directory");
 
     const meta_path = std.fs.path.join(allocator, &.{ dir_path, manifest.META_KDL_FILENAME }) catch {
         return MetaError.OutOfMemory;
     };
     defer allocator.free(meta_path);
 
-    const file = std.Io.Dir.createFileAbsolute(io, meta_path, .{}) catch |err| {
-        return switch (err) {
-            error.AccessDenied => MetaError.PermissionDenied,
-            else => MetaError.FileSystem,
-        };
-    };
+    const file = std.Io.Dir.createFileAbsolute(io, meta_path, .{}) catch |err| return writeFailure(ctx, err, meta_path, "create meta.kdl");
     defer file.close(io);
 
-    file.writeStreamingAll(io, content) catch |err| {
-        return switch (err) {
-            error.AccessDenied => MetaError.PermissionDenied,
-            else => MetaError.FileSystem,
-        };
-    };
+    file.writeStreamingAll(io, content) catch |err| return writeFailure(ctx, err, meta_path, "write meta.kdl");
 }
 
 // Tests
@@ -1023,4 +1020,22 @@ test "a repeated description or url replaces the earlier value without leaking i
     try data.populateRecipeMetadata("third", "https://example.org/third", &.{}, &.{});
     try std.testing.expectEqualStrings("third", data.description.?);
     try std.testing.expectEqualStrings("https://example.org/third", data.url.?);
+}
+
+test "package metadata that does not fit on the disk says so" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path.currentIo();
+    try test_env.tmp.dir.createDirPath(io, ".mere");
+    try test_env.tmp.dir.symLink(io, "/dev/full", ".mere/meta.kdl", .{});
+    var data = Data.init(ctx.allocator);
+    defer data.deinit();
+    try data.addDependency(.elf_needed, "libc.so");
+    try std.testing.expectError(error.FileSystem, writeFile(ctx, test_env.path, &data));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = ".mere/meta.kdl", .details = "NoSpaceLeft" });
 }

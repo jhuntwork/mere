@@ -44,6 +44,33 @@ fn archiveFail(ctx: *Context, subject: []const u8, details: []const u8) ArchiveE
     return ctx.fail(ArchiveError.ArchiveCreateFailed, subject, details);
 }
 
+/// Fail to create an archive because of `err`, naming it. Running out of
+/// memory stays OutOfMemory.
+fn archiveFailFrom(ctx: *Context, err: anyerror, subject: []const u8, comptime details: []const u8) ArchiveError {
+    const failure = if (err == error.OutOfMemory) ArchiveError.OutOfMemory else ArchiveError.ArchiveCreateFailed;
+    return ctx.failFmt(failure, subject, details ++ " ({s})", .{@errorName(err)});
+}
+
+/// Fail because of what libarchive reports about `archive`: its message, and
+/// the system's error, which the message often leaves out.
+fn libarchiveFail(ctx: *Context, archive: *c.struct_archive, subject: []const u8, comptime details: []const u8) ArchiveError {
+    const reason = c.archive_error_string(archive) orelse return archiveFail(ctx, subject, details);
+    // Zero or negative when no system error was involved.
+    const code = std.math.cast(u16, @max(0, c.archive_errno(archive))) orelse 0;
+    if (code > 0) {
+        if (std.enums.tagName(std.posix.E, @fromBackingInt(@intCast(code)))) |cause| {
+            const failure = if (code == @backingInt(std.posix.E.NOMEM)) ArchiveError.OutOfMemory else ArchiveError.ArchiveCreateFailed;
+            return ctx.failFmt(failure, subject, details ++ ": {s} ({s})", .{ std.mem.span(reason), cause });
+        }
+    }
+    return ctx.failFmt(ArchiveError.ArchiveCreateFailed, subject, details ++ ": {s}", .{std.mem.span(reason)});
+}
+
+/// The file on disk that `entry` was made from, or `source_dir`.
+fn entrySource(entry: *c.struct_archive_entry, source_dir: []const u8) []const u8 {
+    return std.mem.span(c.archive_entry_sourcepath(entry) orelse return source_dir);
+}
+
 /// Replace duplicate regular files under `dir_path` with hardlinks.
 ///
 /// Canonical selection is deterministic and preserves existing hard-link groups:
@@ -58,12 +85,12 @@ pub fn deduplicate(ctx: *Context, dir_path: []const u8) ArchiveError!Deduplicati
     var stats = DeduplicationStats{};
 
     var dir = path.openExistingDir(dir_path) catch |err| {
-        return ctx.fail(mapArchiveFsError(err), dir_path, "failed to open source directory");
+        return ctx.failFmt(mapArchiveFsError(err), dir_path, "failed to open source directory ({s})", .{@errorName(err)});
     };
     defer dir.close(io);
 
     var walker = dir.walk(alloc) catch |err| {
-        return ctx.fail(mapArchiveFsError(err), dir_path, "failed to initialize directory walk");
+        return ctx.failFmt(mapArchiveFsError(err), dir_path, "failed to initialize directory walk ({s})", .{@errorName(err)});
     };
     defer walker.deinit();
 
@@ -73,7 +100,7 @@ pub fn deduplicate(ctx: *Context, dir_path: []const u8) ArchiveError!Deduplicati
 
     while (true) {
         const entry = walker.next(io) catch |err| {
-            return ctx.fail(mapArchiveFsError(err), dir_path, "failed to iterate source directory");
+            return ctx.failFmt(mapArchiveFsError(err), dir_path, "failed to iterate source directory ({s})", .{@errorName(err)});
         };
         if (entry == null) break;
         const e = entry.?;
@@ -104,14 +131,14 @@ pub fn deduplicate(ctx: *Context, dir_path: []const u8) ArchiveError!Deduplicati
 
         const abs_for_hash = try std.fs.path.join(alloc, &.{ dir_path, fe.path });
         path.ensureResolvedPathWithin(alloc, dir_path, abs_for_hash) catch |err| {
-            return ctx.fail(mapArchiveFsError(err), abs_for_hash, "path escapes directory");
+            return ctx.failFmt(mapArchiveFsError(err), abs_for_hash, "path escapes directory ({s})", .{@errorName(err)});
         };
 
         const h = hash.calculateFileHash(ctx, abs_for_hash) catch |err| {
-            return ctx.fail(mapHashError(err), abs_for_hash, "failed to calculate file hash");
+            return ctx.remapOrFail(err, mapHashError(err), abs_for_hash, "failed to calculate file hash");
         };
+        defer ctx.allocator.free(h);
         const h_dup = try alloc.dupe(u8, h);
-        ctx.allocator.free(h);
 
         const gop = try hash_groups.getOrPut(h_dup);
         var hash_key: []const u8 = undefined;
@@ -124,11 +151,11 @@ pub fn deduplicate(ctx: *Context, dir_path: []const u8) ArchiveError!Deduplicati
         }
 
         var file_for_stat = path.openExistingFile(abs_for_hash) catch |err| {
-            return ctx.fail(mapArchiveFsError(err), abs_for_hash, "failed to stat file");
+            return ctx.failFmt(mapArchiveFsError(err), abs_for_hash, "failed to stat file ({s})", .{@errorName(err)});
         };
         defer file_for_stat.close(io);
         const st = file_for_stat.stat(io) catch |err| {
-            return ctx.fail(mapArchiveFsError(err), abs_for_hash, "failed to stat file");
+            return ctx.failFmt(mapArchiveFsError(err), abs_for_hash, "failed to stat file ({s})", .{@errorName(err)});
         };
         try files.append(alloc, .{ .path = fe.path, .inode = st.inode, .hash = hash_key });
         try gop.value_ptr.*.append(alloc, files.items.len - 1);
@@ -194,11 +221,11 @@ pub fn deduplicate(ctx: *Context, dir_path: []const u8) ArchiveError!Deduplicati
 
             const target_abs = try std.fs.path.join(alloc, &.{ dir_path, fi.path });
             var target_file = path.openExistingFile(target_abs) catch |err| {
-                return ctx.fail(mapArchiveFsError(err), target_abs, "failed to stat duplicate file");
+                return ctx.failFmt(mapArchiveFsError(err), target_abs, "failed to stat duplicate file ({s})", .{@errorName(err)});
             };
             defer target_file.close(io);
             const target_stat = target_file.stat(io) catch |err| {
-                return ctx.fail(mapArchiveFsError(err), target_abs, "failed to stat duplicate file");
+                return ctx.failFmt(mapArchiveFsError(err), target_abs, "failed to stat duplicate file ({s})", .{@errorName(err)});
             };
             const target_temp_abs = try alloc.print("{s}.mere-dedup-tmp", .{target_abs});
             defer alloc.free(target_temp_abs);
@@ -210,14 +237,14 @@ pub fn deduplicate(ctx: *Context, dir_path: []const u8) ArchiveError!Deduplicati
             defer alloc.free(target_temp_abs_z);
             switch (std.posix.errno(std.c.unlink(target_temp_abs_z))) {
                 .SUCCESS, .NOENT => {},
-                .ACCES => return ctx.fail(ArchiveError.PermissionDenied, target_temp_abs, "failed to remove stale dedup temp file"),
-                else => return ctx.fail(ArchiveError.FileSystem, target_temp_abs, "failed to remove stale dedup temp file"),
+                .ACCES => |code| return ctx.failFmt(ArchiveError.PermissionDenied, target_temp_abs, "failed to remove stale dedup temp file ({t})", .{code}),
+                else => |code| return ctx.failFmt(ArchiveError.FileSystem, target_temp_abs, "failed to remove stale dedup temp file ({t})", .{code}),
             }
 
             switch (std.posix.errno(std.c.link(canonical_abs_z, target_temp_abs_z))) {
                 .SUCCESS => {},
-                .ACCES => return ctx.fail(ArchiveError.PermissionDenied, target_temp_abs, "failed to create replacement hard link"),
-                else => return ctx.fail(ArchiveError.FileSystem, target_temp_abs, "failed to create replacement hard link"),
+                .ACCES => |code| return ctx.failFmt(ArchiveError.PermissionDenied, target_temp_abs, "failed to create replacement hard link ({t})", .{code}),
+                else => |code| return ctx.failFmt(ArchiveError.FileSystem, target_temp_abs, "failed to create replacement hard link ({t})", .{code}),
             }
             errdefer _ = std.c.unlink(target_temp_abs_z);
 
@@ -230,7 +257,7 @@ pub fn deduplicate(ctx: *Context, dir_path: []const u8) ArchiveError!Deduplicati
                 stats.bytes_saved += target_stat.size;
                 continue;
             } else |err| {
-                return ctx.fail(mapArchiveFsError(err), target_abs, "failed to atomically replace duplicate file");
+                return ctx.failFmt(mapArchiveFsError(err), target_abs, "failed to atomically replace duplicate file ({s})", .{@errorName(err)});
             }
         }
     }
@@ -249,14 +276,14 @@ pub fn createPackageArchive(ctx: *Context, source_dir: []const u8, output_path: 
         return archiveFail(ctx, "output_path", "empty output path");
     }
 
-    const temp_output_path = ctx.allocator.print("{s}.tmp", .{output_path}) catch {
-        return archiveFail(ctx, output_path, "failed to allocate temp output path");
+    const temp_output_path = ctx.allocator.print("{s}.tmp", .{output_path}) catch |err| {
+        return archiveFailFrom(ctx, err, output_path, "failed to allocate temp output path");
     };
     defer ctx.allocator.free(temp_output_path);
 
     // Write to a sibling temp path so failure never leaves a partial final archive.
-    const out_file = path.makePathAndOpenFile(temp_output_path) catch {
-        return archiveFail(ctx, temp_output_path, "failed to open temporary output file");
+    const out_file = path.makePathAndOpenFile(temp_output_path) catch |err| {
+        return archiveFailFrom(ctx, err, temp_output_path, "failed to open temporary output file");
     };
     defer out_file.close(io);
     errdefer {
@@ -269,29 +296,31 @@ pub fn createPackageArchive(ctx: *Context, source_dir: []const u8, output_path: 
 
     var file_buf: [8192]u8 = undefined;
     var out_writer = out_file.writer(io, &file_buf);
-    var compressor = zstd_c.StreamCompressor.init(ctx.allocator, &out_writer.interface) catch {
-        return archiveFail(ctx, output_path, "failed to initialize streaming compressor");
+    var compressor = zstd_c.StreamCompressor.init(ctx.allocator, &out_writer.interface) catch |err| {
+        return archiveFailFrom(ctx, err, output_path, "failed to initialize streaming compressor");
     };
     defer compressor.deinit();
 
     createTarToCompressor(ctx, resolved_source_dir, &compressor) catch |err| {
+        // libarchive knows only that its output was refused, not why.
+        if (out_writer.err) |why| return archiveFailFrom(ctx, why, output_path, "failed to write compressed archive");
         return err;
     };
 
-    compressor.finish() catch {
-        return archiveFail(ctx, output_path, "failed to finalize compressed archive");
+    compressor.finish() catch |err| {
+        return archiveFailFrom(ctx, out_writer.err orelse err, output_path, "failed to finalize compressed archive");
     };
-    out_writer.flush() catch {
-        return archiveFail(ctx, output_path, "failed to write compressed archive");
+    out_writer.flush() catch |err| {
+        return archiveFailFrom(ctx, out_writer.err orelse err, output_path, "failed to write compressed archive");
     };
 
     if (std.fs.path.isAbsolute(temp_output_path) and std.fs.path.isAbsolute(output_path)) {
-        std.Io.Dir.renameAbsolute(temp_output_path, output_path, io) catch {
-            return archiveFail(ctx, output_path, "failed to atomically publish archive");
+        std.Io.Dir.renameAbsolute(temp_output_path, output_path, io) catch |err| {
+            return archiveFailFrom(ctx, err, output_path, "failed to atomically publish archive");
         };
     } else {
-        std.Io.Dir.rename(std.Io.Dir.cwd(), temp_output_path, std.Io.Dir.cwd(), output_path, io) catch {
-            return archiveFail(ctx, output_path, "failed to atomically publish archive");
+        std.Io.Dir.rename(std.Io.Dir.cwd(), temp_output_path, std.Io.Dir.cwd(), output_path, io) catch |err| {
+            return archiveFailFrom(ctx, err, output_path, "failed to atomically publish archive");
         };
     }
 }
@@ -311,37 +340,37 @@ fn createTarToCompressor(ctx: *Context, source_dir: []const u8, compressor: *zst
     try writeArchiveFromDisk(ctx, archive, source_dir);
 
     if (c.archive_write_close(archive) != c.ARCHIVE_OK) {
-        return archiveFail(ctx, source_dir, "failed to close archive");
+        return libarchiveFail(ctx, archive, source_dir, "failed to close archive");
     }
     archive_open = false;
 }
 
 fn resolveSourceDir(ctx: *Context, source_dir: []const u8) ![]const u8 {
-    var src_dir = path.openExistingDir(source_dir) catch {
-        return archiveFail(ctx, source_dir, "failed to open source directory");
+    var src_dir = path.openExistingDir(source_dir) catch |err| {
+        return archiveFailFrom(ctx, err, source_dir, "failed to open source directory");
     };
     defer src_dir.close(path.currentIo());
 
     // Use a canonical absolute path so later path checks stay stable.
     var real_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const real_len = src_dir.realPath(path.currentIo(), &real_buf) catch {
-        return archiveFail(ctx, source_dir, "failed to resolve source directory");
+    const real_len = src_dir.realPath(path.currentIo(), &real_buf) catch |err| {
+        return archiveFailFrom(ctx, err, source_dir, "failed to resolve source directory");
     };
-    return ctx.allocator.dupe(u8, real_buf[0..real_len]) catch {
-        return archiveFail(ctx, source_dir, "failed to copy resolved source directory");
+    return ctx.allocator.dupe(u8, real_buf[0..real_len]) catch |err| {
+        return archiveFailFrom(ctx, err, source_dir, "failed to copy resolved source directory");
     };
 }
 
 fn initArchiveWriter(ctx: *Context, err_path: []const u8) !*c.struct_archive {
-    const archive = c.archive_write_new() orelse return archiveFail(ctx, err_path, "failed to create archive writer");
+    const archive = c.archive_write_new() orelse return ctx.fail(ArchiveError.OutOfMemory, err_path, "failed to create archive writer");
     errdefer _ = c.archive_write_free(archive);
 
     if (c.archive_write_set_format_pax(archive) != c.ARCHIVE_OK) {
-        return archiveFail(ctx, err_path, "failed to set archive format");
+        return libarchiveFail(ctx, archive, err_path, "failed to set archive format");
     }
 
     if (c.archive_write_add_filter_none(archive) != c.ARCHIVE_OK) {
-        return archiveFail(ctx, err_path, "failed to set archive filter");
+        return libarchiveFail(ctx, archive, err_path, "failed to set archive filter");
     }
 
     return archive;
@@ -349,7 +378,7 @@ fn initArchiveWriter(ctx: *Context, err_path: []const u8) !*c.struct_archive {
 
 fn openArchiveToWriteContext(ctx: *Context, archive: *c.struct_archive, write_ctx: *WriteContext, err_path: []const u8) !void {
     if (c.archive_write_open(archive, write_ctx, null, writeToBufferCallback, null) != c.ARCHIVE_OK) {
-        return archiveFail(ctx, err_path, "failed to open archive writer");
+        return libarchiveFail(ctx, archive, err_path, "failed to open archive writer");
     }
 }
 
@@ -368,7 +397,7 @@ fn writeToBufferCallback(_: ?*c.struct_archive, client_data: ?*anyopaque, buf: ?
 
 fn writeArchiveFromDisk(ctx: *Context, archive: *c.struct_archive, source_dir: []const u8) !void {
     const disk = c.archive_read_disk_new() orelse {
-        return archiveFail(ctx, source_dir, "failed to create archive disk reader");
+        return ctx.fail(ArchiveError.OutOfMemory, source_dir, "failed to create archive disk reader");
     };
     defer _ = c.archive_read_free(disk);
 
@@ -376,58 +405,47 @@ fn writeArchiveFromDisk(ctx: *Context, archive: *c.struct_archive, source_dir: [
     _ = c.archive_read_disk_set_standard_lookup(disk);
 
     const resolver = c.archive_entry_linkresolver_new() orelse {
-        return archiveFail(ctx, source_dir, "failed to create hardlink resolver");
+        return ctx.fail(ArchiveError.OutOfMemory, source_dir, "failed to create hardlink resolver");
     };
     defer c.archive_entry_linkresolver_free(resolver);
     c.archive_entry_linkresolver_set_strategy(resolver, c.archive_format(archive));
 
-    const source_z = ctx.allocator.dupeSentinel(u8, source_dir, 0) catch {
-        return archiveFail(ctx, source_dir, "failed to allocate source path");
+    const source_z = ctx.allocator.dupeSentinel(u8, source_dir, 0) catch |err| {
+        return archiveFailFrom(ctx, err, source_dir, "failed to allocate source path");
     };
     defer ctx.allocator.free(source_z);
 
     if (c.archive_read_disk_open(disk, source_z.ptr) != c.ARCHIVE_OK) {
-        return archiveFail(ctx, source_dir, "failed to open source directory for read");
+        return libarchiveFail(ctx, disk, source_dir, "failed to open source directory for read");
     }
 
     while (true) {
         const entry = c.archive_entry_new() orelse {
-            _ = c.archive_read_close(disk);
-            return archiveFail(ctx, source_dir, "failed to create archive entry");
+            return ctx.fail(ArchiveError.OutOfMemory, source_dir, "failed to create archive entry");
         };
+        defer c.archive_entry_free(entry);
 
         const r = c.archive_read_next_header2(disk, entry);
-        if (r == c.ARCHIVE_EOF) {
-            c.archive_entry_free(entry);
-            break;
-        }
+        if (r == c.ARCHIVE_EOF) break;
         if (r != c.ARCHIVE_OK) {
-            c.archive_entry_free(entry);
-            _ = c.archive_read_close(disk);
-            return archiveFail(ctx, source_dir, "failed to read archive entry");
+            const failed = if (c.archive_entry_pathname(entry)) |name| std.mem.span(name) else source_dir;
+            return libarchiveFail(ctx, disk, failed, "failed to read archive entry");
         }
 
         _ = c.archive_read_disk_descend(disk);
 
-        if (!stripEntryPrefix(entry, source_dir)) {
-            c.archive_entry_free(entry);
-            continue;
-        }
+        if (!stripEntryPrefix(entry, source_dir)) continue;
 
         var linkify_entry: ?*c.struct_archive_entry = entry;
         var sparse: ?*c.struct_archive_entry = null;
         c.archive_entry_linkify(resolver, &linkify_entry, &sparse);
 
-        if (linkify_entry) |le| {
-            try writeArchiveEntry(ctx, archive, le, source_dir);
+        defer if (linkify_entry) |le| {
             if (le != entry) c.archive_entry_free(le);
-        }
-        if (sparse) |se| {
-            try writeArchiveEntry(ctx, archive, se, source_dir);
-            c.archive_entry_free(se);
-        }
-
-        c.archive_entry_free(entry);
+        };
+        defer if (sparse) |se| c.archive_entry_free(se);
+        if (linkify_entry) |le| try writeArchiveEntry(ctx, archive, le, source_dir);
+        if (sparse) |se| try writeArchiveEntry(ctx, archive, se, source_dir);
     }
 
     // Flush deferred entries from the resolver.
@@ -435,13 +453,11 @@ fn writeArchiveFromDisk(ctx: *Context, archive: *c.struct_archive, source_dir: [
     var flush_sparse: ?*c.struct_archive_entry = null;
     c.archive_entry_linkify(resolver, &flush_entry, &flush_sparse);
     while (flush_entry != null or flush_sparse != null) {
-        if (flush_entry) |fe| {
-            try writeArchiveEntry(ctx, archive, fe, source_dir);
-            c.archive_entry_free(fe);
-        }
-        if (flush_sparse) |se| {
-            try writeArchiveEntry(ctx, archive, se, source_dir);
-            c.archive_entry_free(se);
+        {
+            defer if (flush_entry) |fe| c.archive_entry_free(fe);
+            defer if (flush_sparse) |se| c.archive_entry_free(se);
+            if (flush_entry) |fe| try writeArchiveEntry(ctx, archive, fe, source_dir);
+            if (flush_sparse) |se| try writeArchiveEntry(ctx, archive, se, source_dir);
         }
         flush_entry = null;
         flush_sparse = null;
@@ -449,7 +465,7 @@ fn writeArchiveFromDisk(ctx: *Context, archive: *c.struct_archive, source_dir: [
     }
 
     if (c.archive_read_close(disk) != c.ARCHIVE_OK) {
-        return archiveFail(ctx, source_dir, "failed to close archive reader");
+        return libarchiveFail(ctx, disk, source_dir, "failed to close archive reader");
     }
 }
 
@@ -484,8 +500,9 @@ fn stripPrefix(full: []const u8, prefix: []const u8) ?[]const u8 {
 
 fn writeArchiveEntry(ctx: *Context, archive: *c.struct_archive, entry: *c.struct_archive_entry, source_dir: []const u8) !void {
     const io = path.currentIo();
+    const source = entrySource(entry, source_dir);
     if (c.archive_write_header(archive, entry) != c.ARCHIVE_OK) {
-        return archiveFail(ctx, source_dir, "failed to write archive header");
+        return libarchiveFail(ctx, archive, source, "failed to write archive header");
     }
 
     const size = c.archive_entry_size(entry);
@@ -493,21 +510,21 @@ fn writeArchiveEntry(ctx: *Context, archive: *c.struct_archive, entry: *c.struct
         c.archive_entry_hardlink(entry) != null or size <= 0) return;
 
     const sp = c.archive_entry_sourcepath(entry) orelse return;
-    const file = std.Io.Dir.openFileAbsolute(io, std.mem.span(sp), .{}) catch {
-        return archiveFail(ctx, source_dir, "failed to open file for archive data");
+    const file = std.Io.Dir.openFileAbsolute(io, std.mem.span(sp), .{}) catch |err| {
+        return archiveFailFrom(ctx, err, source, "failed to open file for archive data");
     };
     defer file.close(io);
 
     var buf: [8192]u8 = undefined;
     var offset: u64 = 0;
     while (true) {
-        const n = file.readPositionalAll(io, &buf, offset) catch {
-            return archiveFail(ctx, source_dir, "failed to read file data");
+        const n = file.readPositionalAll(io, &buf, offset) catch |err| {
+            return archiveFailFrom(ctx, err, source, "failed to read file data");
         };
         if (n == 0) break;
         offset += n;
         if (c.archive_write_data(archive, &buf, n) != @as(c.la_ssize_t, @intCast(n))) {
-            return archiveFail(ctx, source_dir, "failed to write file data");
+            return libarchiveFail(ctx, archive, source, "failed to write file data");
         }
     }
 }
@@ -537,6 +554,54 @@ test "createPackageArchive output file open failure" {
         std.testing.allocator.destroy(test_env);
     }
     try std.testing.expectError(ArchiveError.ArchiveCreateFailed, createPackageArchive(&test_env.ctx, test_env.path, ""));
+}
+
+test "a libarchive failure is reported by its message and system error" {
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    const archive = c.archive_write_new() orelse return error.OutOfMemory;
+    defer _ = c.archive_write_free(archive);
+    c.archive_set_error(archive, -1, "no such format");
+    try std.testing.expectEqual(ArchiveError.ArchiveCreateFailed, libarchiveFail(&ctx, archive, "a.pkg", "failed to write"));
+    try std.testing.expectEqualStrings("failed to write: no such format", ctx.diagnostic_context.?.details.?);
+
+    c.archive_set_error(archive, @backingInt(std.posix.E.NOMEM), "no memory");
+    try std.testing.expectEqual(ArchiveError.OutOfMemory, libarchiveFail(&ctx, archive, "a.pkg", "failed to write"));
+}
+
+test "a package archive that cannot be created says why" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path.currentIo();
+    const allocator = std.testing.allocator;
+    const staging = try std.fs.path.join(allocator, &.{ test_env.path, "staging" });
+    defer allocator.free(staging);
+    const output = try std.fs.path.join(allocator, &.{ test_env.path, "out.pkg" });
+    defer allocator.free(output);
+
+    try std.testing.expectError(ArchiveError.ArchiveCreateFailed, createPackageArchive(ctx, staging, output));
+    try errors.expectExplained(ctx, ArchiveError.ArchiveCreateFailed, .{ .subject = "staging", .details = "FileNotFound" });
+
+    try test_env.tmp.dir.createDirPath(io, "staging");
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "staging/private", .data = "text" });
+
+    // The disk is full.
+    try test_env.tmp.dir.symLink(io, "/dev/full", "out.pkg.tmp", .{});
+    try std.testing.expectError(ArchiveError.ArchiveCreateFailed, createPackageArchive(ctx, staging, output));
+    try errors.expectExplained(ctx, ArchiveError.ArchiveCreateFailed, .{ .subject = "out.pkg", .details = "NoSpaceLeft" });
+
+    // A file in the package cannot be read, unless root is asking.
+    if (std.c.geteuid() == 0) return;
+    const private = try test_env.tmp.dir.openFile(io, "staging/private", .{});
+    defer private.close(io);
+    try private.setPermissions(io, .fromMode(0));
+    try std.testing.expectError(ArchiveError.ArchiveCreateFailed, createPackageArchive(ctx, staging, output));
+    try errors.expectExplained(ctx, ArchiveError.ArchiveCreateFailed, .{ .subject = "staging/private", .details = "ACCES" });
 }
 
 test "createPackageArchive empty source directory" {
@@ -836,6 +901,7 @@ test "deduplicate does not create missing source directory" {
     defer std.testing.allocator.free(missing_dir);
 
     try std.testing.expectError(ArchiveError.FileSystem, deduplicate(&test_env.ctx, missing_dir));
+    try errors.expectExplained(&test_env.ctx, ArchiveError.FileSystem, .{ .details = "FileNotFound" });
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.openDirAbsolute(io, missing_dir, .{}));
 }
 

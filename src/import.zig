@@ -419,12 +419,12 @@ fn validateProjectionIndex(ctx: *Context, temp_dir: []const u8) !void {
     };
     defer stored.deinit();
 
-    projection_index.validateAgainstPayload(ctx.allocator, temp_dir, &stored) catch |err| {
+    projection_index.validateAgainstPayload(ctx, temp_dir, &stored) catch |err| {
         return switch (err) {
-            projection_index.ProjectionError.OutOfMemory => ctx.fail(ImportError.OutOfMemory, temp_dir, "out of memory validating projection.v1"),
-            projection_index.ProjectionError.PermissionDenied => ctx.fail(ImportError.FileSystem, temp_dir, "permission denied validating projection.v1"),
-            projection_index.ProjectionError.InvalidInput => ctx.fail(ImportError.InvalidInput, temp_dir, "projection.v1 does not match package payload"),
-            projection_index.ProjectionError.FileSystem => ctx.fail(ImportError.FileSystem, temp_dir, "failed to validate projection.v1"),
+            projection_index.ProjectionError.OutOfMemory => ctx.remapOrFail(err, ImportError.OutOfMemory, temp_dir, "out of memory validating projection.v1"),
+            projection_index.ProjectionError.PermissionDenied => ctx.remapOrFail(err, ImportError.FileSystem, temp_dir, "permission denied validating projection.v1"),
+            projection_index.ProjectionError.InvalidInput => ctx.remapOrFail(err, ImportError.InvalidInput, temp_dir, "projection.v1 does not match package payload"),
+            projection_index.ProjectionError.FileSystem => ctx.remapOrFail(err, ImportError.FileSystem, temp_dir, "failed to validate projection.v1"),
         };
     };
 }
@@ -1503,9 +1503,9 @@ test "packages with multiple ELF files" {
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
     try manifest.writeManifest(&ctx, content_dir, &pkg_manifest, &secret_key.key);
 
-    var projection = try projection_index.deriveFromPayload(ctx.allocator, content_dir);
+    var projection = try projection_index.deriveFromPayload(&ctx, content_dir);
     defer projection.deinit();
-    try projection_index.writeFile(ctx.allocator, content_dir, &projection);
+    try projection_index.writeFile(&ctx, content_dir, &projection);
 
     // Create package archive using libarchive (preserves permissions and handles hardlinks)
     const pkg_file = "multi-elf.tar";
@@ -1890,9 +1890,9 @@ test "packages prevents SQL injection" {
 
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
     try manifest.writeManifest(&ctx, content_dir, &pkg_manifest, &secret_key.key);
-    var projection = try projection_index.deriveFromPayload(ctx.allocator, content_dir);
+    var projection = try projection_index.deriveFromPayload(&ctx, content_dir);
     defer projection.deinit();
-    try projection_index.writeFile(ctx.allocator, content_dir, &projection);
+    try projection_index.writeFile(&ctx, content_dir, &projection);
 
     // Create package archive using libarchive
     const pkg_file = "sql-inject.tar";
@@ -1992,9 +1992,9 @@ test "packages allows older created_at during dev import when force-replacing" {
             };
 
             try manifest.writeManifest(ctx_inner, content_dir, &pkg_manifest, &key.key);
-            var projection = try projection_index.deriveFromPayload(ctx_inner.allocator, content_dir);
+            var projection = try projection_index.deriveFromPayload(ctx_inner, content_dir);
             defer projection.deinit();
-            try projection_index.writeFile(ctx_inner.allocator, content_dir, &projection);
+            try projection_index.writeFile(ctx_inner, content_dir, &projection);
 
             // Create archive
             const pkg_file = try std.testing.allocator.print("{s}.tar", .{name});
@@ -2226,7 +2226,7 @@ test "buildPropertiesJson releases its allocations on every failure point" {
     var data = meta.Data.init(a);
     defer data.deinit();
     try data.populateRecipeMetadata("desc with \"quotes\"", "https://example.org", &.{ "MIT", "GPL-2.0" }, &.{ "https://example.org/a.tar.xz", "https://example.org/b" });
-    try meta.writeFile(a, dir, &data);
+    try meta.writeFile(&env.ctx, dir, &data);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, sweepPropertiesJson, .{ dir, env.path });
 }
 

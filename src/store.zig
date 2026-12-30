@@ -69,8 +69,8 @@ pub fn projectionIndexMatches(ctx: *Context, store_path: []const u8) ContentErro
         return ctx.failFmt(mapProjectionError(err), store_path, "failed to read projection.v1: {s}", .{@errorName(err)});
     };
     defer recorded.deinit();
-    var derived = projection_index.deriveFromPayload(ctx.allocator, store_path) catch |err| {
-        return ctx.failFmt(mapProjectionError(err), store_path, "failed to list the payload's paths: {s}", .{@errorName(err)});
+    var derived = projection_index.deriveFromPayload(ctx, store_path) catch |err| {
+        return ctx.remapOrFail(err, mapProjectionError(err), store_path, "failed to list the payload's paths");
     };
     defer derived.deinit();
     return recorded.eql(&derived);
@@ -110,8 +110,8 @@ fn openMetaDir(store_path: []const u8) !std.Io.Dir {
 /// file created in its place. An interruption leaves the index missing or
 /// incomplete, which the next admission replaces.
 pub fn rewriteProjectionIndex(ctx: *Context, store_path: []const u8) ContentError!void {
-    var derived = projection_index.deriveFromPayload(ctx.allocator, store_path) catch |err| {
-        return ctx.failFmt(mapProjectionError(err), store_path, "failed to list the payload's paths: {s}", .{@errorName(err)});
+    var derived = projection_index.deriveFromPayload(ctx, store_path) catch |err| {
+        return ctx.remapOrFail(err, mapProjectionError(err), store_path, "failed to list the payload's paths");
     };
     defer derived.deinit();
     const encoded = derived.encode(ctx.allocator) catch |err| {

@@ -2,6 +2,7 @@ const std = @import("std");
 const manifest = @import("manifest.zig");
 const errors = @import("errors.zig");
 const path_mod = @import("path.zig");
+const Context = @import("mere.zig").Context;
 
 const Std = errors.StandardErrors;
 pub const ProjectionError = Std.OutOfMemory || Std.FileSystem || Std.PermissionDenied || Std.InvalidInput;
@@ -136,35 +137,30 @@ pub const Data = struct {
     }
 };
 
-pub fn deriveFromPayload(allocator: std.mem.Allocator, dir_path: []const u8) ProjectionError!Data {
+pub fn deriveFromPayload(ctx: *Context, dir_path: []const u8) ProjectionError!Data {
+    const allocator = ctx.allocator;
     const io = path_mod.currentIo();
-    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch |err| {
-        return mapFsError(err);
-    };
+    var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch |err| return fsFailure(ctx, err, dir_path, "open the package");
     defer dir.close(io);
 
-    var walker = dir.walk(allocator) catch |err| {
-        return mapFsError(err);
-    };
+    var walker = dir.walk(allocator) catch |err| return fsFailure(ctx, err, dir_path, "list the package");
     defer walker.deinit();
 
     var data = Data.init(allocator);
     errdefer data.deinit();
 
     while (true) {
-        const maybe_entry = walker.next(io) catch |err| {
-            return mapFsError(err);
-        };
+        const maybe_entry = walker.next(io) catch |err| return fsFailure(ctx, err, dir_path, "list the package");
         if (maybe_entry == null) break;
         const entry = maybe_entry.?;
         switch (entry.kind) {
             .directory => continue,
             .file, .sym_link => {},
             // The content hash skips anything else, so nothing vouches for it.
-            else => return ProjectionError.InvalidInput,
+            else => return ctx.failFmt(ProjectionError.InvalidInput, dir_path, "{s} is not a file, directory or symbolic link", .{entry.path}),
         }
         if (isExcludedProjectionPath(entry.path)) continue;
-        try validateProjectionPath(entry.path);
+        validateProjectionPath(entry.path) catch |err| return ctx.failFmt(err, dir_path, "a package cannot install {s}", .{entry.path});
         try data.addPath(entry.path);
     }
 
@@ -173,14 +169,14 @@ pub fn deriveFromPayload(allocator: std.mem.Allocator, dir_path: []const u8) Pro
 }
 
 pub fn validateAgainstPayload(
-    allocator: std.mem.Allocator,
+    ctx: *Context,
     dir_path: []const u8,
     expected: *const Data,
 ) ProjectionError!void {
-    var derived = try deriveFromPayload(allocator, dir_path);
+    var derived = try deriveFromPayload(ctx, dir_path);
     defer derived.deinit();
 
-    if (!expected.eql(&derived)) return ProjectionError.InvalidInput;
+    if (!expected.eql(&derived)) return ctx.fail(ProjectionError.InvalidInput, dir_path, "projection.v1 does not match package payload");
 }
 
 pub fn readFile(allocator: std.mem.Allocator, dir_path: []const u8) ProjectionError!Data {
@@ -214,14 +210,13 @@ pub fn readFile(allocator: std.mem.Allocator, dir_path: []const u8) ProjectionEr
     return Data.decode(allocator, content);
 }
 
-pub fn writeFile(allocator: std.mem.Allocator, dir_path: []const u8, data: *const Data) ProjectionError!void {
+pub fn writeFile(ctx: *Context, dir_path: []const u8, data: *const Data) ProjectionError!void {
+    const allocator = ctx.allocator;
     const meta_dir_path = std.fs.path.join(allocator, &.{ dir_path, manifest.META_DIR }) catch {
         return ProjectionError.OutOfMemory;
     };
     defer allocator.free(meta_dir_path);
-    path_mod.ensureDirExists(meta_dir_path) catch |err| {
-        return mapFsError(err);
-    };
+    path_mod.ensureDirExists(meta_dir_path) catch |err| return fsFailure(ctx, err, meta_dir_path, "create the metadata directory");
 
     const projection_path = std.fs.path.join(allocator, &.{ dir_path, manifest.PROJECTION_FILENAME }) catch {
         return ProjectionError.OutOfMemory;
@@ -231,13 +226,9 @@ pub fn writeFile(allocator: std.mem.Allocator, dir_path: []const u8, data: *cons
     const encoded = try data.encode(allocator);
     defer allocator.free(encoded);
 
-    var file = std.Io.Dir.createFileAbsolute(path_mod.currentIo(), projection_path, .{ .truncate = true }) catch |err| {
-        return mapFsError(err);
-    };
+    var file = std.Io.Dir.createFileAbsolute(path_mod.currentIo(), projection_path, .{ .truncate = true }) catch |err| return fsFailure(ctx, err, projection_path, "create projection.v1");
     defer file.close(path_mod.currentIo());
-    file.writeStreamingAll(path_mod.currentIo(), encoded) catch |err| {
-        return mapFsError(err);
-    };
+    file.writeStreamingAll(path_mod.currentIo(), encoded) catch |err| return fsFailure(ctx, err, projection_path, "write projection.v1");
 }
 
 fn lessThan(_: void, left: []const u8, right: []const u8) bool {
@@ -269,6 +260,12 @@ fn validateProjectionPath(path: []const u8) ProjectionError!void {
         }
     }
     if (count == 0) return ProjectionError.InvalidInput;
+}
+
+/// `mapFsError` for a failed operation on `subject`, recording what was being
+/// done and why it failed.
+fn fsFailure(ctx: *Context, err: anyerror, subject: []const u8, comptime doing: []const u8) ProjectionError {
+    return ctx.failFmt(mapFsError(err), subject, "failed to " ++ doing ++ " ({s})", .{@errorName(err)});
 }
 
 fn mapFsError(err: anyerror) ProjectionError {
@@ -320,7 +317,7 @@ test "deriveFromPayload collects canonical leaf paths and excludes profile-speci
     defer meta_file.close(path_mod.currentIo());
     try meta_file.writeStreamingAll(path_mod.currentIo(), "ignored");
 
-    var data = try deriveFromPayload(test_env.ctx.allocator, root);
+    var data = try deriveFromPayload(&test_env.ctx, root);
     defer data.deinit();
 
     try std.testing.expectEqual(@as(usize, 2), data.paths.items.len);
@@ -347,7 +344,7 @@ test "deriveFromPayload rejects usr/local paths" {
     defer local_file.close(path_mod.currentIo());
     try local_file.writeStreamingAll(path_mod.currentIo(), "tool");
 
-    try std.testing.expectError(ProjectionError.InvalidInput, deriveFromPayload(test_env.ctx.allocator, root));
+    try std.testing.expectError(ProjectionError.InvalidInput, deriveFromPayload(&test_env.ctx, root));
 }
 
 test "decode rejects an entry count the file cannot hold without reserving memory for it" {
@@ -378,7 +375,7 @@ test "projection.v1 round-trips canonical path tables" {
     const root = try std.fs.path.join(test_env.ctx.allocator, &.{ test_env.path, "projection-roundtrip" });
     defer test_env.ctx.allocator.free(root);
     try path_mod.ensureDirExists(root);
-    try writeFile(test_env.ctx.allocator, root, &data);
+    try writeFile(&test_env.ctx, root, &data);
 
     var decoded = try readFile(test_env.ctx.allocator, root);
     defer decoded.deinit();
@@ -386,4 +383,22 @@ test "projection.v1 round-trips canonical path tables" {
     try std.testing.expect(data.eql(&decoded));
     try std.testing.expectEqualStrings("usr/bin/tool", decoded.paths.items[0]);
     try std.testing.expectEqualStrings("usr/share/doc/readme.txt", decoded.paths.items[1]);
+}
+
+test "a projection index that does not fit on the disk says so" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+    try test_env.tmp.dir.createDirPath(io, ".mere");
+    try test_env.tmp.dir.symLink(io, "/dev/full", ".mere/projection.v1", .{});
+    var data = Data.init(ctx.allocator);
+    defer data.deinit();
+    try data.addPath("usr/bin/tool");
+    try std.testing.expectError(error.FileSystem, writeFile(ctx, test_env.path, &data));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = ".mere/projection.v1", .details = "NoSpaceLeft" });
 }

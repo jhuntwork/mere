@@ -2,7 +2,6 @@ const std = @import("std");
 const archive = @import("archive.zig");
 const p = @import("path.zig");
 const filetype = @import("filetype.zig");
-const zstd_c = @import("zstd_c.zig");
 const Context = @import("mere.zig").Context;
 const errors = @import("errors.zig");
 

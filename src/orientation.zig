@@ -135,20 +135,21 @@ fn reason(ctx: *Context, a: std.mem.Allocator, err: anyerror) error{OutOfMemory}
 fn system(ctx: *Context, a: std.mem.Allocator, store_root: []const u8) error{OutOfMemory}!Part(System) {
     ctx.resetDiagnostics();
     const profile_dir = try std.fs.path.join(a, &.{ ctx.root_path, "mere", "profiles", "system" });
-    const current = generation.getCurrentGeneration(profile_dir) catch |err| return .{ .unreadable = try reason(ctx, a, err) };
-    const generations = generation.listGenerations(a, store_root, profile_dir) catch |err| switch (err) {
+    const current = generation.getCurrentGeneration(ctx, profile_dir) catch |err| return .{ .unreadable = try reason(ctx, a, err) };
+    const generations = generation.listGenerations(ctx, store_root, profile_dir) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // `store init --no-defaults` makes it; a root without it has none.
         error.ProfilesNotFound => &[_]u32{},
         else => return .{ .unreadable = try reason(ctx, a, err) },
     };
+    defer ctx.allocator.free(generations);
     const packages: ?usize = if (current) |n| blk: {
         const gen_dir = try a.print("{s}/gen-{d}", .{ profile_dir, n });
-        var manifest = generation.readManifest(a, store_root, gen_dir) catch |err| switch (err) {
+        var manifest = generation.readManifest(ctx, store_root, gen_dir) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Only the count is left out; `mere doctor` says what is wrong.
             else => {
-                ctx.debug("system gen-{d}: manifest not read: {s}", .{ n, @errorName(err) });
+                ctx.debug("system gen-{d}: manifest not read: {s}", .{ n, ctx.reasonFor(err) });
                 ctx.resetDiagnostics();
                 break :blk null;
             },
