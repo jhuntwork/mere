@@ -364,8 +364,9 @@ pub fn publish(ctx: *Context, dev_repo_dir: []const u8, output_dir: []const u8) 
         const already_exists = try packageExistsInDb(ctx, staged.db, pkg);
         if (already_exists) continue;
 
-        const dest_path = import_mod.storeArtifactAtomically(ctx, pkg, source_path, output_dir) catch {
-            return ctx.fail(ReleaseError.FileSystem, pkg.name orelse "unknown", "failed to publish package archive to release output");
+        const dest_path = import_mod.storeArtifactAtomically(ctx, pkg, source_path, output_dir) catch |err| return switch (err) {
+            error.OutOfMemory => ReleaseError.OutOfMemory,
+            else => ctx.remapOrFail(err, ReleaseError.FileSystem, pkg.name orelse "unknown", "failed to publish package archive to release output"),
         };
         ctx.allocator.free(dest_path);
 

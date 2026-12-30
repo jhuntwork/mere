@@ -142,6 +142,7 @@ pub fn loadTrustedFingerprints(ctx: *Context) !std.ArrayList([]const u8) {
             errdefer ctx.allocator.free(fp);
             try fingerprints.append(ctx.allocator, fp);
         } else |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
             // Having no key of one's own is not a failure.
             ctx.debug("~/.mere/keys/mere.pub is not trusted: {s}", .{ctx.reasonFor(err)});
             ctx.diagnostic_context = prior_record;
@@ -151,6 +152,7 @@ pub fn loadTrustedFingerprints(ctx: *Context) !std.ArrayList([]const u8) {
     const auto_trusted_count = fingerprints.items.len;
 
     const trusted_path = userTrustedKdlPath(ctx) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         ctx.debug("failed to get trusted.kdl path: {}", .{err});
         return fingerprints;
     };
@@ -172,10 +174,7 @@ pub fn loadTrustedFingerprints(ctx: *Context) !std.ArrayList([]const u8) {
         return fingerprints;
     }
 
-    const content = ctx.allocator.alloc(u8, @intCast(stat.size)) catch |err| {
-        ctx.debug("failed to allocate trusted.kdl buffer: {}", .{err});
-        return fingerprints;
-    };
+    const content = try ctx.allocator.alloc(u8, @intCast(stat.size));
     defer ctx.allocator.free(content);
 
     const bytes_read = file.readPositionalAll(io, content, 0) catch |err| {
@@ -188,6 +187,7 @@ pub fn loadTrustedFingerprints(ctx: *Context) !std.ArrayList([]const u8) {
     }
 
     var nodes = kdl.parseDocument(ctx.allocator, content) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
         ctx.debug("failed to parse trusted.kdl: {}", .{err});
         return fingerprints;
     };
@@ -250,36 +250,17 @@ fn appendDiscoveredLocalRepoCaches(ctx: *Context, repocaches: *std.ArrayList(*Re
         defer ctx.allocator.free(repo_dir_path);
 
         // Flat layout: repo.db at root
-        const active_db_path, const active_sig_path, const cache_dir_path = blk: {
-            const flat_db = std.fs.path.join(ctx.allocator, &.{ repo_dir_path, repo_history.REPO_DB_FILENAME }) catch continue;
-            const flat_sig = std.fs.path.join(ctx.allocator, &.{ repo_dir_path, repo_history.REPO_SIG_FILENAME }) catch {
-                ctx.allocator.free(flat_db);
-                continue;
-            };
-
-            const flat_db_exists = blk2: {
-                std.Io.Dir.accessAbsolute(path_mod.currentIo(), flat_db, .{}) catch break :blk2 false;
-                break :blk2 true;
-            };
-
-            if (!flat_db_exists) {
-                ctx.allocator.free(flat_db);
-                ctx.allocator.free(flat_sig);
-                continue;
-            }
-
-            break :blk .{ flat_db, flat_sig, try ctx.allocator.dupe(u8, repo_dir_path) };
-        };
+        const active_db_path = try std.fs.path.join(ctx.allocator, &.{ repo_dir_path, repo_history.REPO_DB_FILENAME });
         defer ctx.allocator.free(active_db_path);
+        const active_sig_path = try std.fs.path.join(ctx.allocator, &.{ repo_dir_path, repo_history.REPO_SIG_FILENAME });
         defer ctx.allocator.free(active_sig_path);
-        defer ctx.allocator.free(cache_dir_path);
 
-        std.Io.Dir.accessAbsolute(path_mod.currentIo(), active_db_path, .{}) catch {
-            ctx.debug("skipping {s}: missing db", .{repo_name});
+        std.Io.Dir.accessAbsolute(path_mod.currentIo(), active_db_path, .{}) catch |err| {
+            ctx.debug("skipping local repo {s}: cannot use its db ({s})", .{ repo_name, @errorName(err) });
             continue;
         };
-        std.Io.Dir.accessAbsolute(path_mod.currentIo(), active_sig_path, .{}) catch {
-            ctx.debug("skipping {s}: missing db signature", .{repo_name});
+        std.Io.Dir.accessAbsolute(path_mod.currentIo(), active_sig_path, .{}) catch |err| {
+            ctx.debug("skipping local repo {s}: cannot use its db signature ({s})", .{ repo_name, @errorName(err) });
             continue;
         };
 
@@ -290,7 +271,7 @@ fn appendDiscoveredLocalRepoCaches(ctx: *Context, repocaches: *std.ArrayList(*Re
 
         const prior_record = ctx.diagnostic_context;
         var verify_result = sign.verifyWithTrustedFingerprints(ctx, active_db_path, active_sig_path, trusted_fps.items, loaded_keys.items) catch |err| {
-            if (err == error.OutOfMemory) return err;
+            if (err == error.OutOfMemory) return error.OutOfMemory;
             ctx.debug("skipping local repo {s}: signature verification failed: {s}", .{ repo_name, ctx.reasonFor(err) });
             ctx.diagnostic_context = prior_record;
             continue;
@@ -298,23 +279,19 @@ fn appendDiscoveredLocalRepoCaches(ctx: *Context, repocaches: *std.ArrayList(*Re
         verify_result.deinit(ctx.allocator);
 
         // Build a file:// URL pointing at the directory containing repo.db
-        const url = ctx.allocator.print("file://{s}", .{cache_dir_path}) catch continue;
+        const url = try ctx.allocator.print("file://{s}", .{repo_dir_path});
         defer ctx.allocator.free(url);
 
-        const rc_ptr = ctx.allocator.create(RepoCache) catch {
-            continue;
-        };
-
-        rc_ptr.* = RepoCache.init(ctx, repo_name, url, trusted_fps.items, 50) catch {
+        try repocaches.ensureUnusedCapacity(ctx.allocator, 1);
+        const rc_ptr = try ctx.allocator.create(RepoCache);
+        rc_ptr.* = RepoCache.init(ctx, repo_name, url, trusted_fps.items, 50) catch |err| {
             ctx.allocator.destroy(rc_ptr);
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            ctx.debug("skipping local repo {s}: {s}", .{ repo_name, ctx.reasonFor(err) });
+            ctx.diagnostic_context = prior_record;
             continue;
         };
-
-        repocaches.append(ctx.allocator, rc_ptr) catch {
-            rc_ptr.*.deinit();
-            ctx.allocator.destroy(rc_ptr);
-            continue;
-        };
+        repocaches.appendAssumeCapacity(rc_ptr);
         ctx.debug("discovered local repo overlay: {s}", .{repo_name});
     }
 }
@@ -486,6 +463,33 @@ test "resolveUserTrustedKdlPath errors when home directory missing" {
     try std.testing.expectError(error.InvalidConfig, resolveUserTrustedKdlPath(std.testing.allocator, null));
 }
 
+/// Fails one allocation and then recovers, so that nothing after it reports
+/// the failure in place of the code that saw it.
+const FailOnce = struct {
+    countdown: ?usize = null,
+
+    fn allocator(self: *FailOnce) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *FailOnce = @ptrCast(@alignCast(ptr));
+        if (self.countdown) |left| {
+            self.countdown = if (left == 0) null else left - 1;
+            if (left == 0) return null;
+        }
+        return std.testing.allocator.rawAlloc(len, alignment, ra);
+    }
+    fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) bool {
+        return std.testing.allocator.rawResize(memory, alignment, len, ra);
+    }
+    fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ra: usize) ?[*]u8 {
+        return std.testing.allocator.rawRemap(memory, alignment, len, ra);
+    }
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        std.testing.allocator.rawFree(memory, alignment, ra);
+    }
+};
+
 test "appendDiscoveredLocalRepoCaches finds valid repositories" {
     var test_env = try @import("test_helpers.zig").createTestEnv();
     defer {
@@ -547,6 +551,33 @@ test "appendDiscoveredLocalRepoCaches finds valid repositories" {
     try std.testing.expectEqualStrings("testrepo", repocaches.items[0].name);
     try std.testing.expectEqual(@as(u8, 50), repocaches.items[0].priority);
     try std.testing.expect(repocaches.items[0].is_local);
+
+    // Running out of memory is reported; it does not hide the repository.
+    var failed: usize = 0;
+    var index: usize = 0;
+    while (true) : (index += 1) {
+        var failing = FailOnce{};
+        var ctx = @import("mere.zig").Context.init(failing.allocator(), test_env.path);
+        defer ctx.deinit();
+        ctx.home_dir = test_env.ctx.home_dir;
+        failing.countdown = index;
+        var found: std.ArrayList(*RepoCache) = .empty;
+        defer {
+            for (found.items) |rc| {
+                rc.deinit();
+                ctx.allocator.destroy(rc);
+            }
+            found.deinit(ctx.allocator);
+        }
+        if (appendDiscoveredLocalRepoCaches(&ctx, &found)) |_| {
+            try std.testing.expectEqual(@as(usize, 1), found.items.len);
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            failed += 1;
+        }
+        if (failing.countdown != null) break;
+    }
+    try std.testing.expect(failed > 0);
 }
 
 test "appendDiscoveredLocalRepoCaches skips directories without db" {

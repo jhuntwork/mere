@@ -1083,6 +1083,8 @@ const TestHttpServer = struct {
             try w.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
         } else if (std.mem.eql(u8, route, "/redirect")) {
             try w.writeAll("HTTP/1.1 302 Found\r\nLocation: /data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        } else if (std.mem.eql(u8, route, "/bad-redirect")) {
+            try w.writeAll("HTTP/1.1 302 Found\r\nLocation: //host:port/data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         } else if (std.mem.eql(u8, route, "/loop")) {
             try w.writeAll("HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         } else if (std.mem.eql(u8, route, "/stall")) {
@@ -1399,4 +1401,26 @@ test "a file that may not be used is a permission failure" {
         try std.testing.expectEqual(error.PermissionDenied, err);
         try errors.expectExplained(&ctx, err, .{ .subject = "/cache/source.part", .details = @errorName(cause) });
     }
+}
+
+test "a redirect to an invalid address says what is wrong with it" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    var server: TestHttpServer = undefined;
+    try server.start();
+    defer server.stop();
+    const http_client = try HttpTransferClient.init(ctx, "mere-test");
+    defer HttpTransferClient.cleanupFn(ctx, http_client);
+    var url_buf: [128]u8 = undefined;
+    const dest = try std.fs.path.join(allocator, &.{ test_env.path, "out" });
+    defer allocator.free(dest);
+
+    try std.testing.expectError(error.Network, downloadFile(http_client.client(), ctx, try server.url(&url_buf, "/bad-redirect"), dest, .{ .allow_resume = false }));
+    try errors.expectExplained(ctx, error.Network, .{ .details = "redirect to an invalid address (UnexpectedCharacter)" });
 }

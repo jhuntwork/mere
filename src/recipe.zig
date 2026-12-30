@@ -5,6 +5,7 @@ const path = @import("path.zig");
 const ns = @import("namespace.zig");
 const package = @import("package.zig");
 const errors = @import("errors.zig");
+const version_mod = @import("version.zig");
 const kdl_schema = @import("kdl_schema.zig");
 
 const Std = errors.StandardErrors;
@@ -53,7 +54,7 @@ pub fn parse(ctx: *mere.Context, recipe_buf: []const u8) !Recipe {
     var found_recipe = false;
     for (nodes.items) |*node| {
         if (std.mem.eql(u8, node.name, "recipe")) {
-            try parseKdlRecipeNode(allocator, node, &recipe);
+            try parseKdlRecipeNode(ctx, allocator, node, &recipe);
             found_recipe = true;
         } else if (std.mem.eql(u8, node.name, "vars")) {
             try parseKdlVarsNode(allocator, node, &recipe.vars);
@@ -181,16 +182,20 @@ fn rewriteParseDiagnosticSubject(ctx: *mere.Context, abs_path: []const u8) void 
 }
 
 /// Parse the recipe {} node for metadata
-fn parseKdlRecipeNode(allocator: std.mem.Allocator, node: *const kdl.Node, recipe: *Recipe) !void {
+fn parseKdlRecipeNode(ctx: *mere.Context, allocator: std.mem.Allocator, node: *const kdl.Node, recipe: *Recipe) !void {
     // Required fields
     const name = node.getChildString("name") orelse return RecipeError.MissingKey;
     recipe.name = try allocator.dupe(u8, name);
 
     const version = node.getChildString("version") orelse return RecipeError.MissingKey;
+    // Nothing could compare a package built with it, so refuse it here.
+    _ = version_mod.parseEpoch(version) catch |err| switch (err) {
+        error.InvalidInput => return ctx.failFmt(RecipeError.InvalidInput, "recipe node", "malformed version '{s}': what comes before the colon must be a number, with a version after it", .{version}),
+    };
     recipe.version = try allocator.dupe(u8, version);
 
     const release = node.getChildInt("release") orelse return RecipeError.MissingKey;
-    if (release < 0 or release > 0xFFFFFFFF) return RecipeError.InvalidInput;
+    if (release < 0 or release > 0xFFFFFFFF) return ctx.failFmt(RecipeError.InvalidInput, "recipe node", "release {d} is not between 0 and 4294967295", .{release});
     recipe.release = @intCast(release);
 
     // Optional fields
@@ -1784,4 +1789,27 @@ test "parse rejects a relative generation realizer executable" {
         \\}
     ;
     try std.testing.expectError(RecipeError.InvalidInput, parse(&test_env.ctx, input));
+}
+
+test "parse: a version or release that cannot be used is refused" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const cases = [_]struct { fields: []const u8, details: []const u8 }{
+        .{ .fields = "version \"abc:1.0\"\n release 1", .details = "malformed version 'abc:1.0'" },
+        .{ .fields = "version \"1:\"\n release 1", .details = "malformed version '1:'" },
+        .{ .fields = "version \"1.0\"\n release -1", .details = "release -1 " },
+    };
+    for (cases) |case| {
+        const text = try allocator.print("recipe {{\n name \"foo\"\n {s}\n}}\nbuild {{\n script \"make\"\n}}\npackage \"foo\" {{\n files \"*\"\n}}\n", .{case.fields});
+        defer allocator.free(text);
+        try std.testing.expectError(RecipeError.InvalidInput, parse(ctx, text));
+        try errors.expectExplained(ctx, error.InvalidInput, .{ .subject = "recipe node", .details = case.details });
+        ctx.resetDiagnostics();
+    }
 }
