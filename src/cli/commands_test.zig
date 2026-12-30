@@ -824,6 +824,10 @@ test "pin add fails without ever touching gc-roots when the store lock can't be 
     // Without the store-lock fix, pin.create() would run and this add
     // would legitimately succeed (the store path is real and unpinned).
     try testing.expect(!result.success);
+    const lock_path = try std.fs.path.join(testing.allocator, &.{ mere_dir, ".lock" });
+    defer testing.allocator.free(lock_path);
+    try testing.expectEqualStrings(lock_path, result.failure.?.subject.?);
+    try testing.expectEqualStrings("the store lock could not be taken: FileNotFound", result.failure.?.detail.?);
 
     // Confirm gc-roots was never created: pin.create() never ran because
     // the store lock was never acquired.

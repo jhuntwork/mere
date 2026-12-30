@@ -230,32 +230,81 @@ pub const Context = struct {
         const lock_file = try path.openLockFile(lock_path);
         const lock_fd = lock_file.handle;
 
-        // Try non-blocking first so we can tell the user we're waiting
-        // rather than appearing to hang if another mere process holds it.
-        if (std.posix.errno(std.c.flock(lock_fd, std.c.LOCK.EX | std.c.LOCK.NB)) != .SUCCESS) {
-            self.info("waiting for store lock (another mere process may be running)...", .{});
-            if (std.posix.errno(std.c.flock(lock_fd, std.c.LOCK.EX)) != .SUCCESS) {
-                _ = std.c.close(lock_fd);
-                return error.Locked;
-            }
-        }
+        errdefer _ = std.c.close(lock_fd);
+        try self.lockFile(lock_fd, "waiting for store lock (another mere process may be running)...");
 
         self.store_lock_fd = lock_fd;
         self.store_lock_depth = 1;
     }
 
+    /// Take an exclusive flock on `fd`, saying `waiting` when another process
+    /// holds it. A held lock is waited for, so an error always means that the
+    /// lock cannot be taken at all, never that it is busy.
+    fn lockFile(self: *Context, fd: std.posix.fd_t, comptime waiting: []const u8) !void {
+        // Try non-blocking first so we can tell the user we're waiting
+        // rather than appearing to hang if another mere process holds it.
+        var operation: c_int = std.c.LOCK.EX | std.c.LOCK.NB;
+        while (true) switch (std.posix.errno(std.c.flock(fd, operation))) {
+            .SUCCESS => return,
+            .INTR => {},
+            .AGAIN => {
+                self.info(waiting, .{});
+                operation = std.c.LOCK.EX;
+            },
+            else => |errno| return flockError(errno),
+        };
+    }
+
+    const FlockError = error{
+        FileLocksUnsupported,
+        NoLocksAvailable,
+        BadFileDescriptor,
+        InputOutput,
+        StaleFileHandle,
+        AccessDenied,
+        Unexpected,
+    };
+
+    fn flockError(errno: std.posix.E) FlockError {
+        return switch (errno) {
+            .OPNOTSUPP, .NOSYS => error.FileLocksUnsupported,
+            // NFS reports this for a lock file opened without write access.
+            .BADF => error.BadFileDescriptor,
+            .IO => error.InputOutput,
+            .STALE => error.StaleFileHandle,
+            .ACCES, .PERM => error.AccessDenied,
+            // Also what NFS reports when it cannot reach its lock service.
+            .NOLCK => error.NoLocksAvailable,
+            else => error.Unexpected,
+        };
+    }
+
     /// Acquire the store lock for a public mutating library operation.
     ///
-    /// The low-level lock API preserves the original `error.Locked` result
-    /// for CLI callers. Library operations expose the repository's standard
-    /// error vocabulary instead, so callers do not need to know about the
-    /// lock implementation or accidentally omit the lock altogether.
+    /// `acquireStoreLock` returns the system's error and records nothing, for
+    /// callers that can go on without the lock. Library operations cannot, so
+    /// this records why it failed and returns the repository's standard error
+    /// vocabulary, and callers do not need to know about the lock
+    /// implementation or accidentally omit the lock altogether.
     pub fn acquireStoreLockForMutation(self: *Context) error{ OutOfMemory, FileSystem, PermissionDenied }!void {
-        self.acquireStoreLock() catch |lock_err| return switch (lock_err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => error.PermissionDenied,
-            else => error.FileSystem,
+        self.acquireStoreLock() catch |lock_err| {
+            const failure = switch (lock_err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => error.PermissionDenied,
+                else => error.FileSystem,
+            };
+            self.recordStoreLockFailure(lock_err, failure);
+            return failure;
         };
+    }
+
+    /// Record that `cause` kept the store lock from being taken, to explain
+    /// `failure`, the error the caller returns for it.
+    pub fn recordStoreLockFailure(self: *Context, cause: anyerror, failure: anyerror) void {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const lock_path = std.mem.print(&buffer, "{s}/mere/.lock", .{std.mem.trimEnd(u8, self.root_path, "/")}) catch self.root_path;
+        self.setDiagnosticContextFmt(lock_path, "the store lock could not be taken: {s}", .{@errorName(cause)});
+        self.bindDiagnostic(failure, null, null);
     }
 
     /// Release a previously acquired store lock. No-op if not held.
@@ -291,13 +340,8 @@ pub const Context = struct {
         const lock_file = try path.openLockFile(lock_path);
         const lock_fd = lock_file.handle;
 
-        if (std.posix.errno(std.c.flock(lock_fd, std.c.LOCK.EX | std.c.LOCK.NB)) != .SUCCESS) {
-            self.info("waiting for build cache lock (another mere process may be running)...", .{});
-            if (std.posix.errno(std.c.flock(lock_fd, std.c.LOCK.EX)) != .SUCCESS) {
-                _ = std.c.close(lock_fd);
-                return error.Locked;
-            }
-        }
+        errdefer _ = std.c.close(lock_fd);
+        try self.lockFile(lock_fd, "waiting for build cache lock (another mere process may be running)...");
 
         self.build_cache_lock_fd = lock_fd;
         self.build_cache_lock_depth = 1;
@@ -627,6 +671,96 @@ test "Context.acquireStoreLockForMutation is reentrant for library callers" {
     test_env.ctx.releaseStoreLock();
     test_env.ctx.releaseStoreLock();
     try std.testing.expectEqual(@as(u32, 0), test_env.ctx.store_lock_depth);
+}
+
+test "a store lock that cannot be taken is explained to operations that need it" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const mere_dir = try std.fs.path.join(std.testing.allocator, &.{ test_env.path, "mere" });
+    defer std.testing.allocator.free(mere_dir);
+    const lock_path = try std.fs.path.join(std.testing.allocator, &.{ mere_dir, ".lock" });
+    defer std.testing.allocator.free(lock_path);
+
+    // A dangling link can be neither opened nor created, even by root.
+    var dir = try path.makePathAndOpenDir(mere_dir);
+    defer dir.close(path.currentIo());
+    try dir.symLink(path.currentIo(), "missing-dir/lock", ".lock", .{});
+
+    // A caller that can do without the lock keeps the record it had.
+    ctx.recordFailure(error.CorruptData, "subject", "details");
+    try std.testing.expectError(error.FileNotFound, ctx.acquireStoreLock());
+    try errors.expectExplained(ctx, error.CorruptData, .{ .subject = "subject", .details = "details" });
+    ctx.resetDiagnostics();
+
+    try std.testing.expectError(error.FileSystem, ctx.acquireStoreLockForMutation());
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = lock_path, .details = "the store lock could not be taken: FileNotFound" });
+    ctx.resetDiagnostics();
+
+    // The record survives an operation's own mapping of the error.
+    var manifest = generation.GenerationManifest.init(std.testing.allocator, 1);
+    defer manifest.deinit();
+    try std.testing.expectError(error.FileSystem, generation.writeManifest(ctx, mere_dir, &manifest));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = lock_path });
+    try std.testing.expectEqual(@as(u32, 0), ctx.store_lock_depth);
+}
+
+test "a lock another process holds is waited for, and the wait is announced" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    try ctx.acquireStoreLock();
+    ctx.releaseStoreLock();
+    const lock_path = try std.fs.path.join(std.testing.allocator, &.{ test_env.path, "mere", ".lock" });
+    defer std.testing.allocator.free(lock_path);
+    const rival = try std.Io.Dir.openFileAbsolute(path.currentIo(), lock_path, .{});
+    defer rival.close(path.currentIo());
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.c.flock(rival.handle, std.c.LOCK.EX | std.c.LOCK.NB)));
+
+    // The rival lets go when the wait is announced, so the test only gets
+    // past the blocking flock if the announcement came first.
+    const Releaser = struct {
+        emitter: ui.Emitter = .{ .emitFn = onEmit },
+        fd: std.posix.fd_t,
+        announced: u32 = 0,
+
+        fn onEmit(emitter: *ui.Emitter, _: ui.Event) void {
+            const self: *@This() = @fieldParentPtr("emitter", emitter);
+            self.announced += 1;
+            _ = std.c.flock(self.fd, std.c.LOCK.UN);
+        }
+    };
+    var releaser: Releaser = .{ .fd = rival.handle };
+    ctx.custom_emitter = &releaser.emitter;
+    defer ctx.custom_emitter = null;
+
+    try ctx.acquireStoreLock();
+    defer ctx.releaseStoreLock();
+    try std.testing.expectEqual(@as(u32, 1), releaser.announced);
+}
+
+test "a lock the system refuses is not reported as held by another command" {
+    var ctx = Context.init(std.testing.allocator, "/");
+    defer ctx.deinit();
+    try std.testing.expectError(error.BadFileDescriptor, ctx.lockFile(-1, "waiting"));
+    for ([_]std.posix.E{ .OPNOTSUPP, .NOSYS, .NOLCK, .BADF, .IO, .STALE, .ACCES, .PERM }) |errno| {
+        const failure = Context.flockError(errno);
+        try std.testing.expect(errors.Code.of(failure) != .store_locked);
+        // The name is all the user is told, so it has to say something.
+        try std.testing.expect(failure != error.Unexpected);
+        try std.testing.expect(!std.mem.eql(u8, "unknown error", errors.getUserFriendlyMessage(failure)));
+    }
+
+    ctx.recordStoreLockFailure(error.AccessDenied, error.PermissionDenied);
+    try errors.expectExplained(&ctx, error.PermissionDenied, .{ .subject = "/mere/.lock", .details = "AccessDenied" });
 }
 
 test "Context.acquireStoreLock actually excludes a second independent lock holder" {

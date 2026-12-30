@@ -107,7 +107,10 @@ pub fn clear(
     const cache_root = try buildCacheRoot(allocator, ctx);
     defer allocator.free(cache_root);
 
-    ctx.acquireBuildCacheLock(cache_root) catch |err| return mapFsError(err);
+    ctx.acquireBuildCacheLock(cache_root) catch |err| {
+        ctx.setDiagnosticContextFmt(cache_root, "failed to acquire build cache lock ({s})", .{@errorName(err)});
+        return mapFsError(err);
+    };
     defer ctx.releaseBuildCacheLock();
 
     const io = path_mod.currentIo();
@@ -1877,6 +1880,27 @@ fn mapFsError(err: anyerror) CacheError {
 
 fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
+}
+
+test "clearing the build cache says why its lock could not be taken" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const cache_root = try buildCacheRoot(ctx.allocator, ctx);
+    defer ctx.allocator.free(cache_root);
+    try std.testing.expect(std.mem.startsWith(u8, cache_root, test_env.path));
+    var dir = try path_mod.makePathAndOpenDir(cache_root);
+    defer dir.close(path_mod.currentIo());
+    try dir.symLink(path_mod.currentIo(), "missing-dir/lock", ".lock", .{});
+
+    try std.testing.expectError(error.FileSystem, clear(ctx.allocator, ctx));
+    const record = ctx.diagnostic_context orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(cache_root, record.subject.?);
+    try std.testing.expectEqualStrings("failed to acquire build cache lock (FileNotFound)", record.details.?);
 }
 
 test "build_cache stores and restores a source tree" {
