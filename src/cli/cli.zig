@@ -81,7 +81,7 @@ pub const CLI = struct {
     pub fn execute(self: *CLI, args: []const []const u8, ctx: *mere.Context) u8 {
         self.json = .{ .enabled = wantsJson(args) };
         var stdout_buffer: [4096]u8 = undefined;
-        var stdout_writer = std.Io.File.stdout().writer(path.currentIo(), &stdout_buffer);
+        var stdout_writer = std.Io.File.stdout().writerStreaming(path.currentIo(), &stdout_buffer);
         self.out = self.result_out orelse &stdout_writer.interface;
 
         const exit_code = self.runToDocument(args, ctx);
@@ -942,7 +942,7 @@ pub const CLI = struct {
     /// Show help for the root command
     fn showRootHelp(self: *CLI) !void {
         var stdout_buffer: [4096]u8 = undefined;
-        var stdout_writer = std.Io.File.stdout().writer(path.currentIo(), &stdout_buffer);
+        var stdout_writer = std.Io.File.stdout().writerStreaming(path.currentIo(), &stdout_buffer);
         const stdout = self.help_out orelse &stdout_writer.interface;
 
         // Get top-level commands
@@ -972,7 +972,7 @@ pub const CLI = struct {
     /// Show help for a specific command
     fn showCommandHelp(self: *CLI, cmd: *const command.Command, command_path: []const []const u8) !void {
         var stdout_buffer: [4096]u8 = undefined;
-        var stdout_writer = std.Io.File.stdout().writer(path.currentIo(), &stdout_buffer);
+        var stdout_writer = std.Io.File.stdout().writerStreaming(path.currentIo(), &stdout_buffer);
         const stdout = self.help_out orelse &stdout_writer.interface;
 
         // Get subcommands
@@ -1028,7 +1028,7 @@ pub const CLI = struct {
     /// Handle version requests
     fn handleVersionRequest(self: *CLI, ctx: *mere.Context) u8 {
         var stdout_buffer: [1024]u8 = undefined;
-        var stdout_writer = std.Io.File.stdout().writer(path.currentIo(), &stdout_buffer);
+        var stdout_writer = std.Io.File.stdout().writerStreaming(path.currentIo(), &stdout_buffer);
         const stdout = self.help_out orelse &stdout_writer.interface;
         stdout.print("mere {s}\n", .{command.build_zon.version}) catch return writeFailed(ctx);
         stdout.flush() catch return writeFailed(ctx);

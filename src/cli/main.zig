@@ -96,8 +96,11 @@ pub fn main(init: std.process.Init) !void {
     const stderr_tty = stderr_file.isTty(init.io) catch false;
     var stdout_buf: [4096]u8 = undefined;
     var stderr_buf: [4096]u8 = undefined;
-    var stdout_writer = stdout_file.writer(init.io, &stdout_buf);
-    var stderr_writer = stderr_file.writer(init.io, &stderr_buf);
+    // Streaming, here and wherever else mere writes to stdout or stderr. The
+    // default writer keeps its own offset, starting at 0, so in a file shared
+    // with other output it would overwrite what is already there.
+    var stdout_writer = stdout_file.writerStreaming(init.io, &stdout_buf);
+    var stderr_writer = stderr_file.writerStreaming(init.io, &stderr_buf);
     const no_color = init.environ_map.contains("NO_COLOR");
     var global_options = cli.CLI.prescanGlobalFlags(allocator, args[1..], &global_flags) catch cli.CLI.PrescanResult{
         .verbose = false,
