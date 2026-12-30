@@ -304,9 +304,14 @@ pub fn build(b: *std.Build) void {
         .{ .name = "zstd_c", .path = "src/zstd_c.zig" },
     };
 
-    // Main test step uses all_tests.zig to run each test exactly once
-    const test_step = b.step("test", "Run all tests");
-    const all_tests_run = createTestStep(b, .{ .name = "all", .path = "src/all_tests.zig" }, target, optimize, sqlite_lib, ckdl_lib, vendored, c_modules, mere_module, zon_module);
+    // Main test step uses all_tests.zig to run each test exactly once.
+    // With -Dtest-filter it runs only the tests that match, without the checks
+    // that are not Zig tests.
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only tests whose name contains this text (repeatable)") orelse &.{};
+    const test_step = b.step("test", "Run all tests, or those matching -Dtest-filter");
+    const all_tests_run = createTestStep(b, .{ .name = "all", .path = "src/all_tests.zig", .filters = test_filters }, target, optimize, sqlite_lib, ckdl_lib, vendored, c_modules, mere_module, zon_module);
+    // A filtered run always executes: a cached one does not say which tests ran.
+    all_tests_run.has_side_effects = test_filters.len > 0;
     test_step.dependOn(&all_tests_run.step);
 
     // Error-drop check: each source file has a recorded count of `catch {}`,
@@ -326,9 +331,32 @@ pub fn build(b: *std.Build) void {
     check_error_drops.addArg("check");
     check_error_drops.addDirectoryArg(b.path("src"));
     check_error_drops.addFileArg(b.path(error_drops_baseline));
-    test_step.dependOn(&check_error_drops.step);
-    const error_drops_tests = b.addTest(.{ .root_module = error_drops.root_module });
-    test_step.dependOn(&b.addRunArtifact(error_drops_tests).step);
+    if (test_filters.len == 0) test_step.dependOn(&check_error_drops.step);
+    const error_drops_tests = b.addTest(.{ .root_module = error_drops.root_module, .filters = test_filters });
+    const run_error_drops_tests = b.addRunArtifact(error_drops_tests);
+    run_error_drops_tests.has_side_effects = test_filters.len > 0;
+    test_step.dependOn(&run_error_drops_tests.step);
+
+    // Test-root check: a filter must be able to reach every test. Like the
+    // error-drop check it runs every time. It also runs with a filter, which
+    // is when a test it reports would silently be left out.
+    const test_roots = b.addExecutable(.{
+        .name = "test_roots",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tools/test_roots.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const check_test_roots = b.addRunArtifact(test_roots);
+    check_test_roots.addDirectoryArg(b.path("src"));
+    check_test_roots.addArgs(&.{ "tools/error_drops.zig", "tools/test_roots.zig", "performance_baseline.zig" });
+    for (test_modules) |test_module| {
+        if (std.mem.startsWith(u8, test_module.path, "src/cli/")) check_test_roots.addArg(test_module.path["src/".len..]);
+    }
+    test_step.dependOn(&check_test_roots.step);
+    const run_test_roots_tests = b.addRunArtifact(b.addTest(.{ .root_module = test_roots.root_module, .filters = test_filters }));
+    run_test_roots_tests.has_side_effects = test_filters.len > 0;
+    test_step.dependOn(&run_test_roots_tests.step);
 
     const update_error_drops = b.addRunArtifact(error_drops);
     update_error_drops.addArg("update");
@@ -347,13 +375,16 @@ pub fn build(b: *std.Build) void {
     shared_output.addArtifactArg(mere);
     shared_output.expectExitCode(0);
     b.step("test-shared-output", "Check that mere adds to a file other commands write to").dependOn(&shared_output.step);
-    test_step.dependOn(&shared_output.step);
+    if (test_filters.len == 0) test_step.dependOn(&shared_output.step);
 
     // Individual test steps for running specific module tests. Files under
     // src/cli/ import the library as the "mere" module, so all_tests.zig
     // cannot reach them; the main step runs those roots separately.
-    for (test_modules) |test_module| {
+    for (test_modules) |default_module| {
+        var test_module = default_module;
+        if (test_filters.len > 0) test_module.filters = test_filters;
         const run_test = createTestStep(b, test_module, target, optimize, sqlite_lib, ckdl_lib, vendored, c_modules, mere_module, zon_module);
+        run_test.has_side_effects = test_filters.len > 0;
         if (std.mem.startsWith(u8, test_module.path, "src/cli/")) {
             test_step.dependOn(&run_test.step);
         }

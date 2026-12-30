@@ -4050,9 +4050,13 @@ test "doctor with warnings and no problems succeeds, its report the result" {
     try testing.expect(result.payload.?.doctor == report);
 }
 
+// Every file below src/cli with tests, for the reason src/all_tests.zig gives.
 test {
-    _ = topics;
-    _ = orientation_view;
+    _ = @import("topics.zig");
+    _ = @import("orientation.zig");
+    _ = @import("cli.zig");
+    _ = @import("sync_options.zig");
+    _ = @import("commands/shell.zig");
 }
 
 /// The real command tree, with help, results and log lines captured.

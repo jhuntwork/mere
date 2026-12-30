@@ -1,6 +1,11 @@
 // Single test root that imports all modules.
 // This ensures each test runs exactly once, avoiding duplicate test runs
 // from transitive imports.
+//
+// Every file with tests is listed, even one another file imports: with
+// -Dtest-filter only the matching tests are compiled, so a file reached only
+// through another test would be left out and its tests silently not run.
+// src/tools/test_roots.zig checks this.
 
 test {
     _ = @import("activation.zig");
@@ -83,4 +88,16 @@ test {
     _ = @import("ui/render_default.zig");
     _ = @import("ui/render_progress.zig");
     _ = @import("ui/number.zig");
+    _ = @import("kdl_schema.zig");
+    _ = @import("repo_snapshot.zig");
+    _ = @import("fnmatch.zig");
+    _ = @import("repeat.zig");
+    _ = @import("version_constraint.zig");
+    _ = @import("test_helpers.zig");
+    _ = @import("manpage_compress.zig");
+    _ = @import("build_orchestrator/namespace_paths.zig");
+    _ = @import("build_orchestrator/build_profile.zig");
+    _ = @import("build_orchestrator/split_staging.zig");
+    _ = @import("build_orchestrator/packaging.zig");
+    _ = @import("transfer.zig");
 }
