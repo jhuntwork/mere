@@ -54,7 +54,7 @@ fn handleSync(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types
     for (sync_result.outcomes.items) |outcome| {
         switch (outcome.status) {
             .ready => {},
-            .failed => mere.ui.emit.logFmtSeverity(ctx, null, .err, "failed to refresh repository {s}: {s}", .{ outcome.name, @errorName(outcome.failure.?) }),
+            .failed => mere.ui.emit.logFmtSeverity(ctx, null, .err, "failed to refresh repository {s}: {s}", .{ outcome.name, outcome.why() }),
             .not_found => mere.ui.emit.logFmtSeverity(ctx, null, .err, "enabled repository not found: {s}", .{outcome.name}),
         }
     }

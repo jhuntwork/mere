@@ -264,15 +264,13 @@ pub const RepoCache = struct {
             // than letting it reopen cache_dir's repo.db from disk — see
             // RepoDB.initFromVerifiedBytes.
             self.repository = Repository.initFromVerifiedBytes(self.ctx, self.cache_dir, verify_result.file_bytes) catch |err| {
-                const diag = self.ctx.getDiagnosticContext();
-                if (diag.details == null) {
-                    self.ctx.setDiagnosticContextFmt(self.cache_dir, "failed to initialize repository: {s}", .{@errorName(err)});
-                }
-                return switch (err) {
-                    error.OutOfMemory => RepoCacheError.OutOfMemory,
+                const to = switch (err) {
+                    error.OutOfMemory => return RepoCacheError.OutOfMemory,
                     error.PermissionDenied => RepoCacheError.PermissionDenied,
                     else => RepoCacheError.FileSystem,
                 };
+                const reason = self.ctx.getDiagnosticContext().details orelse @errorName(err);
+                return self.ctx.failFmt(to, self.cache_dir, "failed to initialize repository: {s}", .{reason});
             };
         }
     }
@@ -288,19 +286,32 @@ pub const RepoCache = struct {
         defer paths.deinit();
 
         if (self.trusted_fingerprints.len == 0) {
-            self.ctx.setDiagnosticContext(self.name, "no trusted fingerprints configured for repository");
-            return RepoCacheError.SignatureInvalid;
+            return self.ctx.fail(RepoCacheError.SignatureInvalid, self.name, "no trusted fingerprints configured for repository");
         }
 
-        return sign.verifyWithTrustedFingerprints(self.ctx, paths.db_path, paths.sig_path, self.trusted_fingerprints, loaded_keys) catch {
-            const diag = self.ctx.getDiagnosticContext();
-            if (diag.details) |details| {
-                self.ctx.setDiagnosticContext(self.name, details);
-            } else {
-                self.ctx.setDiagnosticContext(self.name, "failed to verify repository database signature");
-            }
-            return RepoCacheError.SignatureInvalid;
-        };
+        self.ctx.diagnostic_context = null;
+        return sign.verifyWithTrustedFingerprints(self.ctx, paths.db_path, paths.sig_path, self.trusted_fingerprints, loaded_keys) catch |err|
+            return self.verificationFailure(err);
+    }
+
+    /// The error for a database whose signature did not verify. The record,
+    /// if any, is the one verification made: callers clear older ones first.
+    fn verificationFailure(self: *RepoCache, err: sign.SignError) RepoCacheError {
+        if (err == error.OutOfMemory) return RepoCacheError.OutOfMemory;
+        const details = self.ctx.getDiagnosticContext().details orelse
+            return self.ctx.failFmt(RepoCacheError.SignatureInvalid, self.name, "failed to verify repository database signature: {s}", .{@errorName(err)});
+        return self.ctx.fail(RepoCacheError.SignatureInvalid, self.name, details);
+    }
+
+    /// Why this repository failed with `failure`, naming what failed when
+    /// that is not the repository itself. Valid until diagnostics are reset.
+    pub fn failureReason(self: *const RepoCache, failure: anyerror) []const u8 {
+        const reason = self.ctx.reasonFor(failure);
+        const record = self.ctx.diagnostic_context orelse return reason;
+        if (record.err == null or !record.explains(failure)) return reason;
+        const subject = record.subject orelse return reason;
+        if (std.mem.eql(u8, subject, self.name)) return reason;
+        return self.ctx.getDiagArena().print("{s}: {s}", .{ subject, reason }) catch reason;
     }
 
     /// Deinitialize a RepoCache, cleaning up resources owned by this object.
@@ -387,18 +398,13 @@ pub const RepoCache = struct {
         // so searches and operations using unrelated repositories do not
         // serialize each other.
         var cache_dir_handle = path.makePathAndOpenDirMode(cache_dir, std.Io.File.Permissions.fromMode(@intCast(dir_mode))) catch |err| {
-            const mapped: RepoCacheError = switch (err) {
-                error.FileNotFound => RepoCacheError.FileSystem,
-                error.AccessDenied => RepoCacheError.PermissionDenied,
-                else => RepoCacheError.FileSystem,
-            };
             // A home that cannot be written (HOME=/nonexistent) must not
             // hide a usable copy, any more than a lock that cannot be taken.
             if (options.allow_stale_fallback and try self.fallbackUsable()) {
                 ui.emit.logFmtSeverity(self.ctx, null, .warn, "cannot refresh repo {s}: {s}; using verified cached metadata", .{ self.name, @errorName(err) });
                 return;
             }
-            return mapped;
+            return fileFailure(self.ctx, err, cache_dir, "open the repository cache directory");
         };
         // An existing directory keeps its mode: making one an older release
         // left 1777 private in place would drop the sticky protections over
@@ -409,13 +415,15 @@ pub const RepoCache = struct {
         // metadata the caller could have used, which is how an ordinary user
         // lost `mere search` when root had created the lock.
         const sync_lock_fd = acquireSyncLock(self) catch |err| {
+            const reason = self.failureReason(err);
             if (options.allow_stale_fallback and try self.fallbackUsable()) {
                 const age = try cacheAgeSeconds(self, now);
                 if (age) |seconds| {
-                    ui.emit.logFmtSeverity(self.ctx, null, .warn, "cannot refresh repo {s}: {s}; using verified cached metadata ({d}s old)", .{ self.name, @errorName(err), seconds });
+                    ui.emit.logFmtSeverity(self.ctx, null, .warn, "cannot refresh repo {s}: {s}; using verified cached metadata ({d}s old)", .{ self.name, reason, seconds });
                 } else {
-                    ui.emit.logFmtSeverity(self.ctx, null, .warn, "cannot refresh repo {s}: {s}; using verified cached metadata", .{ self.name, @errorName(err) });
+                    ui.emit.logFmtSeverity(self.ctx, null, .warn, "cannot refresh repo {s}: {s}; using verified cached metadata", .{ self.name, reason });
                 }
+                self.ctx.diagnostic_context = null;
                 return;
             }
             return err;
@@ -429,7 +437,7 @@ pub const RepoCache = struct {
                 // A previous publisher may have failed after switching the
                 // pointer but before its fsync. A TTL hit must repair that
                 // barrier instead of silently treating it as durable.
-                var root = path.openExistingDir(cache_dir) catch |err| return mapFsAccessError(err);
+                var root = path.openExistingDir(cache_dir) catch |err| return fileFailure(self.ctx, err, cache_dir, "open the repository cache directory");
                 defer root.close(path.currentIo());
                 publish.syncDir(root) catch |err| return self.ctx.failFmt(mapFsAccessError(err), cache_dir, "failed to persist cached repository selection: {s}", .{@errorName(err)});
                 return;
@@ -450,9 +458,9 @@ pub const RepoCache = struct {
 
         // A private, unique stage contains the entire candidate pair. Nothing
         // under the legacy flat names is modified, even during migration.
-        var stage = snapshots.begin(self.ctx, cache_dir) catch |err| return mapFsAccessError(err);
+        var stage = snapshots.begin(self.ctx, cache_dir) catch |err| return fileFailure(self.ctx, err, cache_dir, "prepare a repository snapshot");
         defer stage.deinit();
-        var candidate = snapshots.flatSelection(self.ctx, stage.directory) catch |err| return mapFsAccessError(err);
+        var candidate = snapshots.flatSelection(self.ctx, stage.directory) catch |err| return fileFailure(self.ctx, err, stage.directory, "prepare a repository snapshot");
         defer candidate.deinit();
 
         const sync_result = syncDownloadAndVerify(
@@ -486,6 +494,7 @@ pub const RepoCache = struct {
                 // failed durability barrier as a stale-cache fallback success.
                 return self.ctx.fail(RepoCacheError.FileSystem, self.cache_dir, "repository snapshot selected but not durable; retry sync to persist or replace the selection");
             }
+            const reason = self.failureReason(err);
             if (options.allow_stale_fallback and try self.fallbackUsable()) {
                 const hint = if (err == RepoCacheError.PermissionDenied)
                     " (permission denied — check ownership of cache directory)"
@@ -493,10 +502,11 @@ pub const RepoCache = struct {
                     "";
                 const age = try cacheAgeSeconds(self, now);
                 if (age) |seconds| {
-                    ui.emit.logFmtSeverity(self.ctx, null, .warn, "sync failed for repo {s}{s}; using verified cached metadata ({d}s old)", .{ self.name, hint, seconds });
+                    ui.emit.logFmtSeverity(self.ctx, null, .warn, "sync failed for repo {s}: {s}{s}; using verified cached metadata ({d}s old)", .{ self.name, reason, hint, seconds });
                 } else {
-                    ui.emit.logFmtSeverity(self.ctx, null, .warn, "sync failed for repo {s}{s}; using verified cached metadata", .{ self.name, hint });
+                    ui.emit.logFmtSeverity(self.ctx, null, .warn, "sync failed for repo {s}: {s}{s}; using verified cached metadata", .{ self.name, reason, hint });
                 }
+                self.ctx.diagnostic_context = null;
                 return;
             }
             return err;
@@ -741,20 +751,12 @@ fn readLastSync(self: *RepoCache, allocator: std.mem.Allocator) RepoCacheError!?
 
     const io = path.currentIo();
     const file = std.Io.Dir.openFileAbsolute(io, path_buf, .{}) catch |err| {
-        return switch (err) {
-            error.FileNotFound => null,
-            error.AccessDenied => RepoCacheError.PermissionDenied,
-            else => RepoCacheError.FileSystem,
-        };
+        if (err == error.FileNotFound) return null;
+        return fileFailure(self.ctx, err, path_buf, "read the record of the last sync");
     };
     defer file.close(io);
 
-    const stat = file.stat(io) catch |err| {
-        return switch (err) {
-            error.AccessDenied => RepoCacheError.PermissionDenied,
-            else => RepoCacheError.FileSystem,
-        };
-    };
+    const stat = file.stat(io) catch |err| return fileFailure(self.ctx, err, path_buf, "read the record of the last sync");
 
     if (stat.size > 64 * 1024) {
         return null;
@@ -765,14 +767,9 @@ fn readLastSync(self: *RepoCache, allocator: std.mem.Allocator) RepoCacheError!?
     };
     defer allocator.free(buffer);
 
-    const bytes_read = file.readPositionalAll(io, buffer, 0) catch |err| {
-        return switch (err) {
-            error.AccessDenied => RepoCacheError.PermissionDenied,
-            else => RepoCacheError.FileSystem,
-        };
-    };
+    const bytes_read = file.readPositionalAll(io, buffer, 0) catch |err| return fileFailure(self.ctx, err, path_buf, "read the record of the last sync");
     if (bytes_read != stat.size) {
-        return RepoCacheError.FileSystem;
+        return self.ctx.fail(RepoCacheError.FileSystem, path_buf, "the record of the last sync changed while it was read");
     }
 
     var nodes = kdl.parseDocument(allocator, buffer) catch {
@@ -791,6 +788,17 @@ fn readLastSync(self: *RepoCache, allocator: std.mem.Allocator) RepoCacheError!?
     }
 
     return null;
+}
+
+/// The repository error for `err`, explained by the record a lower layer
+/// bound to it, or else by a new one naming `subject` and the system error.
+fn fileFailure(ctx: *mere.Context, err: anyerror, subject: []const u8, comptime step: []const u8) RepoCacheError {
+    const to = mapFsAccessError(err);
+    if (to == error.OutOfMemory) return to;
+    if (ctx.diagnostic_context) |record| {
+        if (record.err != null and record.explains(err)) return ctx.remap(err, to);
+    }
+    return ctx.failFmt(to, subject, "failed to " ++ step ++ ": {s}", .{@errorName(err)});
 }
 
 fn mapFsAccessError(err: anyerror) RepoCacheError {
@@ -826,8 +834,8 @@ fn writeLastSync(self: *RepoCache, timestamp: u64) RepoCacheError!void {
 
 fn buildRepoPaths(self: *RepoCache, allocator: std.mem.Allocator) RepoCacheError!snapshots.Selection {
     _ = allocator;
-    if (self.is_local) return snapshots.flatSelection(self.ctx, self.cache_dir) catch |err| return mapFsAccessError(err);
-    return snapshots.select(self.ctx, self.cache_dir) catch |err| return mapFsAccessError(err);
+    if (self.is_local) return snapshots.flatSelection(self.ctx, self.cache_dir) catch |err| return fileFailure(self.ctx, err, self.cache_dir, "find the repository files");
+    return snapshots.select(self.ctx, self.cache_dir) catch |err| return fileFailure(self.ctx, err, self.cache_dir, "find the repository files");
 }
 
 fn cacheUsable(self: *RepoCache) RepoCacheError!bool {
@@ -841,22 +849,20 @@ fn cacheFilesExist(self: *RepoCache) RepoCacheError!bool {
     // A not-yet-created cache is simply unavailable, not a broken selection.
     std.Io.Dir.accessAbsolute(path.currentIo(), self.cache_dir, .{}) catch |err| switch (err) {
         error.FileNotFound => return false,
-        else => return mapFsAccessError(err),
+        else => return fileFailure(self.ctx, err, self.cache_dir, "examine the repository cache directory"),
     };
     var paths = try buildRepoPaths(self, self.ctx.allocator);
     defer paths.deinit();
 
     const db_exists = pathExists(paths.db_path) catch |err| switch (err) {
         error.FileNotFound => return false,
-        error.AccessDenied => return RepoCacheError.PermissionDenied,
-        else => return RepoCacheError.FileSystem,
+        else => return fileFailure(self.ctx, err, paths.db_path, "read the cached file"),
     };
     if (!db_exists) return false;
 
     const sig_exists = pathExists(paths.sig_path) catch |err| switch (err) {
         error.FileNotFound => return false,
-        error.AccessDenied => return RepoCacheError.PermissionDenied,
-        else => return RepoCacheError.FileSystem,
+        else => return fileFailure(self.ctx, err, paths.sig_path, "read the cached file"),
     };
     if (!sig_exists) return false;
 
@@ -874,16 +880,20 @@ fn syncNow(options: SyncOptions) u64 {
 }
 
 /// When `cache_dir` holds both files and a recorded sync, the time of that
-/// sync. A copy this user cannot read is simply not a candidate.
+/// sync. A copy this user cannot read is simply not a candidate, and why it
+/// cannot is not recorded: the caller may be about to return another error.
 fn candidateLastSync(self: *RepoCache) RepoCacheError!?u64 {
+    const record = self.ctx.diagnostic_context;
     const at = readLastSync(self, self.ctx.allocator) catch |err| {
         if (err == error.OutOfMemory) return RepoCacheError.OutOfMemory;
-        self.ctx.debug("repository cache {s} not usable: {s}", .{ self.cache_dir, @errorName(err) });
+        self.ctx.debug("repository cache {s} not usable: {s}", .{ self.cache_dir, self.ctx.reasonFor(err) });
+        self.ctx.diagnostic_context = record;
         return @as(?u64, null);
     } orelse return null;
     const present = cacheFilesExist(self) catch |err| {
         if (err == error.OutOfMemory) return RepoCacheError.OutOfMemory;
-        self.ctx.debug("repository cache {s} not usable: {s}", .{ self.cache_dir, @errorName(err) });
+        self.ctx.debug("repository cache {s} not usable: {s}", .{ self.cache_dir, self.ctx.reasonFor(err) });
+        self.ctx.diagnostic_context = record;
         return @as(?u64, null);
     };
     return if (present) at else null;
@@ -949,11 +959,12 @@ fn rootKey(allocator: std.mem.Allocator, root_path: []const u8) error{OutOfMemor
 fn acquireSyncLock(self: *RepoCache) RepoCacheError!std.posix.fd_t {
     const lock_path = std.fs.path.join(self.ctx.allocator, &.{ self.cache_dir, ".sync.lock" }) catch return RepoCacheError.OutOfMemory;
     defer self.ctx.allocator.free(lock_path);
-    const lock_file = path.openLockFile(lock_path) catch |err| return mapFsAccessError(err);
+    const lock_file = path.openLockFile(lock_path) catch |err| return fileFailure(self.ctx, err, lock_path, "open the repository sync lock");
     const fd = lock_file.handle;
-    if (std.posix.errno(std.c.flock(fd, std.c.LOCK.EX)) != .SUCCESS) {
+    const locked = std.posix.errno(std.c.flock(fd, std.c.LOCK.EX));
+    if (locked != .SUCCESS) {
         _ = std.c.close(fd);
-        return RepoCacheError.FileSystem;
+        return self.ctx.failFmt(RepoCacheError.FileSystem, lock_path, "failed to take the repository sync lock: {s}", .{@tagName(locked)});
     }
     return fd;
 }
@@ -1048,33 +1059,27 @@ fn syncDownloadAndVerify(
     self.ctx.debug("about to verify signature with db_tmp={s}, sig_tmp={s}, trusted_fingerprints count={d}", .{ db_tmp, sig_tmp, self.trusted_fingerprints.len });
 
     if (self.trusted_fingerprints.len == 0) {
-        self.ctx.setDiagnosticContext(self.name, "no trusted fingerprints configured for repository");
         removeUnverified(self.ctx, db_tmp, sig_tmp);
-        return RepoCacheError.SignatureInvalid;
+        return self.ctx.fail(RepoCacheError.SignatureInvalid, self.name, "no trusted fingerprints configured for repository");
     }
 
-    var result = sign.verifyWithTrustedFingerprints(self.ctx, db_tmp, sig_tmp, self.trusted_fingerprints, loaded_keys) catch {
-        const diag = self.ctx.getDiagnosticContext();
-        if (diag.details) |details| {
-            self.ctx.setDiagnosticContext(self.name, details);
-        } else {
-            self.ctx.setDiagnosticContext(self.name, "failed to verify repository database signature");
-        }
+    self.ctx.diagnostic_context = null;
+    var result = sign.verifyWithTrustedFingerprints(self.ctx, db_tmp, sig_tmp, self.trusted_fingerprints, loaded_keys) catch |err| {
         removeUnverified(self.ctx, db_tmp, sig_tmp);
-        return RepoCacheError.SignatureInvalid;
+        return self.verificationFailure(err);
     };
     defer result.deinit(self.ctx.allocator);
     // Persist exactly the database bytes just verified, not a later reread of
     // the download path. The stage is private until both files are verified.
-    var parent = publish.openParent(db_tmp) catch |err| return mapFsAccessError(err);
+    var parent = publish.openParent(db_tmp) catch |err| return fileFailure(self.ctx, err, db_tmp, "store the verified repository database");
     defer parent.close();
-    _ = publish.replaceFile(self.ctx, parent.dir, parent.name, result.file_bytes, .{}) catch |err| return mapFsAccessError(err);
+    _ = publish.replaceFile(self.ctx, parent.dir, parent.name, result.file_bytes, .{}) catch |err| return fileFailure(self.ctx, err, db_tmp, "store the verified repository database");
     stage.commit() catch |err| {
         if (err == error.PublishedNotDurable) {
             self.invalidateRepository();
             return error.PublishedNotDurable;
         }
-        return mapFsAccessError(err);
+        return fileFailure(self.ctx, err, self.cache_dir, "select the new repository snapshot");
     };
     self.invalidateRepository();
 }
@@ -1641,6 +1646,7 @@ test "sync still fails when the lock cannot be taken and there is no usable cach
         RepoCacheError.PermissionDenied,
         cache.sync(client, .{ .interval_seconds = 0 }, loaded_keys.items),
     );
+    try errors.expectExplained(ctx, error.PermissionDenied, .{ .subject = ".sync.lock", .details = "AccessDenied" });
 }
 
 /// A signed, empty repository served by a dummy client, for the per-user
@@ -2171,4 +2177,98 @@ test "ensurePackageArchiveCached rejects a downloaded archive that doesn't match
         return;
     };
     return error.TestUnexpectedResult;
+}
+
+test "a refresh that falls back to cached metadata says why it failed" {
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.serve();
+    var cache = try f.ownerCache();
+    defer cache.deinit();
+    try cache.sync(f.client(), .{ .now = 100 }, &f.keys);
+
+    const ctx = &f.env.ctx;
+    var probe: UserCacheFixture.th.LogProbe = .{ .needle = "sync failed for repo shared: " ++ UserCacheFixture.db_url ++ ": HTTP 404; using verified cached metadata" };
+    ctx.setEmitter(&probe.emitter);
+    f.vtable = .{ .download_file = UserCacheFixture.th.failing_download_file };
+    try cache.sync(f.client(), .{ .now = 5000, .interval_seconds = 900 }, &f.keys);
+    try std.testing.expectEqual(@as(usize, 1), probe.seen);
+    // The refresh succeeded with what it had: nothing is left to explain.
+    try std.testing.expect(ctx.diagnostic_context == null);
+}
+
+test "looking for a cached copy does not replace why the refresh failed" {
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.serve();
+    var cache = try f.userCache(false);
+    defer cache.deinit();
+    try cache.sync(f.client(), .{ .now = 100, .force = true }, &f.keys);
+
+    // The user's own copy no longer has a snapshot to read.
+    const io = path.currentIo();
+    var dir = try path.openExistingDir(cache.cache_dir);
+    defer dir.close(io);
+    try dir.deleteFile(io, "current");
+    try dir.symLink(io, "snapshots/gone", "current", .{});
+
+    const ctx = &f.env.ctx;
+    f.vtable = .{ .download_file = UserCacheFixture.th.failing_download_file };
+    try std.testing.expectError(error.Network, cache.sync(f.client(), .{ .now = 5000, .force = true }, &f.keys));
+    try errors.expectExplained(ctx, error.Network, .{ .subject = UserCacheFixture.db_url, .details = "HTTP 404" });
+}
+
+test "a record of the last sync that cannot be read is named" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.serve();
+    var cache = try f.ownerCache();
+    defer cache.deinit();
+    try cache.sync(f.client(), .{ .now = 100 }, &f.keys);
+
+    const io = path.currentIo();
+    var dir = try path.openExistingDir(cache.cache_dir);
+    defer dir.close(io);
+    try dir.deleteFile(io, last_sync_filename);
+    const unreadable = try dir.createFile(io, last_sync_filename, .{ .permissions = std.Io.File.Permissions.fromMode(0) });
+    unreadable.close(io);
+
+    try std.testing.expectError(error.PermissionDenied, cache.sync(f.client(), .{ .now = 200 }, &f.keys));
+    try errors.expectExplained(&f.env.ctx, error.PermissionDenied, .{ .subject = last_sync_filename, .details = "AccessDenied" });
+}
+
+test "cached files that cannot be read are named" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.serve();
+    var cache = try f.ownerCache();
+    defer cache.deinit();
+    try cache.sync(f.client(), .{ .now = 100 }, &f.keys);
+    {
+        var paths = try buildRepoPaths(&cache, f.env.ctx.allocator);
+        defer paths.deinit();
+        const io = path.currentIo();
+        const database = try std.Io.Dir.openFileAbsolute(io, paths.db_path, .{});
+        defer database.close(io);
+        try database.setPermissions(io, .fromMode(0));
+    }
+
+    try std.testing.expectError(error.PermissionDenied, cache.sync(f.client(), .{ .now = 200 }, &f.keys));
+    try errors.expectExplained(&f.env.ctx, error.PermissionDenied, .{ .subject = repo_history.REPO_DB_FILENAME, .details = "AccessDenied" });
+}
+
+test "running out of memory while checking a signature is not a bad signature" {
+    var f: UserCacheFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var cache = try f.ownerCache();
+    defer cache.deinit();
+    try std.testing.expectEqual(error.OutOfMemory, cache.verificationFailure(error.OutOfMemory));
+    try std.testing.expectEqual(error.SignatureInvalid, cache.verificationFailure(error.FileSystem));
 }

@@ -126,8 +126,7 @@ pub fn lookup(ctx: *mere.Context, name: []const u8, client: download.TransferCli
     var best_priority: u8 = undefined;
     for (sync_result.outcomes.items) |outcome| {
         if (outcome.status != .ready) {
-            const detail = if (outcome.failure) |err| @errorName(err) else "unavailable";
-            skip(ctx, info, outcome.name, detail);
+            skip(ctx, info, outcome.name, outcome.why());
             continue;
         }
         const rc = outcome.cache.?;
@@ -642,4 +641,26 @@ test "lookup says why a repository that cannot be read is skipped" {
     try testing.expectEqual(@as(usize, 1), probe.seen);
     try testing.expectEqual(@as(usize, 1), info.skipped_repositories);
     try testing.expectEqualStrings("extra", info.offered.?.repository);
+}
+
+test "lookup says why a repository is unavailable" {
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    try addTestRepo(test_env, "main", 10, &.{.{ .version = "3.6.4" }});
+    try addTestRepo(test_env, "extra", 20, &.{.{ .version = "3.6.4" }});
+    const signature = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "main", "repo.db.sig" });
+    defer ctx.allocator.free(signature);
+    try std.Io.Dir.deleteFileAbsolute(mere.path.currentIo(), signature);
+
+    var test_client: TestClient = .{ .dummy = th.DummyClient.init(ctx.allocator) };
+    defer test_client.dummy.deinit();
+    var probe: th.LogProbe = .{ .needle = "repository main is unavailable (failed to verify repository database signature: " };
+    ctx.setEmitter(&probe.emitter);
+    const info = try lookup(ctx, "openssl", test_client.client(), .{});
+    defer info.destroy(ctx.allocator);
+    try testing.expectEqual(@as(usize, 1), probe.seen);
 }

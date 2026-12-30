@@ -91,8 +91,7 @@ pub fn searchPackagesWithPolicy(
 
     for (sync_result.outcomes.items) |outcome| {
         if (outcome.status != .ready) {
-            const detail = if (outcome.failure) |err| @errorName(err) else "unavailable";
-            ui.emit.logFmtSeverity(ctx, .search, .warn, "repository {s} is unavailable ({s}); skipping it", .{ outcome.name, detail });
+            ui.emit.logFmtSeverity(ctx, .search, .warn, "repository {s} is unavailable ({s}); skipping it", .{ outcome.name, outcome.why() });
             continue;
         }
         const rc = outcome.cache.?;
@@ -300,4 +299,28 @@ test "search says when a repository cannot be read, instead of showing fewer pac
     try testing.expectError(error.FileSystem, searchPackages(ctx, "python", client));
     try testing.expectEqual(@as(usize, 1), probe.seen);
     try errors.expectExplained(ctx, error.FileSystem, .{ .code = .no_metadata });
+}
+
+test "search says why a repository is unavailable" {
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    var setup = try setupSearchTestRepo(test_env);
+    defer setup.deinit();
+    const signature = try std.fs.path.join(ctx.allocator, &.{ setup.repo_dir, "repo.db.sig" });
+    defer ctx.allocator.free(signature);
+    try std.Io.Dir.deleteFileAbsolute(mere.path.currentIo(), signature);
+
+    var dummy = th.DummyClient.init(ctx.allocator);
+    defer dummy.deinit();
+    var vtable = download.TransferClient.VTable{ .download_file = th.dummy_download_file };
+    const client = download.TransferClient{ .ptr = @ptrCast(&dummy), .vtable = &vtable };
+
+    var probe = th.LogProbe{ .needle = "repository test is unavailable (failed to verify repository database signature: " };
+    ctx.setEmitter(&probe.emitter);
+    try testing.expectError(error.FileSystem, searchPackages(ctx, "python", client));
+    try testing.expectEqual(@as(usize, 1), probe.seen);
 }

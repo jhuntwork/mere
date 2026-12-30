@@ -27,6 +27,14 @@ pub const Outcome = struct {
     cache: ?*repocache.RepoCache,
     status: OutcomeStatus,
     failure: ?anyerror = null,
+    /// Why it failed, owned by the result: the context holds one record,
+    /// which the next repository may replace.
+    reason: ?[]const u8 = null,
+
+    /// Why the repository is not ready, for a message that names it.
+    pub fn why(self: Outcome) []const u8 {
+        return self.reason orelse @errorName(self.failure orelse error.RepositoryUnavailable);
+    }
 };
 
 pub const Result = struct {
@@ -35,6 +43,9 @@ pub const Result = struct {
     selected_count: usize = 0,
 
     pub fn deinit(self: *Result, allocator: std.mem.Allocator) void {
+        for (self.outcomes.items) |outcome| {
+            if (outcome.reason) |reason| allocator.free(reason);
+        }
         self.outcomes.deinit(allocator);
     }
 
@@ -116,13 +127,18 @@ pub fn synchronize(
             if (std.mem.eql(u8, name, cache.name)) matched[index] = true;
         }
 
+        // A record left by the previous repository must not explain this one.
+        ctx.diagnostic_context = null;
         synchronizeOne(cache, client, request, loaded_keys) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
+            const reason = try ctx.allocator.dupe(u8, cache.failureReason(err));
+            errdefer ctx.allocator.free(reason);
             try result.outcomes.append(ctx.allocator, .{
                 .name = cache.name,
                 .cache = cache,
                 .status = .failed,
                 .failure = err,
+                .reason = reason,
             });
             continue;
         };
@@ -177,4 +193,31 @@ test "repository selection reports unknown names without hiding ready repositori
     try std.testing.expectEqual(@as(usize, 2), result.failureCount());
     try std.testing.expectEqual(OutcomeStatus.failed, result.outcomes.items[0].status);
     try std.testing.expectEqual(OutcomeStatus.not_found, result.outcomes.items[1].status);
+}
+
+test "each failed repository keeps its own reason" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const local_url = try ctx.allocator.print("file://{s}", .{test_env.path});
+    defer ctx.allocator.free(local_url);
+
+    var missing = try repocache.RepoCache.init(ctx, "missing", "https://repo.example.com/missing", &.{}, 100);
+    defer missing.deinit();
+    var untrusted = try repocache.RepoCache.init(ctx, "untrusted", local_url, &.{}, 100);
+    defer untrusted.deinit();
+    var caches = [_]*repocache.RepoCache{ &missing, &untrusted };
+
+    var unused: u8 = 0;
+    const client = download.TransferClient{ .ptr = &unused, .vtable = &.{ .download_file = th.failing_download_file } };
+    var result = try synchronize(ctx, &caches, client, .{ .policy = .force }, &.{});
+    defer result.deinit(ctx.allocator);
+
+    try std.testing.expectEqual(@as(usize, 2), result.failureCount());
+    try std.testing.expectEqualStrings("https://repo.example.com/missing/repo.db: HTTP 404", result.outcomes.items[0].why());
+    try std.testing.expectEqualStrings("no trusted fingerprints configured for repository", result.outcomes.items[1].why());
 }
