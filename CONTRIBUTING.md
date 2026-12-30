@@ -5,6 +5,7 @@ Mere requires [Zig](https://ziglang.org/) 0.17.
 ```sh
 zig build          # build
 zig build test     # run all tests
+zig build test -Dtest-filter="part of a test name"  # run only matching tests
 zig fmt --check <files>
 ```
 

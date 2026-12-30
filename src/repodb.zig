@@ -1365,167 +1365,6 @@ pub const RepoDB = struct {
         }
     }
 
-    test "RepoDB insertPackage, insertDependency, insertProvision" {
-        const th = @import("test_helpers.zig");
-        var test_env = try th.createTestEnv();
-        defer {
-            test_env.cleanup();
-            std.testing.allocator.destroy(test_env);
-        }
-        var ctx = test_env.ctx;
-        const db_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "test_repodb_insert.db" });
-        defer ctx.allocator.free(db_path);
-
-        var db = try RepoDB.init(&ctx, db_path, false);
-        defer {
-            db.deinit();
-            ctx.allocator.destroy(db);
-        }
-
-        // Create a dummy package
-        var pkg = @import("package.zig").Package.init(&ctx);
-        defer pkg.deinit();
-        pkg.name = try ctx.allocator.dupe(u8, "insert-test");
-        pkg.version = try ctx.allocator.dupe(u8, "1.2.3");
-        pkg.release = 42;
-        // Convert hex fixture to raw signature bytes for internal representation
-        const sig_hex = "deadbeef";
-        const sig_len = sig_hex.len / 2;
-        var sig_buf = try ctx.allocator.alloc(u8, sig_len);
-        _ = try std.fmt.hexToBytes(sig_buf, sig_hex);
-        pkg.signature = sig_buf[0..sig_len];
-        pkg.arch = try ctx.allocator.dupe(u8, "x86_64");
-        pkg.content_hash = try ctx.allocator.dupe(u8, "dummyhash");
-        pkg.archive_hash = try ctx.allocator.dupe(u8, "archivehash");
-
-        // Insert package
-        const pkg_id = try db.insertPackage(&pkg, null);
-
-        // Insert dependency
-        var dep = try @import("package.zig").Dependency.init(ctx.allocator, "libfoo.so", try @import("package.zig").DependencyType.fromString("elf-needed"));
-        defer dep.deinit(ctx.allocator);
-        try db.insertDependency(pkg_id, dep);
-
-        // Insert provision
-        var prov = try package.Provision.init(ctx.allocator, "libfoo.so.1", @import("package.zig").ProvisionType.elf_soname);
-        defer prov.deinit(ctx.allocator);
-        try db.insertProvision(pkg_id, prov);
-
-        // Check package exists
-        const sql = "SELECT name, version, release, arch, signature, content_hash, archive_hash FROM packages WHERE id = ?;";
-        var stmt: ?*c.sqlite3_stmt = null;
-        const rc = c.sqlite3_prepare_v2(db.db, sql.ptr, @intCast(sql.len), &stmt, null);
-        try std.testing.expectEqual(c.SQLITE_OK, rc);
-        defer _ = c.sqlite3_finalize(stmt.?);
-        _ = c.sqlite3_bind_int64(stmt.?, 1, pkg_id);
-        try std.testing.expect(c.sqlite3_step(stmt.?) == c.SQLITE_ROW);
-        const name = std.mem.span(@as([*c]const u8, c.sqlite3_column_text(stmt.?, 0)));
-        const version = std.mem.span(@as([*c]const u8, c.sqlite3_column_text(stmt.?, 1)));
-        const release = c.sqlite3_column_int(stmt.?, 2);
-        const arch = std.mem.span(@as([*c]const u8, c.sqlite3_column_text(stmt.?, 3)));
-        // Read signature as blob and compare to the original package.signature bytes
-        const sig_blob_ptr = c.sqlite3_column_blob(stmt.?, 4);
-        const sig_blob_len_c = c.sqlite3_column_bytes(stmt.?, 4);
-        const sig_blob_len = @as(usize, @intCast(sig_blob_len_c));
-        const content_hash = c.sqlite3_column_text(stmt.?, 5);
-        const archive_hash = c.sqlite3_column_text(stmt.?, 6);
-        try std.testing.expectEqualStrings("insert-test", name);
-        try std.testing.expectEqualStrings("1.2.3", version);
-        try std.testing.expectEqual(@as(c_int, 42), release);
-        try std.testing.expectEqualStrings("x86_64", arch);
-        try std.testing.expectEqual(@as(usize, pkg.signature.?.len), sig_blob_len);
-        // Ensure the SQLite blob pointer is not null before casting and comparing
-        try std.testing.expect(sig_blob_ptr != null);
-        const sig_ptr: [*]const u8 = @ptrCast(sig_blob_ptr.?);
-        try std.testing.expectEqualSlices(u8, pkg.signature.?, sig_ptr[0..sig_blob_len]);
-        try std.testing.expect(content_hash != null and std.mem.eql(u8, std.mem.span(content_hash), "dummyhash"));
-        try std.testing.expect(archive_hash != null and std.mem.eql(u8, std.mem.span(archive_hash), "archivehash"));
-
-        // Check dependency exists
-        const dep_sql = "SELECT dependency_type, target_resource FROM dependencies WHERE source_package_id = ?;";
-        var dep_stmt: ?*c.sqlite3_stmt = null;
-        const rc_dep = c.sqlite3_prepare_v2(db.db, dep_sql.ptr, @intCast(dep_sql.len), &dep_stmt, null);
-        try std.testing.expectEqual(c.SQLITE_OK, rc_dep);
-        defer _ = c.sqlite3_finalize(dep_stmt.?);
-        _ = c.sqlite3_bind_int64(dep_stmt.?, 1, pkg_id);
-        try std.testing.expect(c.sqlite3_step(dep_stmt.?) == c.SQLITE_ROW);
-        const dep_type = std.mem.span(@as([*c]const u8, c.sqlite3_column_text(dep_stmt.?, 0)));
-        const dep_resource = std.mem.span(@as([*c]const u8, c.sqlite3_column_text(dep_stmt.?, 1)));
-        try std.testing.expectEqualStrings("elf-needed", dep_type);
-        try std.testing.expectEqualStrings("libfoo.so", dep_resource);
-
-        // Check provision exists
-        const prov_sql = "SELECT resource, type FROM provisions WHERE package_id = ?;";
-        var prov_stmt: ?*c.sqlite3_stmt = null;
-        const rc_prov = c.sqlite3_prepare_v2(db.db, prov_sql.ptr, @intCast(prov_sql.len), &prov_stmt, null);
-        try std.testing.expectEqual(c.SQLITE_OK, rc_prov);
-        defer _ = c.sqlite3_finalize(prov_stmt.?);
-        _ = c.sqlite3_bind_int64(prov_stmt.?, 1, pkg_id);
-        try std.testing.expect(c.sqlite3_step(prov_stmt.?) == c.SQLITE_ROW);
-        const prov_resource = std.mem.span(@as([*c]const u8, c.sqlite3_column_text(prov_stmt.?, 0)));
-        const prov_type = std.mem.span(@as([*c]const u8, c.sqlite3_column_text(prov_stmt.?, 1)));
-        try std.testing.expectEqualStrings("libfoo.so.1", prov_resource);
-        try std.testing.expectEqualStrings("elf-soname", prov_type);
-    }
-
-    test "RepoDB dependency version_constraint persists and loads" {
-        const th = @import("test_helpers.zig");
-        var test_env = try th.createTestEnv();
-        defer {
-            test_env.cleanup();
-            std.testing.allocator.destroy(test_env);
-        }
-        var ctx = test_env.ctx;
-        const db_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "test_repodb_dep_constraint.db" });
-        defer ctx.allocator.free(db_path);
-
-        var db = try RepoDB.init(&ctx, db_path, false);
-        defer {
-            db.deinit();
-            ctx.allocator.destroy(db);
-        }
-
-        var pkg = package.Package.init(&ctx);
-        defer pkg.deinit();
-        pkg.name = try ctx.allocator.dupe(u8, "libfoo-dev");
-        pkg.version = try ctx.allocator.dupe(u8, "1.2.3");
-        pkg.release = 4;
-        pkg.arch = try ctx.allocator.dupe(u8, "x86_64");
-        pkg.signature = try ctx.allocator.dupe(u8, "sig");
-        pkg.content_hash = try ctx.allocator.dupe(u8, "hash");
-        pkg.archive_hash = try ctx.allocator.dupe(u8, "archivehash");
-
-        var dep = try package.Dependency.initWithConstraint(ctx.allocator, "libfoo", .elf_needed, "=1.2.3-4");
-        defer dep.deinit(ctx.allocator);
-        try pkg.dependencies.append(dep);
-        dep = package.Dependency{
-            .resource = "",
-            .dep_type = .elf_needed,
-            .version_constraint = null,
-        };
-
-        defer fault_injection.clearForTest();
-        fault_injection.setForTest(.repository_before_database_publish, .fail);
-        try std.testing.expectError(error.InjectedFailure, db.insertPackageTransaction(&pkg, null));
-        fault_injection.clearForTest();
-        _ = try db.insertPackageTransaction(&pkg, null);
-
-        const sql = "SELECT version_constraint FROM dependencies LIMIT 1;";
-        var stmt: ?*c.sqlite3_stmt = null;
-        const rc = c.sqlite3_prepare_v2(db.db, sql.ptr, @intCast(sql.len), &stmt, null);
-        try std.testing.expectEqual(c.SQLITE_OK, rc);
-        defer _ = c.sqlite3_finalize(stmt.?);
-        try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt.?));
-        const vc_ptr = c.sqlite3_column_text(stmt.?, 0);
-        try std.testing.expect(vc_ptr != null);
-        try std.testing.expectEqualStrings("=1.2.3-4", std.mem.span(vc_ptr.?));
-
-        var loaded = try db.getPackageExact("libfoo-dev", "1.2.3", 4, "x86_64");
-        defer loaded.deinit();
-        try std.testing.expectEqual(@as(usize, 1), loaded.dependencies.items.len);
-        try std.testing.expect(loaded.dependencies.items[0].version_constraint != null);
-        try std.testing.expectEqualStrings("=1.2.3-4", loaded.dependencies.items[0].version_constraint.?);
-    }
     /// Return the set of distinct (name, arch) pairs present in the packages table.
     /// Caller owns the returned list and each string within it; free with allocator.
     pub fn getDistinctPackageNameArch(self: *RepoDB, allocator: std.mem.Allocator) RepoDBError!std.ArrayList(NameArch) {
@@ -2670,4 +2509,166 @@ test "RepoDB fails when a dependency or provision cannot be read" {
             try expectUnreadable(db, db.getDependenciesForPackageExact(allocator, "jq", "1.1", 1, "x86_64"));
         }
     }
+}
+
+test "RepoDB insertPackage, insertDependency, insertProvision" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    var ctx = test_env.ctx;
+    const db_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "test_repodb_insert.db" });
+    defer ctx.allocator.free(db_path);
+
+    var db = try RepoDB.init(&ctx, db_path, false);
+    defer {
+        db.deinit();
+        ctx.allocator.destroy(db);
+    }
+
+    // Create a dummy package
+    var pkg = @import("package.zig").Package.init(&ctx);
+    defer pkg.deinit();
+    pkg.name = try ctx.allocator.dupe(u8, "insert-test");
+    pkg.version = try ctx.allocator.dupe(u8, "1.2.3");
+    pkg.release = 42;
+    // Convert hex fixture to raw signature bytes for internal representation
+    const sig_hex = "deadbeef";
+    const sig_len = sig_hex.len / 2;
+    var sig_buf = try ctx.allocator.alloc(u8, sig_len);
+    _ = try std.fmt.hexToBytes(sig_buf, sig_hex);
+    pkg.signature = sig_buf[0..sig_len];
+    pkg.arch = try ctx.allocator.dupe(u8, "x86_64");
+    pkg.content_hash = try ctx.allocator.dupe(u8, "dummyhash");
+    pkg.archive_hash = try ctx.allocator.dupe(u8, "archivehash");
+
+    // Insert package
+    const pkg_id = try db.insertPackage(&pkg, null);
+
+    // Insert dependency
+    var dep = try @import("package.zig").Dependency.init(ctx.allocator, "libfoo.so", try @import("package.zig").DependencyType.fromString("elf-needed"));
+    defer dep.deinit(ctx.allocator);
+    try db.insertDependency(pkg_id, dep);
+
+    // Insert provision
+    var prov = try package.Provision.init(ctx.allocator, "libfoo.so.1", @import("package.zig").ProvisionType.elf_soname);
+    defer prov.deinit(ctx.allocator);
+    try db.insertProvision(pkg_id, prov);
+
+    // Check package exists
+    const sql = "SELECT name, version, release, arch, signature, content_hash, archive_hash FROM packages WHERE id = ?;";
+    var stmt: ?*c.sqlite3_stmt = null;
+    const rc = c.sqlite3_prepare_v2(db.db, sql.ptr, @intCast(sql.len), &stmt, null);
+    try std.testing.expectEqual(c.SQLITE_OK, rc);
+    defer _ = c.sqlite3_finalize(stmt.?);
+    _ = c.sqlite3_bind_int64(stmt.?, 1, pkg_id);
+    try std.testing.expect(c.sqlite3_step(stmt.?) == c.SQLITE_ROW);
+    const name = std.mem.span(@as([*c]const u8, c.sqlite3_column_text(stmt.?, 0)));
+    const version = std.mem.span(@as([*c]const u8, c.sqlite3_column_text(stmt.?, 1)));
+    const release = c.sqlite3_column_int(stmt.?, 2);
+    const arch = std.mem.span(@as([*c]const u8, c.sqlite3_column_text(stmt.?, 3)));
+    // Read signature as blob and compare to the original package.signature bytes
+    const sig_blob_ptr = c.sqlite3_column_blob(stmt.?, 4);
+    const sig_blob_len_c = c.sqlite3_column_bytes(stmt.?, 4);
+    const sig_blob_len = @as(usize, @intCast(sig_blob_len_c));
+    const content_hash = c.sqlite3_column_text(stmt.?, 5);
+    const archive_hash = c.sqlite3_column_text(stmt.?, 6);
+    try std.testing.expectEqualStrings("insert-test", name);
+    try std.testing.expectEqualStrings("1.2.3", version);
+    try std.testing.expectEqual(@as(c_int, 42), release);
+    try std.testing.expectEqualStrings("x86_64", arch);
+    try std.testing.expectEqual(@as(usize, pkg.signature.?.len), sig_blob_len);
+    // Ensure the SQLite blob pointer is not null before casting and comparing
+    try std.testing.expect(sig_blob_ptr != null);
+    const sig_ptr: [*]const u8 = @ptrCast(sig_blob_ptr.?);
+    try std.testing.expectEqualSlices(u8, pkg.signature.?, sig_ptr[0..sig_blob_len]);
+    try std.testing.expect(content_hash != null and std.mem.eql(u8, std.mem.span(content_hash), "dummyhash"));
+    try std.testing.expect(archive_hash != null and std.mem.eql(u8, std.mem.span(archive_hash), "archivehash"));
+
+    // Check dependency exists
+    const dep_sql = "SELECT dependency_type, target_resource FROM dependencies WHERE source_package_id = ?;";
+    var dep_stmt: ?*c.sqlite3_stmt = null;
+    const rc_dep = c.sqlite3_prepare_v2(db.db, dep_sql.ptr, @intCast(dep_sql.len), &dep_stmt, null);
+    try std.testing.expectEqual(c.SQLITE_OK, rc_dep);
+    defer _ = c.sqlite3_finalize(dep_stmt.?);
+    _ = c.sqlite3_bind_int64(dep_stmt.?, 1, pkg_id);
+    try std.testing.expect(c.sqlite3_step(dep_stmt.?) == c.SQLITE_ROW);
+    const dep_type = std.mem.span(@as([*c]const u8, c.sqlite3_column_text(dep_stmt.?, 0)));
+    const dep_resource = std.mem.span(@as([*c]const u8, c.sqlite3_column_text(dep_stmt.?, 1)));
+    try std.testing.expectEqualStrings("elf-needed", dep_type);
+    try std.testing.expectEqualStrings("libfoo.so", dep_resource);
+
+    // Check provision exists
+    const prov_sql = "SELECT resource, type FROM provisions WHERE package_id = ?;";
+    var prov_stmt: ?*c.sqlite3_stmt = null;
+    const rc_prov = c.sqlite3_prepare_v2(db.db, prov_sql.ptr, @intCast(prov_sql.len), &prov_stmt, null);
+    try std.testing.expectEqual(c.SQLITE_OK, rc_prov);
+    defer _ = c.sqlite3_finalize(prov_stmt.?);
+    _ = c.sqlite3_bind_int64(prov_stmt.?, 1, pkg_id);
+    try std.testing.expect(c.sqlite3_step(prov_stmt.?) == c.SQLITE_ROW);
+    const prov_resource = std.mem.span(@as([*c]const u8, c.sqlite3_column_text(prov_stmt.?, 0)));
+    const prov_type = std.mem.span(@as([*c]const u8, c.sqlite3_column_text(prov_stmt.?, 1)));
+    try std.testing.expectEqualStrings("libfoo.so.1", prov_resource);
+    try std.testing.expectEqualStrings("elf-soname", prov_type);
+}
+
+test "RepoDB dependency version_constraint persists and loads" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    var ctx = test_env.ctx;
+    const db_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "test_repodb_dep_constraint.db" });
+    defer ctx.allocator.free(db_path);
+
+    var db = try RepoDB.init(&ctx, db_path, false);
+    defer {
+        db.deinit();
+        ctx.allocator.destroy(db);
+    }
+
+    var pkg = package.Package.init(&ctx);
+    defer pkg.deinit();
+    pkg.name = try ctx.allocator.dupe(u8, "libfoo-dev");
+    pkg.version = try ctx.allocator.dupe(u8, "1.2.3");
+    pkg.release = 4;
+    pkg.arch = try ctx.allocator.dupe(u8, "x86_64");
+    pkg.signature = try ctx.allocator.dupe(u8, "sig");
+    pkg.content_hash = try ctx.allocator.dupe(u8, "hash");
+    pkg.archive_hash = try ctx.allocator.dupe(u8, "archivehash");
+
+    var dep = try package.Dependency.initWithConstraint(ctx.allocator, "libfoo", .elf_needed, "=1.2.3-4");
+    defer dep.deinit(ctx.allocator);
+    try pkg.dependencies.append(dep);
+    dep = package.Dependency{
+        .resource = "",
+        .dep_type = .elf_needed,
+        .version_constraint = null,
+    };
+
+    defer fault_injection.clearForTest();
+    fault_injection.setForTest(.repository_before_database_publish, .fail);
+    try std.testing.expectError(error.InjectedFailure, db.insertPackageTransaction(&pkg, null));
+    fault_injection.clearForTest();
+    _ = try db.insertPackageTransaction(&pkg, null);
+
+    const sql = "SELECT version_constraint FROM dependencies LIMIT 1;";
+    var stmt: ?*c.sqlite3_stmt = null;
+    const rc = c.sqlite3_prepare_v2(db.db, sql.ptr, @intCast(sql.len), &stmt, null);
+    try std.testing.expectEqual(c.SQLITE_OK, rc);
+    defer _ = c.sqlite3_finalize(stmt.?);
+    try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(stmt.?));
+    const vc_ptr = c.sqlite3_column_text(stmt.?, 0);
+    try std.testing.expect(vc_ptr != null);
+    try std.testing.expectEqualStrings("=1.2.3-4", std.mem.span(vc_ptr.?));
+
+    var loaded = try db.getPackageExact("libfoo-dev", "1.2.3", 4, "x86_64");
+    defer loaded.deinit();
+    try std.testing.expectEqual(@as(usize, 1), loaded.dependencies.items.len);
+    try std.testing.expect(loaded.dependencies.items[0].version_constraint != null);
+    try std.testing.expectEqualStrings("=1.2.3-4", loaded.dependencies.items[0].version_constraint.?);
 }
