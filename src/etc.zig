@@ -540,7 +540,7 @@ fn loadActiveSystemManifest(ctx: *Context) error{ NoActiveGeneration, OutOfMemor
     };
     defer ctx.allocator.free(profile_dir);
 
-    const current = generation.getCurrentGeneration(profile_dir) catch |err| {
+    const current = generation.getCurrentGeneration(ctx, profile_dir) catch |err| {
         return generationFailure(ctx, err, profile_dir, "find the active generation");
     } orelse {
         return error.NoActiveGeneration;
@@ -556,7 +556,7 @@ fn loadActiveSystemManifest(ctx: *Context) error{ NoActiveGeneration, OutOfMemor
     };
     defer ctx.allocator.free(store_root);
 
-    return generation.readManifest(ctx.allocator, store_root, gen_dir) catch |err| {
+    return generation.readManifest(ctx, store_root, gen_dir) catch |err| {
         return generationFailure(ctx, err, gen_dir, "read the manifest of the active generation");
     };
 }
@@ -567,7 +567,7 @@ fn generationFailure(ctx: *Context, err: generation.GenerationError, subject: []
         error.PermissionDenied => error.PermissionDenied,
         else => error.FileSystem,
     };
-    return ctx.failFmt(failure, subject, "failed to " ++ doing ++ " ({s})", .{@errorName(err)});
+    return ctx.remapOrFail(err, failure, subject, "failed to " ++ doing);
 }
 
 fn resolveRequestedEtcPath(ctx: *Context, raw_path: []const u8) error{OutOfMemory}![]u8 {
@@ -1289,11 +1289,11 @@ test "an active system generation that cannot be read is explained" {
     try test_env.tmp.dir.createDirPath(io, "mere/profiles/system/gen-1");
     try test_env.tmp.dir.symLink(io, "gen-1", "mere/profiles/system/current", .{});
     try std.testing.expectError(ActiveStatusError.FileSystem, collectActiveStatus(ctx));
-    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "system/gen-1", .details = "GenerationNotFound" });
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "system/gen-1/profile.kdl", .details = "FileNotFound" });
 
     ctx.resetDiagnostics();
     try test_env.tmp.dir.deleteFile(io, "mere/profiles/system/current");
     try test_env.tmp.dir.writeFile(io, .{ .sub_path = "mere/profiles/system/current", .data = "a file" });
     try std.testing.expectError(ActiveStatusError.FileSystem, collectActiveStatus(ctx));
-    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "profiles/system", .details = "active generation" });
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "profiles/system/current", .details = "NotLink" });
 }

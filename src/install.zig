@@ -165,7 +165,12 @@ fn profileMatchesResolution(ctx: *Context, profile_name: []const u8, sorted: []c
     const profile_dir = getProfileDir(ctx, profile_name) catch return false;
     defer ctx.allocator.free(profile_dir);
 
-    const current = (loadCurrentManifest(ctx, profile_name, profile_dir) catch return false) orelse return false;
+    const prior_record = ctx.diagnostic_context;
+    const current = (loadCurrentManifest(ctx, profile_name, profile_dir) catch |err| {
+        ctx.debug("cannot compare with the current state of profile {s}: {s}", .{ profile_name, ctx.reasonFor(err) });
+        ctx.diagnostic_context = prior_record;
+        return false;
+    }) orelse return false;
     defer {
         var m = current;
         m.deinit();
@@ -250,9 +255,11 @@ fn writeResolutionDiff(
     const profile_dir = try getProfileDir(ctx, profile_name);
     defer ctx.allocator.free(profile_dir);
 
+    const prior_record = ctx.diagnostic_context;
     var current = (loadCurrentManifest(ctx, profile_name, profile_dir) catch |err| {
         // Listing every package as added would misstate the change.
-        emit.logFmtSeverity(ctx, phase, .warn, "cannot read the current state of profile {s} ({s}), so changes are not listed", .{ profile_name, @errorName(err) });
+        emit.logFmtSeverity(ctx, phase, .warn, "cannot read the current state of profile {s} ({s}), so changes are not listed", .{ profile_name, ctx.reasonFor(err) });
+        ctx.diagnostic_context = prior_record;
         if (ctx.plan_collector) |collector| collector.incomplete = true;
         return;
     });
@@ -1330,17 +1337,21 @@ fn loadCurrentManifest(ctx: *Context, profile_name: []const u8, profile_dir: []c
     defer ctx.allocator.free(store_root);
 
     if (std.mem.eql(u8, profile_name, "system")) {
-        const current_gen = try generation.getCurrentGeneration(profile_dir);
+        const current_gen = try generation.getCurrentGeneration(ctx, profile_dir);
         const gen_num = current_gen orelse return null;
         const gen_path = try generation.getGenerationPath(ctx.allocator, profile_dir, gen_num);
         defer ctx.allocator.free(gen_path);
-        const loaded_manifest = try generation.readManifest(ctx.allocator, store_root, gen_path);
+        const loaded_manifest = try generation.readManifest(ctx, store_root, gen_path);
         return @as(?generation.GenerationManifest, loaded_manifest);
     } else {
         const active_dir = (try profile_layout.activeDir(ctx, store_root, profile_dir)) orelse return null;
         defer ctx.allocator.free(active_dir);
-        return generation.readManifest(ctx.allocator, store_root, active_dir) catch |err| switch (err) {
-            generation.GenerationError.GenerationNotFound => null,
+        const prior_record = ctx.diagnostic_context;
+        return generation.readManifest(ctx, store_root, active_dir) catch |err| switch (err) {
+            generation.GenerationError.GenerationNotFound => {
+                ctx.diagnostic_context = prior_record;
+                return null;
+            },
             else => err,
         };
     }
@@ -1446,15 +1457,7 @@ fn preferredSelectionsFromManifest(
 }
 
 fn failCurrentStateRead(ctx: *Context, subject: []const u8, operation: []const u8, err: generation.GenerationError) anyerror {
-    // Keep a record that already explains the failure, such as a broken
-    // profile layout naming why it cannot be read.
-    if (ctx.diagnostic_context) |record| {
-        if (record.err) |bound| {
-            if (bound == err) return mapGenerationError(err);
-        }
-    }
-    ctx.setDiagnosticContextFmt(subject, "{s}: {s}", .{ operation, @errorName(err) });
-    return mapGenerationError(err);
+    return ctx.remapOrFail(err, mapGenerationError(err), subject, operation);
 }
 
 fn loadCurrentGenerationPreferences(ctx: *Context, profile_name: []const u8) !PreferredSelectionsState {
@@ -1469,7 +1472,7 @@ fn loadCurrentGenerationPreferences(ctx: *Context, profile_name: []const u8) !Pr
             return PreferredSelectionsState.initEmpty(ctx.allocator);
         defer ctx.allocator.free(root_path);
 
-        var manifest_data = generation.readManifest(ctx.allocator, store_root, root_path) catch |err| {
+        var manifest_data = generation.readManifest(ctx, store_root, root_path) catch |err| {
             return failCurrentStateRead(ctx, root_path, "failed to read current profile manifest", err);
         };
         errdefer manifest_data.deinit();
@@ -1477,7 +1480,7 @@ fn loadCurrentGenerationPreferences(ctx: *Context, profile_name: []const u8) !Pr
         return preferredSelectionsFromManifest(ctx.allocator, manifest_data);
     }
 
-    const current_generation = generation.getCurrentGeneration(profile_dir) catch |err| {
+    const current_generation = generation.getCurrentGeneration(ctx, profile_dir) catch |err| {
         return switch (err) {
             generation.GenerationError.ProfilesNotFound => PreferredSelectionsState.initEmpty(ctx.allocator),
             else => failCurrentStateRead(ctx, profile_dir, "failed to read current generation", err),
@@ -1487,7 +1490,7 @@ fn loadCurrentGenerationPreferences(ctx: *Context, profile_name: []const u8) !Pr
     const gen_path = try generation.getGenerationPath(ctx.allocator, profile_dir, current_generation);
     defer ctx.allocator.free(gen_path);
 
-    var manifest_data = generation.readManifest(ctx.allocator, store_root, gen_path) catch |err| {
+    var manifest_data = generation.readManifest(ctx, store_root, gen_path) catch |err| {
         return failCurrentStateRead(ctx, gen_path, "failed to read current generation manifest", err);
     };
     errdefer manifest_data.deinit();
@@ -2323,8 +2326,11 @@ fn symlinkPackagesToProfile(ctx: *Context, profile_path: []const u8, installed_p
 /// generation is logged at debug level and does not replace the activation
 /// error.
 fn discardUnactivatedGeneration(ctx: *Context, profile_dir: []const u8, gen_num: u32) void {
-    const current = generation.getCurrentGeneration(profile_dir) catch |err| {
-        ctx.debug("kept generation {d}: cannot read the current generation: {s}", .{ gen_num, @errorName(err) });
+    // The failure being cleaned up after is the one to report.
+    const prior_record = ctx.diagnostic_context;
+    const current = generation.getCurrentGeneration(ctx, profile_dir) catch |err| {
+        ctx.debug("kept generation {d}: cannot read the current generation: {s}", .{ gen_num, ctx.reasonFor(err) });
+        ctx.diagnostic_context = prior_record;
         return;
     };
     if (current != null and current.? == gen_num) return;
@@ -2393,8 +2399,8 @@ fn applyProfileRealizationLocked(ctx: *Context, prof_name: []const u8, installed
     };
 
     if (std.mem.eql(u8, prof_name, "system")) {
-        const current_gen = generation.getCurrentGeneration(profile_dir) catch |err| {
-            return ctx.failFmt(mapGenerationError(err), profile_dir, "failed to read current generation: {s}", .{@errorName(err)});
+        const current_gen = generation.getCurrentGeneration(ctx, profile_dir) catch |err| {
+            return failCurrentStateRead(ctx, profile_dir, "failed to read current generation", err);
         };
         const gen_num = profile.createGeneration(
             ctx,
@@ -2890,6 +2896,27 @@ test "discardUnactivatedGeneration never removes the current generation" {
     discardUnactivatedGeneration(&fx.env.ctx, fx.profile_dir, 2);
     const removed = try std.fs.path.join(fx.arena.allocator(), &.{ fx.profile_dir, "gen-2" });
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(path.currentIo(), removed, .{}));
+}
+
+test "skipping an unreadable current generation keeps the earlier failure" {
+    var fx = try activation.RollbackFixture.init(&.{}, &.{});
+    defer fx.deinit();
+    const ctx = &fx.env.ctx;
+    const io = path.currentIo();
+    try fx.env.tmp.dir.deleteFile(io, "mere/profiles/system/current");
+    try fx.env.tmp.dir.writeFile(io, .{ .sub_path = "mere/profiles/system/current", .data = "" });
+    ctx.recordFailure(error.FileSystem, "earlier", "the failure to report");
+
+    discardUnactivatedGeneration(ctx, fx.profile_dir, 2);
+    try mere.errors.expectExplained(ctx, error.FileSystem, .{ .subject = "earlier" });
+    // Which generation is current is not known, so nothing was removed.
+    try fx.env.tmp.dir.access(io, "mere/profiles/system/gen-2", .{});
+
+    try std.testing.expect(!profileMatchesResolution(ctx, "system", &.{}));
+    try mere.errors.expectExplained(ctx, error.FileSystem, .{ .subject = "earlier" });
+
+    try writeResolutionDiff(ctx, "system", &.{}, .install);
+    try mere.errors.expectExplained(ctx, error.FileSystem, .{ .subject = "earlier" });
 }
 
 test "mapActivationFailure preserves specific lower-level diagnostics and supplies a fallback" {
@@ -3423,7 +3450,7 @@ test "multi-repository install uses priority and resolves dependencies across re
         // Use writeManifest to create both manifest.v1 and manifest.v1.sig
         const secret_key_a = try sign.SecretKey.loadFromFile(ctx, key_path1);
         try manifest.writeManifest(ctx, pkg_a_staging, &pkg_manifest_a, &secret_key_a.key);
-        try writeProjectionForPackageDir(ctx.allocator, pkg_a_staging);
+        try writeProjectionForPackageDir(ctx, pkg_a_staging);
 
         pkg_a.content_hash = try ctx.allocator.dupe(u8, pkg_a_content_hash);
         pkg_a_file = try finalizeTestPackageArchive(ctx, &pkg_a, pkg_a_staging, packages_dir1);
@@ -3497,7 +3524,7 @@ test "multi-repository install uses priority and resolves dependencies across re
         // Use writeManifest to create both manifest.v1 and manifest.v1.sig
         const secret_key_b = try sign.SecretKey.loadFromFile(ctx, key_path2);
         try manifest.writeManifest(ctx, pkg_b_staging, &pkg_manifest_b, &secret_key_b.key);
-        try writeProjectionForPackageDir(ctx.allocator, pkg_b_staging);
+        try writeProjectionForPackageDir(ctx, pkg_b_staging);
 
         pkg_b.content_hash = try ctx.allocator.dupe(u8, pkg_b_content_hash);
         pkg_b_file = try finalizeTestPackageArchive(ctx, &pkg_b, pkg_b_staging, packages_dir2);
@@ -3980,7 +4007,7 @@ test "integration: full install pipeline publishes a named profile generation" {
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
     const secret_key_a = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_a_staging, &pkg_manifest_a, &secret_key_a.key);
-    try writeProjectionForPackageDir(ctx.allocator, pkg_a_staging);
+    try writeProjectionForPackageDir(ctx, pkg_a_staging);
 
     pkg_a.content_hash = try ctx.allocator.dupe(u8, content_hash_a);
     pkg_a_file = try finalizeTestPackageArchive(ctx, &pkg_a, pkg_a_staging, packages_dir);
@@ -4047,7 +4074,7 @@ test "integration: full install pipeline publishes a named profile generation" {
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
     const secret_key_b = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_b_staging, &pkg_manifest_b, &secret_key_b.key);
-    try writeProjectionForPackageDir(ctx.allocator, pkg_b_staging);
+    try writeProjectionForPackageDir(ctx, pkg_b_staging);
 
     pkg_b.content_hash = try ctx.allocator.dupe(u8, content_hash_b);
     pkg_b_file = try finalizeTestPackageArchive(ctx, &pkg_b, pkg_b_staging, packages_dir);
@@ -4171,7 +4198,7 @@ test "integration: full install pipeline publishes a named profile generation" {
 
     // 7. The named profile's first generation is current; the paths above
     // resolved through the root compatibility link to it.
-    try std.testing.expectEqual(@as(?u32, 1), try generation.getCurrentGeneration(profile_dir));
+    try std.testing.expectEqual(@as(?u32, 1), try generation.getCurrentGeneration(ctx, profile_dir));
 }
 
 test "integration: named profile lifecycle adds generations additively" {
@@ -4279,7 +4306,7 @@ test "integration: named profile lifecycle adds generations additively" {
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
     const secret_key_a = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_a_staging, &pkg_manifest_a, &secret_key_a.key);
-    try writeProjectionForPackageDir(ctx.allocator, pkg_a_staging);
+    try writeProjectionForPackageDir(ctx, pkg_a_staging);
 
     pkg_a.content_hash = try ctx.allocator.dupe(u8, content_hash_a);
     pkg_a_file = try finalizeTestPackageArchive(ctx, &pkg_a, pkg_a_staging, packages_dir);
@@ -4343,7 +4370,7 @@ test "integration: named profile lifecycle adds generations additively" {
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
     const secret_key_c = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_c_staging, &pkg_manifest_c, &secret_key_c.key);
-    try writeProjectionForPackageDir(ctx.allocator, pkg_c_staging);
+    try writeProjectionForPackageDir(ctx, pkg_c_staging);
 
     pkg_c.content_hash = try ctx.allocator.dupe(u8, content_hash_c);
     pkg_c_file = try finalizeTestPackageArchive(ctx, &pkg_c, pkg_c_staging, packages_dir);
@@ -4414,7 +4441,7 @@ test "integration: named profile lifecycle adds generations additively" {
     try installPackagesToProfile(ctx, &repocaches, pkg_a_names[0..], client, false, false, profile_name, null);
 
     try std.Io.Dir.accessAbsolute(path.currentIo(), root_dir, .{});
-    try std.testing.expectEqual(@as(?u32, 1), try generation.getCurrentGeneration(profile_dir));
+    try std.testing.expectEqual(@as(?u32, 1), try generation.getCurrentGeneration(ctx, profile_dir));
 
     // Verify tool-a exists in the published generation
     const root_tool_a = try std.fs.path.join(ctx.allocator, &.{ root_dir, "usr", "bin", "tool-a" });
@@ -4451,10 +4478,10 @@ test "integration: named profile lifecycle adds generations additively" {
 
     // Named profiles keep generations like the system profile: the first
     // is still there to roll back to.
-    try std.testing.expectEqual(@as(?u32, 2), try generation.getCurrentGeneration(profile_dir));
+    try std.testing.expectEqual(@as(?u32, 2), try generation.getCurrentGeneration(ctx, profile_dir));
     const test_store_root = try std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store" });
     defer ctx.allocator.free(test_store_root);
-    const all_gens = try generation.listGenerations(ctx.allocator, test_store_root, profile_dir);
+    const all_gens = try generation.listGenerations(ctx, test_store_root, profile_dir);
     defer ctx.allocator.free(all_gens);
     try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, all_gens);
     const first_tool_c = try std.fs.path.join(ctx.allocator, &.{ profile_dir, "gen-1", "usr", "bin", "tool-c" });
@@ -4556,7 +4583,7 @@ test "integration: symlink tree conflict detection" {
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
     const secret_key_x = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_x_staging, &pkg_manifest_x, &secret_key_x.key);
-    try writeProjectionForPackageDir(ctx.allocator, pkg_x_staging);
+    try writeProjectionForPackageDir(ctx, pkg_x_staging);
 
     pkg_x.content_hash = try ctx.allocator.dupe(u8, content_hash_x);
     pkg_x_file = try finalizeTestPackageArchive(ctx, &pkg_x, pkg_x_staging, packages_dir);
@@ -4615,7 +4642,7 @@ test "integration: symlink tree conflict detection" {
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
     const secret_key_y = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_y_staging, &pkg_manifest_y, &secret_key_y.key);
-    try writeProjectionForPackageDir(ctx.allocator, pkg_y_staging);
+    try writeProjectionForPackageDir(ctx, pkg_y_staging);
 
     pkg_y.content_hash = try ctx.allocator.dupe(u8, content_hash_y);
     pkg_y_file = try finalizeTestPackageArchive(ctx, &pkg_y, pkg_y_staging, packages_dir);
@@ -4664,7 +4691,7 @@ test "integration: symlink tree conflict detection" {
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
     const secret_key_main = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_main_staging, &pkg_manifest_main, &secret_key_main.key);
-    try writeProjectionForPackageDir(ctx.allocator, pkg_main_staging);
+    try writeProjectionForPackageDir(ctx, pkg_main_staging);
 
     pkg_main.content_hash = try ctx.allocator.dupe(u8, content_hash_main);
     pkg_main_file = try finalizeTestPackageArchive(ctx, &pkg_main, pkg_main_staging, packages_dir);
@@ -4854,7 +4881,7 @@ test "integration: multi-repository priority selection" {
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
     const secret_key_high = try sign.SecretKey.loadFromFile(ctx, key_path_high);
     try manifest.writeManifest(ctx, pkg_high_staging, &pkg_manifest_high, &secret_key_high.key);
-    try writeProjectionForPackageDir(ctx.allocator, pkg_high_staging);
+    try writeProjectionForPackageDir(ctx, pkg_high_staging);
 
     pkg_high.content_hash = try ctx.allocator.dupe(u8, content_hash_high);
     pkg_high_file = try finalizeTestPackageArchive(ctx, &pkg_high, pkg_high_staging, packages_dir_high);
@@ -4913,7 +4940,7 @@ test "integration: multi-repository priority selection" {
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
     const secret_key_low = try sign.SecretKey.loadFromFile(ctx, key_path_low);
     try manifest.writeManifest(ctx, pkg_low_staging, &pkg_manifest_low, &secret_key_low.key);
-    try writeProjectionForPackageDir(ctx.allocator, pkg_low_staging);
+    try writeProjectionForPackageDir(ctx, pkg_low_staging);
 
     pkg_low.content_hash = try ctx.allocator.dupe(u8, content_hash_low);
     pkg_low_file = try finalizeTestPackageArchive(ctx, &pkg_low, pkg_low_staging, packages_dir_low);
@@ -5157,7 +5184,7 @@ test "integration: garbage collection removes unreferenced store paths" {
             // Use writeManifest to create both manifest.v1 and manifest.v1.sig
             const secret_key = try sign.SecretKey.loadFromFile(context, signing_key_path);
             try manifest.writeManifest(context, pkg_staging, &pkg_manifest, &secret_key.key);
-            try writeProjectionForPackageDir(context.allocator, pkg_staging);
+            try writeProjectionForPackageDir(context, pkg_staging);
 
             pkg.content_hash = try context.allocator.dupe(u8, content_hash_str);
             pkg_file = try finalizeTestPackageArchive(context, &pkg, pkg_staging, pkgs_dir);
@@ -5326,7 +5353,7 @@ test "installPackageToProfile symlinks to target profile" {
     try tool_f.writeStreamingAll(path.currentIo(), "#!/bin/sh\necho test\n");
     tool_f.close(path.currentIo());
 
-    try writeProjectionForPackageDir(ctx.allocator, pkg_store_path);
+    try writeProjectionForPackageDir(ctx, pkg_store_path);
 
     // Create a target profile directory
     const target_profile = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "build-profile" });
@@ -5491,7 +5518,7 @@ test "store admission publication failures retain the boundary and retries verif
             var payload = try path.makePathAndOpenFile(payload_path);
             defer payload.close(path.currentIo());
             try payload.writeStreamingAll(path.currentIo(), body);
-            try writeProjectionForPackageDir(test_ctx.allocator, dir);
+            try writeProjectionForPackageDir(test_ctx, dir);
             return hash.calculateStoreContentHash(test_ctx.allocator, dir, null);
         }
     }.run;
@@ -5736,9 +5763,7 @@ test "loadCurrentGenerationPreferences reports corrupt current manifest details"
     try profile_handle.symLink(path.currentIo(), "gen-1", generation.CURRENT_SYMLINK, .{});
 
     try std.testing.expectError(error.InvalidInput, loadCurrentGenerationPreferences(ctx, "system"));
-    const diagnostic = ctx.getDiagnosticContext();
-    try std.testing.expectEqualStrings(gen_path, diagnostic.subject.?);
-    try std.testing.expect(std.mem.containsAtLeast(u8, diagnostic.details.?, 1, "InvalidManifest"));
+    try errors.expectExplained(ctx, error.InvalidInput, .{ .subject = "gen-1/profile.kdl", .details = "InvalidManifest" });
 }
 
 test "a build profile conflict names the packages and paths" {
@@ -5774,7 +5799,7 @@ test "a build profile conflict names the packages and paths" {
         defer allocator.free(full_path);
         var file = try path.makePathAndOpenFile(full_path);
         file.close(path.currentIo());
-        try writeProjectionForPackageDir(allocator, store_path);
+        try writeProjectionForPackageDir(ctx, store_path);
     }
 
     const profile_path = try std.fs.path.join(allocator, &.{ test_env.path, "build-profile" });
@@ -5788,18 +5813,19 @@ test "a build profile conflict names the packages and paths" {
     }
 }
 
-fn writeProjectionForPackageDir(allocator: std.mem.Allocator, package_dir: []const u8) !void {
-    var projection = try projection_index.deriveFromPayload(allocator, package_dir);
+fn writeProjectionForPackageDir(ctx: *Context, package_dir: []const u8) !void {
+    var projection = try projection_index.deriveFromPayload(ctx, package_dir);
     defer projection.deinit();
-    try projection_index.writeFile(allocator, package_dir, &projection);
+    try projection_index.writeFile(ctx, package_dir, &projection);
 }
 
-fn writeProjectionPaths(allocator: std.mem.Allocator, package_dir: []const u8, paths: []const []const u8) !void {
+fn writeProjectionPaths(ctx: *Context, package_dir: []const u8, paths: []const []const u8) !void {
+    const allocator = ctx.allocator;
     var projection = projection_index.Data.init(allocator);
     defer projection.deinit();
     for (paths) |index_path| try projection.addPath(index_path);
     try projection.canonicalize();
-    try projection_index.writeFile(allocator, package_dir, &projection);
+    try projection_index.writeFile(ctx, package_dir, &projection);
 }
 
 fn finalizeTestPackageArchive(
@@ -5909,9 +5935,9 @@ fn createSignedTestPackageForArch(
     const secret_key = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, staging, &pkg_manifest, &secret_key.key);
     if (index_paths) |paths| {
-        try writeProjectionPaths(ctx.allocator, staging, paths);
+        try writeProjectionPaths(ctx, staging, paths);
     } else {
-        try writeProjectionForPackageDir(ctx.allocator, staging);
+        try writeProjectionForPackageDir(ctx, staging);
     }
 
     pkg.content_hash = try ctx.allocator.dupe(u8, content_hash);
@@ -6335,7 +6361,7 @@ test "uninstallPackagesFromConfig cascade handles multiple independently-require
         defer allocator.free(root_path);
         const store_root = try std.fs.path.join(allocator, &.{ ctx.root_path, "mere", "store" });
         defer allocator.free(store_root);
-        var before = try generation.readManifest(allocator, store_root, root_path);
+        var before = try generation.readManifest(ctx, store_root, root_path);
         defer before.deinit();
         try std.testing.expectEqual(@as(usize, 4), before.packages.items.len);
     }
@@ -6362,7 +6388,7 @@ test "uninstallPackagesFromConfig cascade handles multiple independently-require
     const store_root = try std.fs.path.join(allocator, &.{ ctx.root_path, "mere", "store" });
     defer allocator.free(store_root);
 
-    const after_opt = generation.readManifest(allocator, store_root, root_path);
+    const after_opt = generation.readManifest(ctx, store_root, root_path);
     if (after_opt) |after_const| {
         var after = after_const;
         defer after.deinit();
@@ -6780,7 +6806,7 @@ test "admitExistingStoreObject verifies content before admitting an existing obj
             var payload = try path.makePathAndOpenFile(payload_path);
             defer payload.close(path.currentIo());
             try payload.writeStreamingAll(path.currentIo(), body);
-            try writeProjectionForPackageDir(test_ctx.allocator, dir_path);
+            try writeProjectionForPackageDir(test_ctx, dir_path);
             return hash.calculateStoreContentHash(test_ctx.allocator, dir_path, null);
         }
     }.run;
@@ -6847,7 +6873,7 @@ test "admitExistingStoreObject keeps an object whose verification after hardenin
         defer payload.close(io);
         try payload.writeStreamingAll(io, "original");
     }
-    try writeProjectionForPackageDir(ctx.allocator, object_dir);
+    try writeProjectionForPackageDir(ctx, object_dir);
     const object_hash = try hash.calculateStoreContentHash(ctx.allocator, object_dir, null);
     defer ctx.allocator.free(object_hash);
 
@@ -6890,7 +6916,7 @@ test "admitExistingStoreObject verifies an unprivileged existing object once" {
         defer payload.close(io);
         try payload.writeStreamingAll(io, "original");
     }
-    try writeProjectionForPackageDir(ctx.allocator, object_dir);
+    try writeProjectionForPackageDir(ctx, object_dir);
     const object_hash = try hash.calculateStoreContentHash(ctx.allocator, object_dir, null);
     defer ctx.allocator.free(object_hash);
 
@@ -7055,7 +7081,7 @@ test "install repairs the projection index of an existing object" {
     for ([_]enum { wrong, missing }{ .wrong, .missing }, [_][]const u8{ "second", "third" }) |damage, profile_name| {
         store.makeTreeWritable(ctx, object_dir);
         switch (damage) {
-            .wrong => try writeProjectionPaths(allocator, object_dir, &.{"other.txt"}),
+            .wrong => try writeProjectionPaths(ctx, object_dir, &.{"other.txt"}),
             .missing => try std.Io.Dir.deleteFileAbsolute(path.currentIo(), index_path),
         }
         try setDirectoryReadOnly(allocator, object_dir);

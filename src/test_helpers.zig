@@ -440,9 +440,9 @@ pub fn setupTestImport(
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
     try manifest.writeManifest(ctx, content_dir, &pkg_manifest, &secret_key.key);
 
-    var projection = try projection_index.deriveFromPayload(ctx.allocator, content_dir);
+    var projection = try projection_index.deriveFromPayload(ctx, content_dir);
     defer projection.deinit();
-    try projection_index.writeFile(ctx.allocator, content_dir, &projection);
+    try projection_index.writeFile(ctx, content_dir, &projection);
 
     // Create package archive with manifest.v1, manifest.v1.sig, and content.
     const pkg_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, archive_name });
@@ -768,9 +768,9 @@ pub fn setupBusyboxRepo(test_env: *TestEnv) !TestRepoSetup {
 
     const secret_key = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_staging, &pkg_manifest, &secret_key.key);
-    var projection = try projection_index.deriveFromPayload(ctx.allocator, pkg_staging);
+    var projection = try projection_index.deriveFromPayload(ctx, pkg_staging);
     defer projection.deinit();
-    try projection_index.writeFile(ctx.allocator, pkg_staging, &projection);
+    try projection_index.writeFile(ctx, pkg_staging, &projection);
 
     const tmp_pkg_file = try std.fs.path.join(ctx.allocator, &.{ packages_dir, "busybox.tmp.pkg.tar.zst" });
     defer ctx.allocator.free(tmp_pkg_file);

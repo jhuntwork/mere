@@ -1260,9 +1260,11 @@ fn testPackageEntry(name: []const u8, store_path: []const u8) generation.Package
 }
 
 fn writeProjectionForTestPackage(allocator: std.mem.Allocator, store_path: []const u8) !void {
-    var projection = try projection_index.deriveFromPayload(allocator, store_path);
+    var ctx = Context.init(allocator, "/");
+    defer ctx.deinit();
+    var projection = try projection_index.deriveFromPayload(&ctx, store_path);
     defer projection.deinit();
-    try projection_index.writeFile(allocator, store_path, &projection);
+    try projection_index.writeFile(&ctx, store_path, &projection);
 }
 
 /// A payload entry for `writeTestPackage`: a regular file, or a symlink when
@@ -1308,9 +1310,11 @@ fn writeTestPackage(
 /// Check that a package's payload still has exactly the paths its projection
 /// was derived from.
 fn expectPayloadUnchanged(allocator: std.mem.Allocator, package: generation.PackageEntry) !void {
+    var ctx = Context.init(allocator, "/");
+    defer ctx.deinit();
     var recorded = try projection_index.readFile(allocator, package.store_path);
     defer recorded.deinit();
-    try projection_index.validateAgainstPayload(allocator, package.store_path, &recorded);
+    try projection_index.validateAgainstPayload(&ctx, package.store_path, &recorded);
 }
 
 // Tests
@@ -1839,7 +1843,7 @@ test "profile directory publication failures preserve the visibility boundary" {
     faults.setForTest(.publish_directory_after_rename, .fail);
     try std.testing.expectError(ProfileError.FileSystem, createGeneration(&env.ctx, profile_dir, store_root, &.{}, null));
     try errors.expectExplained(&env.ctx, ProfileError.FileSystem, .{});
-    var manifest = try generation.readManifest(allocator, store_root, gen_path);
+    var manifest = try generation.readManifest(&env.ctx, store_root, gen_path);
     defer manifest.deinit();
 }
 
@@ -1909,7 +1913,7 @@ const NamedFixture = struct {
         const a = self.env.ctx.allocator;
         const gen_path = try generation.getGenerationPath(a, self.profile_dir, number);
         defer a.free(gen_path);
-        var manifest = try generation.readManifest(a, self.store_root, gen_path);
+        var manifest = try generation.readManifest(&self.env.ctx, self.store_root, gen_path);
         defer manifest.deinit();
         if (manifest.notes) |n| {
             const len = @min(n.len, self.link_buf.len);
@@ -2147,7 +2151,7 @@ test "createGeneration creates full generation" {
     try std.testing.expectEqualStrings(expected_target, buf[0..target_len]);
 
     // Verify manifest was written
-    var manifest = try generation.readManifest(allocator, store_root, gen_path);
+    var manifest = try generation.readManifest(&test_env.ctx, store_root, gen_path);
     defer manifest.deinit();
     try std.testing.expectEqual(@as(u32, 1), manifest.generation);
     try std.testing.expectEqual(@as(usize, 1), manifest.packages.items.len);
@@ -2350,7 +2354,7 @@ test "createGeneration realization indices match manifest package order" {
     defer allocator.free(gen_path);
 
     // Read manifest — packages should be sorted alphabetically
-    var manifest = try generation.readManifest(allocator, store_root, gen_path);
+    var manifest = try generation.readManifest(&test_env.ctx, store_root, gen_path);
     defer manifest.deinit();
     try std.testing.expectEqual(@as(usize, 2), manifest.packages.items.len);
     try std.testing.expectEqualStrings("aaa", manifest.packages.items[0].name);
@@ -2899,7 +2903,7 @@ test "generation realizers use contributor inputs and block publication on failu
     try output_trigger.inputs.append(allocator, try allocator.dupe(u8, "usr/share/glib-2.0/schemas/gschemas.compiled"));
     try output_trigger.command.append(allocator, try allocator.dupe(u8, "/usr/bin/glib-compile-schemas"));
     try provider_meta.realizers.append(allocator, output_trigger);
-    try meta.writeFile(allocator, provider_path, &provider_meta);
+    try meta.writeFile(&test_env.ctx, provider_path, &provider_meta);
     try writeProjectionForTestPackage(allocator, provider_path);
 
     const contributor_path = try std.fs.path.join(allocator, &.{ store_root, "contributor-app" });

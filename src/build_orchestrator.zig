@@ -3128,7 +3128,7 @@ test "emitPackageMetadataReport logs dependencies and provisions" {
     defer pkg_meta.deinit();
     try pkg_meta.addDependency(.elf_needed, "libc.so.6");
     try pkg_meta.addProvision(.bin, "report-tool");
-    try meta.writeFile(test_env.ctx.allocator, staging_dir, &pkg_meta);
+    try meta.writeFile(&test_env.ctx, staging_dir, &pkg_meta);
 
     emitPackageMetadataReport(test_env.ctx.allocator, &test_env.ctx, "report-pkg", 2, staging_dir);
 

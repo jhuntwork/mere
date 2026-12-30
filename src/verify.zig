@@ -94,6 +94,25 @@ pub fn verifyAll(ctx: *Context, opts: VerifyOptions) VerifyError!VerifyResult {
     return result;
 }
 
+/// The message for an issue raised because of `err`: `what`, and why. The
+/// failure is dealt with, so the record found before it, `prior_record`, is
+/// put back. Running out of memory says nothing about the thing being checked,
+/// so that is returned. The caller frees the message.
+fn issueMessage(ctx: *Context, err: anyerror, prior_record: ?errors.DiagnosticContext, comptime what: []const u8) VerifyError![]u8 {
+    if (err == error.OutOfMemory) return VerifyError.OutOfMemory;
+    const message = try ctx.allocator.print(what ++ ": {s}", .{ctx.reasonFor(err)});
+    ctx.diagnostic_context = prior_record;
+    return message;
+}
+
+/// `hash.verifyStoreContent`, recording what could not be read.
+fn verifyContent(ctx: *Context, store_path: []const u8, format: manifest.Format, expected_hash: []const u8) hash.HashError!hash.ContentVerification {
+    var diag: hash.HashDiag = .{};
+    defer diag.deinit(ctx.allocator);
+    return hash.verifyStoreContent(ctx.allocator, store_path, format.storeHashFormat(), expected_hash, &diag) catch |err|
+        return ctx.failFmt(err, store_path, "{s} {s} ({s})", .{ diag.action orelse "read", diag.path orelse store_path, @errorName(diag.os_error orelse err) });
+}
+
 fn addIssue(ctx: *Context, result: *VerifyResult, kind: IssueKind, path: []const u8, message: []const u8) VerifyError!void {
     const path_copy = try ctx.allocator.dupe(u8, path);
     errdefer ctx.allocator.free(path_copy);
@@ -137,8 +156,10 @@ fn collectTrustedFingerprints(ctx: *Context) VerifyError!std.ArrayList([]const u
     var cfg_opt: ?*config.Config = null;
     if (ctx.getConfig()) |cfg| {
         cfg_opt = cfg;
-    } else |_| {
-        return ctx.fail(VerifyError.InvalidInput, "config", "failed to load config for trusted fingerprint verification");
+    } else |err| {
+        // How the Context reports running out of memory while loading it.
+        const failure = if (err == error.ResourceLimitReached) VerifyError.OutOfMemory else VerifyError.InvalidInput;
+        return ctx.remapOrFail(err, failure, "config", "failed to load config for trusted fingerprint verification");
     }
 
     if (cfg_opt) |cfg| {
@@ -147,13 +168,15 @@ fn collectTrustedFingerprints(ctx: *Context) VerifyError!std.ArrayList([]const u
                 if (seen.contains(fp)) continue;
                 try seen.put(fp, {});
                 const copy = try ctx.allocator.dupe(u8, fp);
+                errdefer ctx.allocator.free(copy);
                 try trusted.append(ctx.allocator, copy);
             }
         }
     }
 
-    var user_fps = repo_sources.loadTrustedFingerprints(ctx) catch {
-        return ctx.fail(VerifyError.InvalidInput, "trusted-fingerprints", "failed to load trusted fingerprints");
+    var user_fps = repo_sources.loadTrustedFingerprints(ctx) catch |err| {
+        const failure = if (err == error.OutOfMemory) VerifyError.OutOfMemory else VerifyError.InvalidInput;
+        return ctx.remapOrFail(err, failure, "trusted-fingerprints", "failed to load trusted fingerprints");
     };
     defer {
         for (user_fps.items) |fp| ctx.allocator.free(fp);
@@ -164,6 +187,7 @@ fn collectTrustedFingerprints(ctx: *Context) VerifyError!std.ArrayList([]const u
         if (seen.contains(fp)) continue;
         try seen.put(fp, {});
         const copy = try ctx.allocator.dupe(u8, fp);
+        errdefer ctx.allocator.free(copy);
         try trusted.append(ctx.allocator, copy);
     }
 
@@ -176,6 +200,8 @@ fn verifyStore(
     trusted_fingerprints: []const []const u8,
     result: *VerifyResult,
 ) VerifyError!void {
+    // An issue carries its own reason, so it leaves this record as it was.
+    const prior_record = ctx.diagnostic_context;
     const store_root = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store" }) catch {
         return ctx.fail(VerifyError.OutOfMemory, "store", "failed to construct store path");
     };
@@ -268,22 +294,28 @@ fn verifyStore(
             continue;
         };
 
-        const manifest_bytes = manifest.readManifestFileForFormat(ctx, entry_path, format) catch {
+        const manifest_bytes = manifest.readManifestFileForFormat(ctx, entry_path, format) catch |err| {
+            const why = try issueMessage(ctx, err, prior_record, "failed to read package manifest");
+            defer ctx.allocator.free(why);
             result.store_issues += 1;
-            try addIssue(ctx, result, .store, entry_path, "failed to read package manifest");
+            try addIssue(ctx, result, .store, entry_path, why);
             continue;
         };
         defer ctx.allocator.free(manifest_bytes);
 
-        const pkg_manifest = manifest.PackageManifestV1.decodeForSchema(manifest_bytes, format.schemaVersion()) catch {
+        const pkg_manifest = manifest.PackageManifestV1.decodeForSchema(manifest_bytes, format.schemaVersion()) catch |err| {
+            const why = try issueMessage(ctx, err, prior_record, "failed to decode package manifest");
+            defer ctx.allocator.free(why);
             result.store_issues += 1;
-            try addIssue(ctx, result, .store, entry_path, "failed to decode package manifest");
+            try addIssue(ctx, result, .store, entry_path, why);
             continue;
         };
 
-        const manifest_hash = pkg_manifest.contentHashHex(ctx.allocator) catch {
+        const manifest_hash = pkg_manifest.contentHashHex(ctx.allocator) catch |err| {
+            const why = try issueMessage(ctx, err, prior_record, "failed to format manifest content hash");
+            defer ctx.allocator.free(why);
             result.store_issues += 1;
-            try addIssue(ctx, result, .store, entry_path, "failed to format manifest content hash");
+            try addIssue(ctx, result, .store, entry_path, why);
             continue;
         };
         defer ctx.allocator.free(manifest_hash);
@@ -305,11 +337,8 @@ fn verifyStore(
 
         if (trusted_fingerprints.len > 0) {
             var verify_result = sign.verifyManifestWithTrustedFingerprints(ctx, manifest_path, sig_path, format.signatureFormat(), trusted_fingerprints, loaded_keys.items) catch |err| {
-                if (err == error.OutOfMemory) return VerifyError.OutOfMemory;
-                const why = try ctx.allocator.print("manifest signature verification failed: {s}", .{ctx.reasonFor(err)});
+                const why = try issueMessage(ctx, err, prior_record, "manifest signature verification failed");
                 defer ctx.allocator.free(why);
-                // The issue carries the reason; nothing has failed here.
-                ctx.diagnostic_context = null;
                 result.store_issues += 1;
                 try addIssue(ctx, result, .store, entry_path, why);
                 continue;
@@ -327,25 +356,28 @@ fn verifyStore(
                 path_safety.PathSafetyError.FileSystem => ctx.reasonFor(err),
                 path_safety.PathSafetyError.OutOfMemory => return VerifyError.OutOfMemory,
             };
-            // The issue carries the reason; nothing has failed here.
-            ctx.diagnostic_context = null;
+            ctx.diagnostic_context = prior_record;
             result.store_issues += 1;
             try addIssue(ctx, result, .store, entry_path, detail);
         };
 
         if (full_hash) {
-            const outcome = hash.verifyStoreContent(ctx.allocator, entry_path, format.storeHashFormat(), manifest_hash, null) catch {
+            const outcome = verifyContent(ctx, entry_path, format, manifest_hash) catch |err| {
+                const why = try issueMessage(ctx, err, prior_record, "failed to compute store content hash");
+                defer ctx.allocator.free(why);
                 result.store_issues += 1;
-                try addIssue(ctx, result, .store, entry_path, "failed to compute store content hash");
+                try addIssue(ctx, result, .store, entry_path, why);
                 continue;
             };
             if (outcome == .mismatch) {
                 result.store_issues += 1;
                 try addIssue(ctx, result, .store, entry_path, "computed store hash does not match manifest content hash");
             }
-            const index_matches = store.projectionIndexMatches(ctx, entry_path) catch {
+            const index_matches = store.projectionIndexMatches(ctx, entry_path) catch |err| {
+                const why = try issueMessage(ctx, err, prior_record, "failed to check projection.v1");
+                defer ctx.allocator.free(why);
                 result.store_issues += 1;
-                try addIssue(ctx, result, .store, entry_path, "failed to check projection.v1");
+                try addIssue(ctx, result, .store, entry_path, why);
                 continue;
             };
             if (!index_matches) {
@@ -362,6 +394,8 @@ fn verifyProfiles(
     full_hash: bool,
     result: *VerifyResult,
 ) VerifyError!void {
+    // An issue carries its own reason, so it leaves this record as it was.
+    const prior_record = ctx.diagnostic_context;
     const profiles_root = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "profiles" }) catch {
         return ctx.fail(VerifyError.OutOfMemory, "profiles", "failed to construct profiles path");
     };
@@ -398,9 +432,11 @@ fn verifyProfiles(
         };
         defer ctx.allocator.free(profile_dir);
 
-        var profile_dir_handle = std.Io.Dir.openDirAbsolute(path_mod.currentIo(), profile_dir, .{ .iterate = true }) catch {
+        var profile_dir_handle = std.Io.Dir.openDirAbsolute(path_mod.currentIo(), profile_dir, .{ .iterate = true }) catch |err| {
+            const why = try issueMessage(ctx, err, prior_record, "failed to open profile directory");
+            defer ctx.allocator.free(why);
             result.profile_issues += 1;
-            try addIssue(ctx, result, .profile, profile_dir, "failed to open profile directory");
+            try addIssue(ctx, result, .profile, profile_dir, why);
             continue;
         };
         defer profile_dir_handle.close(path_mod.currentIo());
@@ -424,9 +460,11 @@ fn verifyProfiles(
 
                 result.profile_realizations_checked += 1;
 
-                var gen_manifest = generation.readManifest(ctx.allocator, store_root, gen_path) catch {
+                var gen_manifest = generation.readManifest(ctx, store_root, gen_path) catch |err| {
+                    const why = try issueMessage(ctx, err, prior_record, "generation manifest missing or invalid");
+                    defer ctx.allocator.free(why);
                     result.profile_issues += 1;
-                    try addProfileIssue(ctx, result, gen_path, entry.name, pentry.name, "generation manifest missing or invalid");
+                    try addProfileIssue(ctx, result, gen_path, entry.name, pentry.name, why);
                     continue;
                 };
                 defer gen_manifest.deinit();
@@ -440,8 +478,10 @@ fn verifyProfiles(
             const active = profile_layout.resolve(ctx, store_root, profile_dir) catch |err| switch (err) {
                 error.OutOfMemory => return ctx.fail(VerifyError.OutOfMemory, profile_dir, "failed to read profile layout"),
                 error.PermissionDenied, error.FileSystem => {
+                    const why = try issueMessage(ctx, err, prior_record, "failed to read profile layout");
+                    defer ctx.allocator.free(why);
                     result.profile_issues += 1;
-                    try addIssue(ctx, result, .profile, profile_dir, "failed to read profile layout");
+                    try addIssue(ctx, result, .profile, profile_dir, why);
                     continue;
                 },
             };
@@ -461,9 +501,11 @@ fn verifyProfiles(
             const realization_name = std.fs.path.basename(realization_path);
 
             result.profile_realizations_checked += 1;
-            var active_manifest = generation.readManifest(ctx.allocator, store_root, realization_path) catch {
+            var active_manifest = generation.readManifest(ctx, store_root, realization_path) catch |err| {
+                const why = try issueMessage(ctx, err, prior_record, "profile manifest missing or invalid");
+                defer ctx.allocator.free(why);
                 result.profile_issues += 1;
-                try addProfileIssue(ctx, result, realization_path, entry.name, realization_name, "profile manifest missing or invalid");
+                try addProfileIssue(ctx, result, realization_path, entry.name, realization_name, why);
                 continue;
             };
             defer active_manifest.deinit();
@@ -484,6 +526,8 @@ fn verifyProfileManifestPackages(
     full_hash: bool,
     manifest_data: *generation.GenerationManifest,
 ) VerifyError!void {
+    // An issue carries its own reason, so it leaves this record as it was.
+    const prior_record = ctx.diagnostic_context;
     for (manifest_data.packages.items) |pkg| {
         if (!path_safety.isWithinBoundary(pkg.store_path, store_root)) {
             result.profile_issues += 1;
@@ -497,16 +541,20 @@ fn verifyProfileManifestPackages(
             continue;
         };
 
-        var pkg_dir = path_mod.openExistingDir(pkg.store_path) catch {
+        var pkg_dir = path_mod.openExistingDir(pkg.store_path) catch |err| {
+            const why = try issueMessage(ctx, err, prior_record, "failed to stat store path");
+            defer ctx.allocator.free(why);
             result.profile_issues += 1;
-            try addProfileIssue(ctx, result, pkg.store_path, profile_name, realization_name, "failed to stat store path");
+            try addProfileIssue(ctx, result, pkg.store_path, profile_name, realization_name, why);
             continue;
         };
         defer pkg_dir.close(path_mod.currentIo());
 
-        const stat_buf = pkg_dir.stat(path_mod.currentIo()) catch {
+        const stat_buf = pkg_dir.stat(path_mod.currentIo()) catch |err| {
+            const why = try issueMessage(ctx, err, prior_record, "failed to stat store path");
+            defer ctx.allocator.free(why);
             result.profile_issues += 1;
-            try addProfileIssue(ctx, result, pkg.store_path, profile_name, realization_name, "failed to stat store path");
+            try addProfileIssue(ctx, result, pkg.store_path, profile_name, realization_name, why);
             continue;
         };
 
@@ -528,14 +576,18 @@ fn verifyProfileManifestPackages(
         }
 
         if (full_hash) {
-            const format = manifest.detectFormat(ctx.allocator, pkg.store_path) catch {
+            const format = manifest.detectFormat(ctx.allocator, pkg.store_path) catch |err| {
+                const why = try issueMessage(ctx, err, prior_record, "failed to detect manifest format");
+                defer ctx.allocator.free(why);
                 result.profile_issues += 1;
-                try addProfileIssue(ctx, result, pkg.store_path, profile_name, realization_name, "failed to detect manifest format");
+                try addProfileIssue(ctx, result, pkg.store_path, profile_name, realization_name, why);
                 continue;
             };
-            const outcome = hash.verifyStoreContent(ctx.allocator, pkg.store_path, format.storeHashFormat(), pkg.content_hash, null) catch {
+            const outcome = verifyContent(ctx, pkg.store_path, format, pkg.content_hash) catch |err| {
+                const why = try issueMessage(ctx, err, prior_record, "failed to compute store content hash");
+                defer ctx.allocator.free(why);
                 result.profile_issues += 1;
-                try addProfileIssue(ctx, result, pkg.store_path, profile_name, realization_name, "failed to compute store content hash");
+                try addProfileIssue(ctx, result, pkg.store_path, profile_name, realization_name, why);
                 continue;
             };
             if (outcome == .mismatch) {
@@ -635,8 +687,7 @@ fn verifyGCRoots(ctx: *Context, result: *VerifyResult) VerifyError!void {
 
         if (std.mem.startsWith(u8, entry.path, "pins/")) {
             const resolved = path_safety.resolveWithinBoundary(ctx.allocator, target, store_root) catch |err| {
-                result.gc_roots_issues += 1;
-                try addIssue(ctx, result, .gc_roots, full_path, switch (err) {
+                const why = switch (err) {
                     path_safety.PathSafetyError.EscapesBoundary => "pin target outside store root",
                     path_safety.PathSafetyError.SymlinkLoop => "pin target symlink loop detected",
                     path_safety.PathSafetyError.ChainTooDeep => "pin target symlink chain too deep",
@@ -644,16 +695,17 @@ fn verifyGCRoots(ctx: *Context, result: *VerifyResult) VerifyError!void {
                     path_safety.PathSafetyError.InvalidInput,
                     path_safety.PathSafetyError.FileSystem,
                     => "pin target symlink is invalid",
-                    path_safety.PathSafetyError.OutOfMemory => "out of memory while validating pin target",
-                });
+                    path_safety.PathSafetyError.OutOfMemory => return VerifyError.OutOfMemory,
+                };
+                result.gc_roots_issues += 1;
+                try addIssue(ctx, result, .gc_roots, full_path, why);
                 continue;
             };
             resolved_target = resolved.path;
             checked_target = resolved.path;
         } else if (std.mem.startsWith(u8, entry.path, "profiles/")) {
             const resolved = path_safety.resolveWithinBoundary(ctx.allocator, target, profiles_root) catch |err| {
-                result.gc_roots_issues += 1;
-                try addIssue(ctx, result, .gc_roots, full_path, switch (err) {
+                const why = switch (err) {
                     path_safety.PathSafetyError.EscapesBoundary => "profile root outside profiles directory",
                     path_safety.PathSafetyError.SymlinkLoop => "profile target symlink loop detected",
                     path_safety.PathSafetyError.ChainTooDeep => "profile target symlink chain too deep",
@@ -661,8 +713,10 @@ fn verifyGCRoots(ctx: *Context, result: *VerifyResult) VerifyError!void {
                     path_safety.PathSafetyError.InvalidInput,
                     path_safety.PathSafetyError.FileSystem,
                     => "profile target symlink is invalid",
-                    path_safety.PathSafetyError.OutOfMemory => "out of memory while validating profile target",
-                });
+                    path_safety.PathSafetyError.OutOfMemory => return VerifyError.OutOfMemory,
+                };
+                result.gc_roots_issues += 1;
+                try addIssue(ctx, result, .gc_roots, full_path, why);
                 continue;
             };
             resolved_target = resolved.path;
@@ -1066,4 +1120,76 @@ test "verify store says why a manifest signature does not verify" {
     try verifyStore(ctx, false, &[_][]const u8{repeat("a", 64)}, &result);
     try std.testing.expectEqual(@as(usize, 1), result.issues.items.len);
     try std.testing.expect(std.mem.indexOf(u8, result.issues.items[0].message, "manifest signature verification failed: no local public key matches") != null);
+}
+
+test "verify profiles says why a generation manifest cannot be read" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    try test_env.tmp.dir.createDirPath(path_mod.currentIo(), "mere/store");
+    try test_env.tmp.dir.createDirPath(path_mod.currentIo(), "mere/profiles/system/gen-1");
+    ctx.recordFailure(error.FileSystem, "earlier", null);
+
+    var result = VerifyResult{};
+    defer result.deinit(ctx.allocator);
+    try verifyProfiles(ctx, null, false, &result);
+    try std.testing.expectEqual(@as(usize, 1), result.issues.items.len);
+    try std.testing.expect(std.mem.containsAtLeast(u8, result.issues.items[0].message, 1, "FileNotFound"));
+    // The issue carries the reason; the check itself did not fail.
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "earlier" });
+}
+
+test "verify store says why a package cannot be checked" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+    const entry = "mere/store/" ++ comptime repeat("ab", 32) ++ "-broken-1.0.0";
+    try test_env.tmp.dir.createDirPath(io, entry ++ "/" ++ manifest.MANIFEST_FILENAME);
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = entry ++ "/" ++ manifest.MANIFEST_SIG_FILENAME, .data = "" });
+    ctx.recordFailure(error.FileSystem, "earlier", null);
+
+    var result = VerifyResult{};
+    defer result.deinit(ctx.allocator);
+    try verifyStore(ctx, false, &[_][]const u8{repeat("a", 64)}, &result);
+    try std.testing.expectEqual(@as(usize, 1), result.issues.items.len);
+    try std.testing.expect(std.mem.containsAtLeast(u8, result.issues.items[0].message, 1, "IsDir"));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "earlier" });
+}
+
+fn sweepVerifyFingerprints(allocator: std.mem.Allocator, root: []const u8) !void {
+    // The Context keeps its own allocator, so only what the function itself
+    // uses is made to fail.
+    var base = Context.init(std.testing.allocator, root);
+    defer base.deinit();
+    var ctx = base;
+    ctx.allocator = allocator;
+    ctx.home_dir = root;
+    // Loaded by the function itself, so its allocations fail too.
+    defer if (ctx.configuration) |*cfg| cfg.deinit();
+    var trusted = try collectTrustedFingerprints(&ctx);
+    defer {
+        for (trusted.items) |fp| allocator.free(fp);
+        trusted.deinit(allocator);
+    }
+    try std.testing.expectEqual(@as(usize, 1), trusted.items.len);
+}
+
+test "collectTrustedFingerprints reports running out of memory as that and frees everything" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    // The test environment has a key of its own in `.mere/keys`.
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, sweepVerifyFingerprints, .{test_env.path});
 }

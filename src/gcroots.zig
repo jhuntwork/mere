@@ -183,15 +183,16 @@ fn deleteKeepNote(note_path: []const u8) !void {
 /// Returns a list of generation numbers that should have GC roots.
 /// Caller owns returned slice.
 pub fn getKeptGenerations(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     store_root: []const u8,
     profile_dir: []const u8,
     retention_count: u32,
 ) GCRootsError![]u32 {
-    const all_gens = generation.listGenerations(allocator, store_root, profile_dir) catch |err| {
+    const allocator = ctx.allocator;
+    const all_gens = generation.listGenerations(ctx, store_root, profile_dir) catch |err| {
         return switch (err) {
             generation.GenerationError.OutOfMemory => GCRootsError.OutOfMemory,
-            else => mapGenerationError(err),
+            else => ctx.remap(err, mapGenerationError(err)),
         };
     };
     defer allocator.free(all_gens);
@@ -258,7 +259,7 @@ fn updateRootsLocked(
     };
     defer allocator.free(profile_gc_dir);
 
-    const state = try buildRootUpdateState(allocator, store_root, profile_gc_dir, profile_dir, retention_count);
+    const state = try buildRootUpdateState(ctx, store_root, profile_gc_dir, profile_dir, retention_count);
     defer {
         allocator.free(state.kept_gens);
         allocator.free(state.all_gens);
@@ -296,7 +297,7 @@ fn ensureRequiredRootsForProfileLocked(
     };
     defer allocator.free(profile_gc_dir);
 
-    const state = try buildRootUpdateState(allocator, store_root, profile_gc_dir, profile_dir, retention_count);
+    const state = try buildRootUpdateState(ctx, store_root, profile_gc_dir, profile_dir, retention_count);
     defer {
         allocator.free(state.kept_gens);
         allocator.free(state.all_gens);
@@ -316,23 +317,24 @@ pub fn pruneObsoleteRootsForProfile(
 ) GCRootsError!void {
     ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
     defer ctx.releaseStoreLock();
-    return pruneObsoleteRootsForProfileLocked(ctx.allocator, store_root, gc_roots_dir, profile_dir, retention_count);
+    return pruneObsoleteRootsForProfileLocked(ctx, store_root, gc_roots_dir, profile_dir, retention_count);
 }
 
 fn pruneObsoleteRootsForProfileLocked(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     store_root: []const u8,
     gc_roots_dir: []const u8,
     profile_dir: []const u8,
     retention_count: u32,
 ) GCRootsError!void {
+    const allocator = ctx.allocator;
     const profile_name = extractProfileName(profile_dir);
     const profile_gc_dir = std.fs.path.join(allocator, &.{ gc_roots_dir, "profiles", profile_name }) catch {
         return GCRootsError.OutOfMemory;
     };
     defer allocator.free(profile_gc_dir);
 
-    const state = try buildRootUpdateState(allocator, store_root, profile_gc_dir, profile_dir, retention_count);
+    const state = try buildRootUpdateState(ctx, store_root, profile_gc_dir, profile_dir, retention_count);
     defer {
         allocator.free(state.kept_gens);
         allocator.free(state.all_gens);
@@ -347,22 +349,23 @@ const RootUpdateState = struct {
 };
 
 fn buildRootUpdateState(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     store_root: []const u8,
     profile_gc_dir: []const u8,
     profile_dir: []const u8,
     retention_count: u32,
 ) GCRootsError!RootUpdateState {
+    const allocator = ctx.allocator;
     var profile_gc_dir_handle = path_mod.makePathAndOpenDir(profile_gc_dir) catch |err| return mapGCRootFsError(err);
     profile_gc_dir_handle.close(path_mod.currentIo());
 
-    const kept_gens = try getKeptGenerations(allocator, store_root, profile_dir, retention_count);
+    const kept_gens = try getKeptGenerations(ctx, store_root, profile_dir, retention_count);
     errdefer allocator.free(kept_gens);
 
-    const all_gens = generation.listGenerations(allocator, store_root, profile_dir) catch |err| {
+    const all_gens = generation.listGenerations(ctx, store_root, profile_dir) catch |err| {
         return switch (err) {
             generation.GenerationError.OutOfMemory => GCRootsError.OutOfMemory,
-            else => mapGenerationError(err),
+            else => ctx.remap(err, mapGenerationError(err)),
         };
     };
     errdefer allocator.free(all_gens);
@@ -622,10 +625,10 @@ fn deleteGenerationLocked(
     gen_num: u32,
 ) GCRootsError!void {
     // Check if this is the active generation
-    const current = generation.getCurrentGeneration(profile_dir) catch |err| {
+    const current = generation.getCurrentGeneration(ctx, profile_dir) catch |err| {
         return switch (err) {
             generation.GenerationError.OutOfMemory => GCRootsError.OutOfMemory,
-            else => mapGenerationError(err),
+            else => ctx.remap(err, mapGenerationError(err)),
         };
     };
 
@@ -843,7 +846,7 @@ test "getKeptGenerations returns last K generations" {
     }
 
     // With retention_count=2, should keep 4 and 5
-    const kept = try getKeptGenerations(allocator, "/unused", profile_dir, 2);
+    const kept = try getKeptGenerations(&test_env.ctx, "/unused", profile_dir, 2);
     defer allocator.free(kept);
 
     try std.testing.expectEqual(@as(usize, 2), kept.len);
@@ -882,7 +885,7 @@ test "getKeptGenerations includes explicitly kept" {
     try keepGeneration(&test_env.ctx, profile_dir, 1, null);
 
     // With retention_count=2, should keep 1 (explicit), 4, and 5 (recent)
-    const kept = try getKeptGenerations(allocator, "/unused", profile_dir, 2);
+    const kept = try getKeptGenerations(&test_env.ctx, "/unused", profile_dir, 2);
     defer allocator.free(kept);
 
     try std.testing.expectEqual(@as(usize, 3), kept.len);

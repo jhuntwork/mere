@@ -216,16 +216,14 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
         defer ctx.allocator.free(profile_path);
 
         const state: payload.ProfileSummary.State = if (std.mem.eql(u8, profile_name, "system")) blk: {
-            const current_gen = generation_mod.getCurrentGeneration(profile_path) catch |err| {
-                ctx.setDiagnosticContextFmt(profile_path, "failed to read current generation: {s}", .{@errorName(err)});
+            const current_gen = generation_mod.getCurrentGeneration(ctx, profile_path) catch |err| {
                 return try command.errorResult(ctx, err, "failed to read current generation");
             };
             const store_root = std.fs.path.join(ctx.allocator, &.{ ctx.root_path, "mere", "store" }) catch {
                 return MereError.OutOfMemory;
             };
             defer ctx.allocator.free(store_root);
-            const generations = generation_mod.listGenerations(ctx.allocator, store_root, profile_path) catch |err| {
-                ctx.setDiagnosticContextFmt(profile_path, "failed to list generations: {s}", .{@errorName(err)});
+            const generations = generation_mod.listGenerations(ctx, store_root, profile_path) catch |err| {
                 return try command.errorResult(ctx, err, "failed to list generations");
             };
             defer ctx.allocator.free(generations);
@@ -309,8 +307,7 @@ pub fn handlePackages(ctx: *mere.Context, args: *const types.ParsedArgs) MereErr
 
     var active_generation: ?u32 = null;
     const active_path = if (std.mem.eql(u8, profile_name, "system")) blk: {
-        active_generation = generation_mod.getCurrentGeneration(profile_dir) catch |err| {
-            ctx.setDiagnosticContextFmt(profile_dir, "failed to read current generation: {s}", .{@errorName(err)});
+        active_generation = generation_mod.getCurrentGeneration(ctx, profile_dir) catch |err| {
             return try command.errorResult(ctx, err, "failed to read current generation");
         };
         const generation = active_generation orelse {
@@ -333,8 +330,7 @@ pub fn handlePackages(ctx: *mere.Context, args: *const types.ParsedArgs) MereErr
     };
     defer ctx.allocator.free(active_path);
 
-    var manifest = generation_mod.readManifest(ctx.allocator, store_root, active_path) catch |err| {
-        ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(active_path));
+    var manifest = generation_mod.readManifest(ctx, store_root, active_path) catch |err| {
         return try command.errorResult(ctx, err, "failed to read active profile manifest");
     };
     defer manifest.deinit();
@@ -471,8 +467,7 @@ pub fn handleCreate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
         defer ctx.allocator.free(store_root);
 
         const base_realization_path = if (std.mem.eql(u8, base_name, "system")) blk: {
-            const current_gen = generation_mod.getCurrentGeneration(base_path) catch |err| {
-                ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(base_path));
+            const current_gen = generation_mod.getCurrentGeneration(ctx, base_path) catch |err| {
                 return try command.errorResult(ctx, err, "failed to read base profile generation");
             } orelse {
                 return types.CommandResult{
@@ -497,8 +492,7 @@ pub fn handleCreate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
         };
         defer ctx.allocator.free(base_realization_path);
 
-        var manifest = generation_mod.readManifest(ctx.allocator, store_root, base_realization_path) catch |err| {
-            ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(base_realization_path));
+        var manifest = generation_mod.readManifest(ctx, store_root, base_realization_path) catch |err| {
             return try command.errorResult(ctx, err, "failed to read base profile manifest");
         };
         defer manifest.deinit();
