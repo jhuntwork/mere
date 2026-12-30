@@ -46,7 +46,7 @@ pub fn handleInfo(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     if (args.positional.len == 0) return MereError.MissingArgument;
     const name = args.positional[0];
     const named_profile = args.getString("profile");
-    const sync_policy = try sync_options.repositorySyncPolicy(args);
+    const sync_policy = try sync_options.repositorySyncPolicy(ctx, args);
 
     var http_client = try download.HttpTransferClient.init(ctx, command.user_agent);
     defer download.HttpTransferClient.cleanupFn(ctx, http_client);

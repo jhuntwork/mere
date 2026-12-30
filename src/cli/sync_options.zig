@@ -3,8 +3,11 @@ const mere = @import("mere");
 const types = @import("types.zig");
 const MereError = types.MereError;
 
-pub fn repositorySyncPolicy(args: *const types.ParsedArgs) MereError!mere.repo_sync.SyncPolicy {
-    return fromFlags(args.getBool("sync"), args.getBool("no-sync"));
+/// The policy `--sync` and `--no-sync` ask for. Asking for both is recorded
+/// on `ctx` as the failure.
+pub fn repositorySyncPolicy(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!mere.repo_sync.SyncPolicy {
+    return fromFlags(args.getBool("sync"), args.getBool("no-sync")) catch |err|
+        ctx.fail(err, "--no-sync", "it cannot be combined with --sync");
 }
 
 fn fromFlags(force: bool, disabled: bool) MereError!mere.repo_sync.SyncPolicy {

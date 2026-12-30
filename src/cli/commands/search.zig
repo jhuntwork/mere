@@ -44,7 +44,7 @@ pub fn handleSearch(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
 
     const term = args.positional[0];
     ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(term));
-    const sync_policy = sync_options.repositorySyncPolicy(args) catch return MereError.InvalidInput;
+    const sync_policy = try sync_options.repositorySyncPolicy(ctx, args);
 
     var http_client = try mere.download.HttpTransferClient.init(ctx, command.user_agent);
     defer mere.download.HttpTransferClient.cleanupFn(ctx, http_client);

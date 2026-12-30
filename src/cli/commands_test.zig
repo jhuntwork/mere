@@ -267,6 +267,7 @@ test "usage errors name the problem on stderr and keep stdout empty" {
     try expectUsageError(&.{ "mere", "--bogus", "install" }, "unknown option '--bogus'", null);
     try expectUsageError(&.{ "mere", "--verbos", "install" }, "unknown option '--verbos'", "--verbose");
     try expectUsageError(&.{ "mere", "--root" }, "option '--root' needs a value", null);
+    try expectUsageError(&.{ "mere", "--root", "/srv", "--verbos", "install" }, "unknown option '--verbos'", "--verbose");
 }
 
 fn expectCommandFailure(
@@ -4271,4 +4272,105 @@ test "help lists every topic with its summary when asked for none" {
     payload.renderHuman(&ctx, null, &data);
     try testing.expectEqual(topics.all.len, capture.result_lines);
     try testing.expectEqualStrings("roots       " ++ topics.all[0].summary, capture.lines.items[0]);
+}
+
+test "output that cannot be written to stdout is an error, not a success" {
+    const testing = std.testing;
+    var h: HelpHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    var help_full: std.Io.Writer = .fixed(&.{});
+    h.cli.help_out = &help_full;
+
+    const requests = [_][]const []const u8{
+        &.{ "mere", "--help" },
+        &.{ "mere", "help" },
+        &.{ "mere", "help", "store" },
+        &.{ "mere", "store", "verify", "--help" },
+        &.{ "mere", "--version" },
+    };
+    for (requests) |argv| {
+        try testing.expectEqual(@as(u8, 1), h.run(argv));
+        try testing.expect(h.capture.contains("cannot write to stdout"));
+    }
+
+    // A group's help is shown for a usage error, which it stays.
+    try testing.expectEqual(@as(u8, 2), h.run(&.{ "mere", "store" }));
+    try testing.expect(h.capture.contains("cannot write to stdout"));
+    try testing.expect(h.capture.contains("missing subcommand"));
+}
+
+test "a service log that cannot be written fails mere logs" {
+    const testing = std.testing;
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expect(service_cmd.writeLog(&out.writer, "started\n").success);
+    try testing.expectEqualStrings("started\n", out.written());
+
+    var buffer: [64]u8 = undefined;
+    var full: FullStdout = .init(&buffer);
+    // One that fits in the buffer fails in the flush, a longer one before it.
+    for ([_][]const u8{ "started\n", "a log longer than the buffer " ++ "that stdout is written through, so it fails before the flush\n" }) |log| {
+        const result = service_cmd.writeLog(&full.writer, log);
+        try testing.expect(!result.success);
+        try testing.expectEqual(@as(u8, 1), result.exit_code);
+        try testing.expectEqualStrings("cannot write to stdout", result.message.?);
+    }
+}
+
+/// A stdout that takes everything into its buffer and fails when flushed.
+const FullStdout = struct {
+    writer: std.Io.Writer,
+
+    fn init(buffer: []u8) FullStdout {
+        return .{ .writer = .{ .buffer = buffer, .vtable = &.{ .drain = drain, .flush = flush } } };
+    }
+
+    fn drain(_: *std.Io.Writer, _: []const []const u8, _: usize) std.Io.Writer.Error!usize {
+        return error.WriteFailed;
+    }
+
+    fn flush(_: *std.Io.Writer) std.Io.Writer.Error!void {
+        return error.WriteFailed;
+    }
+};
+
+test "a result lost in the last flush fails a command that succeeded, and only that" {
+    const testing = std.testing;
+    const cases = [_]struct { handler: command.CommandHandler, exit: u8, reported: bool }{
+        .{ .handler = answeringHandler, .exit = 1, .reported = true },
+        // Its own failure is the one to report.
+        .{ .handler = silentFailure, .exit = 1, .reported = false },
+    };
+    for (cases) |case| {
+        var ctx = mere.Context.init(testing.allocator, "/test");
+        defer ctx.deinit();
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        var cli = cli_mod.CLI.init(testing.allocator, "mere", &.{});
+        defer cli.deinit();
+        var buffer: [256]u8 = undefined;
+        var full: FullStdout = .init(&buffer);
+        cli.result_out = &full.writer;
+        var probe = command.Command.init(testing.allocator, .{ .name = "probe", .description = "" }, case.handler);
+        defer probe.deinit();
+        try cli.registerCommand(&probe);
+
+        try testing.expectEqual(case.exit, cli.execute(&.{ "mere", "probe" }, &ctx));
+        try testing.expectEqual(case.reported, capture.contains("cannot write to stdout"));
+    }
+}
+
+test "--sync with --no-sync is refused by name in every command that takes both" {
+    const testing = std.testing;
+    var h: HelpHarness = undefined;
+    try h.init();
+    defer h.deinit();
+    for ([_][]const u8{ "install", "uninstall", "upgrade", "search", "info" }) |name| {
+        try testing.expectEqual(@as(u8, 2), h.run(&.{ "mere", name, "zlib", "--sync", "--no-sync" }));
+        try testing.expect(h.capture.contains("--no-sync"));
+        try testing.expect(h.capture.contains("it cannot be combined with --sync"));
+        h.ctx.resetDiagnostics();
+    }
 }
