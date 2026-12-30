@@ -187,7 +187,7 @@ fn exec(ctx: *mere.Context, argv: []const []const u8) !void {
         if (result.stderr.len > 0) {
             const stderr = std.Io.File.stderr();
             var buf: [4096]u8 = undefined;
-            var writer = stderr.writer(io(), &buf);
+            var writer = stderr.writerStreaming(io(), &buf);
             ctx.ignore(writer.interface.writeAll(result.stderr), "passing an s6 command's message on to stderr");
             ctx.ignore(writer.interface.flush(), "passing an s6 command's message on to stderr");
         }

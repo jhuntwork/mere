@@ -341,6 +341,14 @@ pub fn build(b: *std.Build) void {
     list_error_drops.addDirectoryArg(b.path("src"));
     b.step("error-drops", "List every error-dropping site the error-drop check counts").dependOn(&list_error_drops.step);
 
+    // Runs the built binary, since a test cannot redirect its own stdout.
+    const shared_output = b.addSystemCommand(&.{"sh"});
+    shared_output.addFileArg(b.path("test/shared-output.sh"));
+    shared_output.addArtifactArg(mere);
+    shared_output.expectExitCode(0);
+    b.step("test-shared-output", "Check that mere adds to a file other commands write to").dependOn(&shared_output.step);
+    test_step.dependOn(&shared_output.step);
+
     // Individual test steps for running specific module tests. Files under
     // src/cli/ import the library as the "mere" module, so all_tests.zig
     // cannot reach them; the main step runs those roots separately.

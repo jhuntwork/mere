@@ -353,7 +353,7 @@ fn report(ctx: *mere.Context, comptime fmt: []const u8, args: anytype) void {
         return;
     }
     var buf: [256]u8 = undefined;
-    var writer = std.Io.File.stderr().writer(io(), &buf);
+    var writer = std.Io.File.stderr().writerStreaming(io(), &buf);
     ctx.ignore(writer.interface.print(fmt, args), "writing a dinitctl report to stderr");
     ctx.ignore(writer.interface.flush(), "writing a dinitctl report to stderr");
 }

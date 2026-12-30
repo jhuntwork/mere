@@ -160,7 +160,7 @@ fn handleLogs(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types
 
     const stdout = std.Io.File.stdout();
     var buf: [4096]u8 = undefined;
-    var writer = stdout.writer(sio, &buf);
+    var writer = stdout.writerStreaming(sio, &buf);
     return writeLog(&writer.interface, output);
 }
 
