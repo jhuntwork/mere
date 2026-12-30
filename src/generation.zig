@@ -689,16 +689,30 @@ fn appendKdlString(buffer: *std.ArrayList(u8), a: std.mem.Allocator, value: []co
 
 /// Read a profile.kdl file from disk and return package specifications.
 /// Returns owned PackageSpec slice — caller must deinit each spec and free the slice.
-pub fn readProfilePackageSpecs(allocator: std.mem.Allocator, file_path: []const u8) GenerationError![]PackageSpec {
+/// A failure is recorded in `ctx` with the file and the cause.
+pub fn readProfilePackageSpecs(ctx: *mere.Context, file_path: []const u8) GenerationError![]PackageSpec {
+    const allocator = ctx.allocator;
     const io = path_mod.currentIo();
-    var file = path_mod.openExistingFile(file_path) catch return GenerationError.FileSystem;
+    var file = path_mod.openExistingFile(file_path) catch |err| return failProfileFile(ctx, file_path, "opened", err);
     defer file.close(io);
-    const stat = file.stat(io) catch return GenerationError.FileSystem;
+    const stat = file.stat(io) catch |err| return failProfileFile(ctx, file_path, "read", err);
+    if (stat.kind == .directory) return failProfileFile(ctx, file_path, "read", error.IsDir);
     const content = allocator.alloc(u8, @intCast(stat.size)) catch return GenerationError.OutOfMemory;
     defer allocator.free(content);
-    const bytes_read = file.readPositionalAll(io, content, 0) catch return GenerationError.FileSystem;
-    if (bytes_read != stat.size) return GenerationError.FileSystem;
-    return parseProfilePackageSpecs(allocator, content);
+    const bytes_read = file.readPositionalAll(io, content, 0) catch |err| return failProfileFile(ctx, file_path, "read", err);
+    if (bytes_read != stat.size) return ctx.fail(GenerationError.FileSystem, file_path, "the profile file changed while it was read");
+    return parseProfilePackageSpecs(allocator, content) catch |err| switch (err) {
+        error.OutOfMemory => err,
+        else => ctx.fail(err, file_path, "the profile file is not a valid profile.kdl"),
+    };
+}
+
+fn failProfileFile(ctx: *mere.Context, file_path: []const u8, comptime action: []const u8, err: anyerror) GenerationError {
+    const to: GenerationError = switch (err) {
+        error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+        else => error.FileSystem,
+    };
+    return ctx.failFmt(to, file_path, "the profile file could not be " ++ action ++ ": {s}", .{@errorName(err)});
 }
 
 /// Parse package specifications from a profile.kdl file (minimal or full form).
@@ -811,12 +825,8 @@ pub fn getNextGenerationNumber(profile_dir: []const u8) GenerationError!u32 {
 
         if (e.kind != .directory) continue;
 
-        if (std.mem.startsWith(u8, e.name, GENERATION_PREFIX)) {
-            const num_str = e.name[GENERATION_PREFIX.len..];
-            const num = std.fmt.parseInt(u32, num_str, 10) catch continue;
-            if (num > max_gen) {
-                max_gen = num;
-            }
+        if (parseGenerationNumber(e.name)) |num| {
+            max_gen = @max(max_gen, num);
         }
     }
     return max_gen + 1;
@@ -837,7 +847,10 @@ pub fn parseGenerationNumber(dir_name: []const u8) ?u32 {
         return null;
     }
     const num_str = dir_name[GENERATION_PREFIX.len..];
-    return std.fmt.parseInt(u32, num_str, 10) catch null;
+    return std.fmt.parseInt(u32, num_str, 10) catch |err| switch (err) {
+        // Not the name of a generation.
+        error.InvalidCharacter, error.Overflow => null,
+    };
 }
 
 pub fn getCurrentGeneration(profile_dir: []const u8) GenerationError!?u32 {
@@ -1800,6 +1813,7 @@ test "parseGenerationNumber" {
     try std.testing.expectEqual(@as(?u32, null), parseGenerationNumber("system-1"));
     try std.testing.expectEqual(@as(?u32, null), parseGenerationNumber("gen-"));
     try std.testing.expectEqual(@as(?u32, null), parseGenerationNumber("gen-abc"));
+    try std.testing.expectEqual(@as(?u32, null), parseGenerationNumber("gen-4294967296"));
     try std.testing.expectEqual(@as(?u32, null), parseGenerationNumber("other"));
 }
 

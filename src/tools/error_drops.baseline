@@ -8,7 +8,6 @@
 5 download.zig
 5 elf.zig
 3 errors.zig
-5 generation.zig
 3 import.zig
 5 mere.zig
 2 package.zig
@@ -18,7 +17,6 @@
 1 scratch.zig
 3 sign.zig
 3 sign_crypto.zig
-4 store.zig
 1 tools/error_drops.zig
 2 transfer.zig
 2 ui/emit.zig

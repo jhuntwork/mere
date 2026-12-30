@@ -637,14 +637,15 @@ pub fn handleApply(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!
 }
 
 fn performApply(ctx: *mere.Context, file_path: []const u8, profile_name: []const u8) !mere.install.InstallCommandOutcome {
-    const specs = generation_mod.readProfilePackageSpecs(ctx.allocator, file_path) catch {
-        return error.InvalidInput;
+    const specs = generation_mod.readProfilePackageSpecs(ctx, file_path) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return ctx.remapOrFail(err, error.InvalidInput, file_path, "the profile file could not be read");
     };
     defer {
         for (specs) |*s| @constCast(s).deinit(ctx.allocator);
         ctx.allocator.free(specs);
     }
-    if (specs.len == 0) return error.InvalidInput;
+    if (specs.len == 0) return ctx.fail(error.InvalidInput, file_path, "the profile file names no packages");
 
     _ = try ctx.getConfig();
     var http_client = try mere.download.HttpTransferClient.init(ctx, command.user_agent);

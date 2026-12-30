@@ -474,8 +474,8 @@ fn hardenLocked(ctx: *Context, store_path: []const u8) StoreError!HardenResult {
     }
 
     const io = path_mod.currentIo();
-    var dir = path_mod.openExistingDir(store_path) catch {
-        return ctx.fail(StoreError.FileSystem, store_path, "failed to open store directory");
+    var dir = path_mod.openExistingDir(store_path) catch |err| {
+        return ctx.failFmt(StoreError.FileSystem, store_path, "failed to open store directory: {s}", .{@errorName(err)});
     };
     defer dir.close(io);
 
@@ -484,24 +484,27 @@ fn hardenLocked(ctx: *Context, store_path: []const u8) StoreError!HardenResult {
     var walker = dir.walk(ctx.allocator) catch return StoreError.OutOfMemory;
     defer walker.deinit();
 
-    while (walker.next(io) catch return StoreError.FileSystem) |entry| {
+    while (walker.next(io) catch |err| switch (err) {
+        error.OutOfMemory => return StoreError.OutOfMemory,
+        else => return ctx.failFmt(StoreError.FileSystem, store_path, "failed to list store directory: {s}", .{@errorName(err)}),
+    }) |entry| {
         switch (entry.kind) {
             .directory => {
-                var subdir = dir.openDir(io, entry.path, .{ .iterate = true }) catch {
+                var subdir = dir.openDir(io, entry.path, .{ .iterate = true }) catch |err| {
                     const p = std.fs.path.join(ctx.allocator, &.{ store_path, entry.path }) catch
                         return ctx.fail(StoreError.OutOfMemory, store_path, "failed to allocate path");
                     defer ctx.allocator.free(p);
-                    return ctx.fail(StoreError.FileSystem, p, "failed to open subdirectory");
+                    return ctx.failFmt(StoreError.FileSystem, p, "failed to open subdirectory: {s}", .{@errorName(err)});
                 };
                 defer subdir.close(io);
                 try hardenEntryOrFail(ctx, subdir.handle, store_path, entry.path, &result);
             },
             .file => {
-                var file = dir.openFile(io, entry.path, .{}) catch {
+                var file = dir.openFile(io, entry.path, .{}) catch |err| {
                     const p = std.fs.path.join(ctx.allocator, &.{ store_path, entry.path }) catch
                         return ctx.fail(StoreError.OutOfMemory, store_path, "failed to allocate path");
                     defer ctx.allocator.free(p);
-                    return ctx.fail(StoreError.FileSystem, p, "failed to open file");
+                    return ctx.failFmt(StoreError.FileSystem, p, "failed to open file: {s}", .{@errorName(err)});
                 };
                 defer file.close(io);
                 try hardenEntryOrFail(ctx, file.handle, store_path, entry.path, &result);
@@ -647,48 +650,64 @@ fn hardenEntryOrFail(
 /// Recursively clear filesystem immutable flags on a store path.
 /// Must be called before deletion (GC). The public operation acquires the
 /// process-wide store lock; the locked helper is used by tests and callers
-/// that already hold it.
+/// that already hold it. Best effort: an entry that cannot be opened or listed
+/// is skipped, and the deletion that follows reports what is still in the way.
+/// What was skipped shows under `--verbose`.
 pub fn clearImmutable(ctx: *Context, store_path: []const u8) HardenResult {
-    ctx.acquireStoreLockForMutation() catch return .{};
+    ctx.acquireStoreLockForMutation() catch |err| {
+        ctx.debug("not clearing immutable flags under {s}: could not lock the store: {s}", .{ store_path, @errorName(err) });
+        return .{};
+    };
     defer ctx.releaseStoreLock();
-    return clearImmutableLocked(ctx.allocator, store_path);
+    return clearImmutableLocked(ctx, store_path);
 }
 
-fn clearImmutableLocked(allocator: std.mem.Allocator, store_path: []const u8) HardenResult {
-    const io = path_mod.currentIo();
+fn clearImmutableLocked(ctx: *Context, store_path: []const u8) HardenResult {
     var result = HardenResult{};
-
-    {
-        var top = std.Io.Dir.openDirAbsolute(io, store_path, .{ .iterate = true }) catch return result;
-        _ = clearImmutableFlag(top.handle);
-        top.close(io);
-    }
-
-    var dir = std.Io.Dir.openDirAbsolute(io, store_path, .{ .iterate = true }) catch return result;
-    defer dir.close(io);
-
-    var walker = dir.walk(allocator) catch return result;
-    defer walker.deinit();
-
-    while (walker.next(io) catch null) |entry| {
-        switch (entry.kind) {
-            .directory => {
-                var subdir = dir.openDir(io, entry.path, .{ .iterate = true }) catch continue;
-                defer subdir.close(io);
-                if (!clearImmutableFlag(subdir.handle)) result.immutable_supported = false;
-                result.files_processed += 1;
-            },
-            .file => {
-                var file = dir.openFile(io, entry.path, .{}) catch continue;
-                defer file.close(io);
-                if (!clearImmutableFlag(file.handle)) result.immutable_supported = false;
-                result.files_processed += 1;
-            },
-            else => {},
-        }
-    }
-
+    ctx.ignore(walkClearingImmutable(ctx, store_path, &result), "clearing immutable flags in a tree");
     return result;
+}
+
+fn walkClearingImmutable(ctx: *Context, store_path: []const u8, result: *HardenResult) !void {
+    const io = path_mod.currentIo();
+    var dir = try std.Io.Dir.openDirAbsolute(io, store_path, .{ .iterate = true });
+    defer dir.close(io);
+    _ = clearImmutableFlag(dir.handle);
+
+    var walker = try dir.walk(ctx.allocator);
+    defer walker.deinit();
+    while (nextReachable(ctx, io, &walker)) |entry| {
+        ctx.ignore(clearEntryImmutable(io, dir, entry, result), "clearing the immutable flag of an entry");
+    }
+}
+
+/// The next entry of a best-effort walk, passing over a directory that cannot
+/// be opened or listed. `Walker.next` has moved on from the directory when it
+/// returns an error, so asking again continues with what follows it.
+fn nextReachable(ctx: *Context, io: std.Io, walker: *std.Io.Dir.Walker) ?std.Io.Dir.Walker.Entry {
+    while (true) {
+        return walker.next(io) catch |err| {
+            ctx.debug("skipped a directory that could not be listed: {s}", .{@errorName(err)});
+            continue;
+        };
+    }
+}
+
+fn clearEntryImmutable(io: std.Io, dir: std.Io.Dir, entry: std.Io.Dir.Walker.Entry, result: *HardenResult) !void {
+    switch (entry.kind) {
+        .directory => {
+            var subdir = try dir.openDir(io, entry.path, .{ .iterate = true });
+            defer subdir.close(io);
+            if (!clearImmutableFlag(subdir.handle)) result.immutable_supported = false;
+        },
+        .file => {
+            var file = try dir.openFile(io, entry.path, .{});
+            defer file.close(io);
+            if (!clearImmutableFlag(file.handle)) result.immutable_supported = false;
+        },
+        else => return,
+    }
+    result.files_processed += 1;
 }
 
 // Tests
@@ -1245,6 +1264,89 @@ test "clearImmutable handles empty directory" {
     try std.testing.expectEqual(@as(usize, 0), result.files_processed);
 }
 
+test "clearImmutable skips an entry it cannot open and handles the rest" {
+    if (isPrivileged()) return error.SkipZigTest;
+
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+
+    const store_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", "skip-pkg-1.0" });
+    defer ctx.allocator.free(store_path);
+    var dir = try path_mod.makePathAndOpenDir(store_path);
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = "a", .data = "a" });
+    try dir.writeFile(io, .{ .sub_path = "b", .data = "b" });
+    try dir.writeFile(io, .{ .sub_path = "closed", .data = "c" });
+    try dir.setFilePermissions(io, "closed", .fromMode(0), .{});
+
+    const result = clearImmutable(ctx, store_path);
+    try std.testing.expectEqual(@as(usize, 2), result.files_processed);
+    // Skipping it is not a failure, so nothing is left to explain a later one.
+    try std.testing.expect(ctx.diagnostic_context == null);
+}
+
+test "best-effort walks pass over a directory they cannot open" {
+    if (isPrivileged()) return error.SkipZigTest;
+
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+
+    const store_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", "closed-dir-1.0" });
+    defer ctx.allocator.free(store_path);
+    var dir = try path_mod.makePathAndOpenDir(store_path);
+    defer dir.close(io);
+    // Closed directories among the files, so that some files follow one in
+    // whatever order the filesystem lists them.
+    const count = 8;
+    var name_buf: [16]u8 = undefined;
+    for (0..count) |i| {
+        try dir.createDirPath(io, try std.mem.print(&name_buf, "dir-{d}", .{i}));
+        try dir.setFilePermissions(io, try std.mem.print(&name_buf, "dir-{d}", .{i}), .fromMode(0), .{});
+        const file_name = try std.mem.print(&name_buf, "file-{d}", .{i});
+        try dir.writeFile(io, .{ .sub_path = file_name, .data = "x" });
+        try dir.setFilePermissions(io, file_name, .fromMode(0o444), .{});
+    }
+    defer for (0..count) |i| {
+        const name = std.mem.print(&name_buf, "dir-{d}", .{i}) catch unreachable;
+        dir.setFilePermissions(io, name, .fromMode(0o755), .{}) catch {};
+    };
+
+    const result = clearImmutable(ctx, store_path);
+    try std.testing.expectEqual(@as(usize, count), result.files_processed);
+
+    makeTreeWritable(ctx, store_path);
+    for (0..count) |i| {
+        const stat = try dir.statFile(io, try std.mem.print(&name_buf, "file-{d}", .{i}), .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o644), stat.permissions.toMode() & 0o777);
+    }
+}
+
+test "revokeTrust says why an object could not be opened" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const store_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "mere", "store", "missing" });
+    defer ctx.allocator.free(store_path);
+    try std.testing.expectError(StoreError.FileSystem, revokeTrust(ctx, store_path));
+    try errors.expectExplained(ctx, StoreError.FileSystem, .{ .subject = store_path, .details = "FileNotFound" });
+}
+
 test "isHardened returns false for user-owned store path" {
     if (isPrivileged()) return error.SkipZigTest;
 
@@ -1621,7 +1723,7 @@ pub fn removeObject(ctx: *Context, store_path: []const u8) StoreError!void {
     };
     defer ctx.releaseStoreLock();
 
-    _ = clearImmutableLocked(ctx.allocator, store_path);
+    _ = clearImmutableLocked(ctx, store_path);
     makeTreeWritable(ctx, store_path);
     path_mod.deleteTreeAbsolute(store_path) catch |err| {
         return ctx.failFmt(switch (err) {
@@ -1650,16 +1752,16 @@ pub fn revokeTrust(ctx: *Context, store_path: []const u8) StoreError!void {
         // Opened for iteration, which gives a readable descriptor. The
         // default open uses O_PATH, on which the inode-flag ioctls fail, so
         // the immutable flag would stay set and the chmod below would fail.
-        var dir = std.Io.Dir.openDirAbsolute(io, store_path, .{ .iterate = true }) catch {
-            return ctx.fail(StoreError.FileSystem, store_path, "failed to open store object to withdraw its trusted state");
+        var dir = std.Io.Dir.openDirAbsolute(io, store_path, .{ .iterate = true }) catch |err| {
+            return ctx.failFmt(StoreError.FileSystem, store_path, "failed to open store object to withdraw its trusted state: {s}", .{@errorName(err)});
         };
         defer dir.close(io);
         _ = clearImmutableFlag(dir.handle);
-        const st = dir.stat(io) catch {
-            return ctx.fail(StoreError.FileSystem, store_path, "failed to stat store object to withdraw its trusted state");
+        const st = dir.stat(io) catch |err| {
+            return ctx.failFmt(StoreError.FileSystem, store_path, "failed to stat store object to withdraw its trusted state: {s}", .{@errorName(err)});
         };
-        dir.setPermissions(io, .fromMode(st.permissions.toMode() | 0o200)) catch {
-            return ctx.fail(StoreError.PermissionDenied, store_path, "failed to make store object writable to withdraw its trusted state");
+        dir.setPermissions(io, .fromMode(st.permissions.toMode() | 0o200)) catch |err| {
+            return ctx.failFmt(StoreError.PermissionDenied, store_path, "failed to make store object writable to withdraw its trusted state: {s}", .{@errorName(err)});
         };
     }
     if (isHardened(store_path)) {
@@ -1684,7 +1786,7 @@ fn walkAddingOwnerWrite(ctx: *Context, root: []const u8) !void {
 
     var walker = try dir.walk(ctx.allocator);
     defer walker.deinit();
-    while (try walker.next(io)) |entry| {
+    while (nextReachable(ctx, io, &walker)) |entry| {
         ctx.ignore(addEntryOwnerWrite(io, dir, entry), "making an entry writable before deleting it");
     }
 }
