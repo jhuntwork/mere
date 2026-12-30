@@ -21,6 +21,34 @@ fn mapFsError(err: anyerror) Error {
     };
 }
 
+/// The source error for a failed download, still explained by the record the
+/// download left.
+fn mapDownloadError(ctx: *mere.Context, err: anyerror) Error {
+    return ctx.remap(err, switch (err) {
+        error.OutOfMemory => Error.OutOfMemory,
+        error.AccessDenied, error.PermissionDenied => Error.PermissionDenied,
+        error.FileSystem => Error.FileSystem,
+        error.InvalidInput => Error.InvalidInput,
+        else => Error.Network,
+    });
+}
+
+test "a failed source download keeps its explanation, and a file error is not a network error" {
+    var ctx = mere.Context.init(std.testing.allocator, null);
+    defer ctx.deinit();
+    const cases = [_]struct { anyerror, Error }{
+        .{ error.ConnectionTimeout, Error.Network },
+        .{ error.FileSystem, Error.FileSystem },
+        .{ error.PermissionDenied, Error.PermissionDenied },
+    };
+    for (cases) |case| {
+        ctx.recordFailure(case[0], "/cache/source.tar.gz", "what went wrong");
+        const err = mapDownloadError(&ctx, case[0]);
+        try std.testing.expectEqual(case[1], err);
+        try errors.expectExplained(&ctx, err, .{ .subject = "source.tar.gz", .details = "what went wrong" });
+    }
+}
+
 fn ensureWorkspaceSourceMatchesCache(
     ctx: *mere.Context,
     cache_path: []const u8,
@@ -279,11 +307,7 @@ pub fn download(ctx: *mere.Context, config: DownloadConfig) !DownloadResult {
                 ctx.setDiagnosticContextFmt(diag.subject orelse "source download", "failed to download source: {s}", .{@errorName(err)});
             }
             ctx.allocator.free(cache_dir);
-            return switch (err) {
-                error.OutOfMemory => Error.OutOfMemory,
-                error.AccessDenied => Error.PermissionDenied,
-                else => Error.Network,
-            };
+            return mapDownloadError(ctx, err);
         };
         downloaded_count += @intCast(batch_requests.items.len);
     }

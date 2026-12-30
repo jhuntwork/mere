@@ -96,7 +96,7 @@ pub const HttpTransferClient = struct {
         }
         self.http.initDefaultProxies(arena, &environ_map) catch |err| switch (err) {
             error.OutOfMemory => |e| return e,
-            else => return ctx.fail(error.InvalidInput, "proxy", "invalid proxy URL in http_proxy, https_proxy or all_proxy"),
+            else => return ctx.failFmt(error.InvalidInput, "proxy", "invalid proxy URL in http_proxy, https_proxy or all_proxy: {s}", .{@errorName(err)}),
         };
         const no_proxy = environ_map.get("no_proxy") orelse environ_map.get("NO_PROXY");
         self.shared = .{
@@ -115,19 +115,21 @@ pub const HttpTransferClient = struct {
         self.ctx.allocator.destroy(self);
     }
 
-    /// Load the system CA certificates before any network transfer.
+    /// Load the system CA certificates before any network transfer; a failure
+    /// is recorded for `subject`.
     ///
     /// std 0.17's client loads them only when its first request is HTTPS, and
     /// crashes (null `now`) when an HTTP URL redirects to HTTPS on a client
     /// that has not loaded them yet. Loading them here, before any request,
     /// avoids that. Remove once std loads them on the redirect path too.
-    fn ensureCaCertificates(self: *HttpTransferClient) !void {
+    fn ensureCaCertificates(self: *HttpTransferClient, ctx: *Context, subject: []const u8) !void {
         if (self.ca_loaded) return;
         const io = path.currentIo();
         const now = std.Io.Clock.real.now(io);
         self.http.ca_bundle.rescan(self.http.allocator, io, now) catch |err| switch (err) {
-            error.Canceled => |e| return e,
-            else => return error.CertificateBundleLoadFailure,
+            error.OutOfMemory => |e| return e,
+            error.Canceled => |e| return ctx.fail(e, subject, "download canceled"),
+            else => return ctx.failFmt(error.Network, subject, "failed to load the system CA certificates: {s}", .{@errorName(err)}),
         };
         self.http.now = now;
         self.ca_loaded = true;
@@ -164,158 +166,34 @@ pub const HttpTransferClient = struct {
         const temp_path = try ctx.allocator.print("{s}.part", .{dest_abs});
         defer ctx.allocator.free(temp_path);
 
-        const dest_exists = blk: {
-            std.Io.Dir.accessAbsolute(path.currentIo(), dest_abs, .{}) catch |err| {
-                ctx.debug("destination file does not exist: {s}", .{@errorName(err)});
-                break :blk false;
-            };
-            break :blk true;
-        };
-
-        const temp_exists = blk: {
-            std.Io.Dir.accessAbsolute(path.currentIo(), temp_path, .{}) catch |err| {
-                ctx.debug("temp file does not exist: {s}", .{@errorName(err)});
-                break :blk false;
-            };
-            break :blk true;
-        };
-
-        var expected_bytes: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
+        const dest_exists = try fileIsThere(ctx, dest_abs);
+        const temp_exists = try fileIsThere(ctx, temp_path);
         if (options.expected_hash) |expected| {
-            _ = std.fmt.hexToBytes(&expected_bytes, expected) catch {
-                return ctx.failFmt(
-                    error.InvalidInput,
-                    url,
-                    "invalid expected hash: must be 64 lowercase hex chars (blake3), got length={d}",
-                    .{expected.len},
-                );
-            };
-        }
-
-        if (temp_exists and options.expected_hash != null) {
-            const actual_hex_alloc = hash_mod.calculateFileHash(ctx, temp_path) catch |err| {
-                return ctx.fail(err, temp_path, "failed to hash partial download file");
-            };
-            defer ctx.allocator.free(actual_hex_alloc);
-
-            var hash_result: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
-            _ = std.fmt.hexToBytes(&hash_result, actual_hex_alloc) catch {
-                return ctx.fail(error.SignatureVerificationFailed, temp_path, "failed to parse partial downloaded hash");
-            };
-
-            if (std.mem.eql(u8, &hash_result, &expected_bytes)) {
-                const final_bytes_total = blk: {
-                    const temp_file = std.Io.Dir.openFileAbsolute(path.currentIo(), temp_path, .{}) catch {
-                        break :blk 0;
-                    };
-                    defer temp_file.close(path.currentIo());
-                    break :blk (temp_file.stat(path.currentIo()) catch break :blk 0).size;
-                };
-
-                if (options.max_bytes) |max_bytes| {
-                    if (final_bytes_total > max_bytes) {
-                        return ctx.failFmt(error.DownloadTooLarge, url, "partial download exceeds the {d}-byte limit", .{max_bytes});
-                    }
-                }
-
+            try checkExpectedHash(ctx, url, expected);
+            if (temp_exists and try hashMatches(ctx, temp_path, expected)) {
                 ctx.debug("partial download already matches expected hash; skipping network transfer", .{});
-                try finalizeTempIntoDestination(ctx, temp_path, dest_abs, dest_exists, options.force);
-                return final_bytes_total;
+                return moveIntoPlace(ctx, url, temp_path, dest_abs, dest_exists, options);
             }
         }
 
-        var can_resume = false;
-        var initial_size: u64 = 0;
-
-        if (options.allow_resume and temp_exists) {
-            ctx.debug("checking if download can be resumed", .{});
-            const temp_file = std.Io.Dir.openFileAbsolute(path.currentIo(), temp_path, .{ .mode = .read_write }) catch {
-                return ctx.fail(error.FileSystem, temp_path, "failed to open partial download file");
-            };
-            const temp_stat = temp_file.stat(path.currentIo()) catch {
-                temp_file.close(path.currentIo());
-                return ctx.fail(error.FileSystem, temp_path, "failed to get partial download size");
-            };
-            initial_size = temp_stat.size;
-            temp_file.close(path.currentIo());
-            can_resume = initial_size > 0;
-            if (options.max_bytes) |max_bytes| {
-                if (initial_size > max_bytes) {
-                    return ctx.failFmt(error.DownloadTooLarge, url, "partial download exceeds the {d}-byte limit", .{max_bytes});
-                }
-            }
-
-            if (can_resume) {
-                emit.logFmtSeverity(ctx, null, .info, "resuming download from byte position {d}", .{initial_size});
-            }
+        const partial = try openPartial(ctx, url, temp_path, temp_exists, options);
+        defer partial.file.close(path.currentIo());
+        if (partial.size > 0) {
+            emit.logFmtSeverity(ctx, null, .info, "resuming download from byte position {d}", .{partial.size});
         }
 
-        const file = if (can_resume)
-            std.Io.Dir.openFileAbsolute(path.currentIo(), temp_path, .{ .mode = .read_write }) catch {
-                return ctx.fail(error.FileSystem, temp_path, "failed to open download file");
-            }
-        else
-            std.Io.Dir.createFileAbsolute(path.currentIo(), temp_path, .{
-                .read = true,
-                .truncate = true,
-            }) catch {
-                return ctx.fail(error.FileSystem, temp_path, "failed to create download file");
-            };
-        defer file.close(path.currentIo());
-
-        if (can_resume) {
-            var file_writer = std.Io.File.Writer.initStreaming(file, path.currentIo(), &.{});
-            file_writer.seekTo(initial_size) catch {
-                return ctx.fail(error.FileSystem, temp_path, "failed to seek partial download file");
-            };
-        }
-
-        try self.runTransfer(ctx, file, url, options, initial_size, download_id, subject);
-        const final_stat = file.stat(path.currentIo()) catch {
-            return ctx.fail(error.FileSystem, temp_path, "failed to determine downloaded size");
-        };
-        const final_bytes_total = final_stat.size;
-
-        if (options.max_bytes) |max_bytes| {
-            if (final_bytes_total > max_bytes) {
-                return ctx.failFmt(error.DownloadTooLarge, url, "download exceeds the {d}-byte limit", .{max_bytes});
-            }
-        }
-
-        if (options.expected_hash != null) {
-            const actual_hex_alloc = hash_mod.calculateFileHash(ctx, temp_path) catch |err| {
-                return ctx.fail(err, temp_path, "failed to hash downloaded file");
-            };
-            defer ctx.allocator.free(actual_hex_alloc);
-
-            var hash_result: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
-            _ = std.fmt.hexToBytes(&hash_result, actual_hex_alloc) catch {
-                return ctx.fail(error.SignatureVerificationFailed, temp_path, "failed to parse downloaded hash");
-            };
-            if (!std.mem.eql(u8, &hash_result, &expected_bytes)) {
-                const actual_hex = std.fmt.bytesToHex(hash_result, .lower);
-                const expected_hex = options.expected_hash.?;
-
-                ctx.setDiagnosticContextFmt(
-                    url,
-                    "blake3 mismatch; expected={s} actual={s}",
-                    .{ expected_hex, actual_hex },
-                );
-
-                return error.SignatureVerificationFailed;
-            }
-        }
-
-        ctx.debug("finalizing download", .{});
-        try finalizeTempIntoDestination(ctx, temp_path, dest_abs, dest_exists, options.force);
+        try self.runTransfer(ctx, partial.file, temp_path, url, options, partial.size, download_id, subject);
+        try verifyHash(ctx, url, temp_path, options);
+        const size = try moveIntoPlace(ctx, url, temp_path, dest_abs, dest_exists, options);
         ctx.debug("download completed successfully", .{});
-        return final_bytes_total;
+        return size;
     }
 
     fn runTransfer(
         self: *HttpTransferClient,
         ctx: *Context,
         file: std.Io.File,
+        temp_path: []const u8,
         url: [:0]const u8,
         options: DownloadOptions,
         initial_size: u64,
@@ -323,7 +201,7 @@ pub const HttpTransferClient = struct {
         subject: ui.Subject,
     ) !void {
         if (!std.mem.startsWith(u8, url, "file://")) {
-            self.ensureCaCertificates() catch |err| return ctx.fail(error.Network, url, transport.describeError(err));
+            try self.ensureCaCertificates(ctx, url);
         }
         var t: transport.Transfer = .{
             .shared = &self.shared,
@@ -337,7 +215,7 @@ pub const HttpTransferClient = struct {
         transport.supervise(path.currentIo(), &transfers, 1, &observer) catch |err| {
             return ctx.fail(err, url, "download canceled");
         };
-        if (transferFailure(ctx, url, &t, options.max_bytes)) |err| return err;
+        if (transferFailure(ctx, url, temp_path, &t, options.max_bytes)) |err| return err;
     }
 
     pub fn client(self: *HttpTransferClient) TransferClient {
@@ -371,27 +249,17 @@ pub const BatchDownloadRequest = struct {
     options: DownloadOptions = .{},
 };
 
-/// Record the diagnostics for a finished transfer and return its error, or
-/// null if it succeeded.
-fn transferFailure(ctx: *Context, subject: []const u8, t: *const transport.Transfer, max_bytes: ?u64) ?DownloadError {
+/// Record the diagnostics for a finished transfer into `temp_path` and return
+/// its error, or null if it succeeded.
+fn transferFailure(ctx: *Context, subject: []const u8, temp_path: []const u8, t: *const transport.Transfer, max_bytes: ?u64) ?DownloadError {
     switch (t.failure) {
         .none => return null,
-        .timeout => {
-            ctx.setDiagnosticContext(subject, "connection timeout or stalled transfer");
-            return error.ConnectionTimeout;
-        },
-        .too_large => {
-            ctx.setDiagnosticContextFmt(subject, "download exceeds the {d}-byte limit", .{max_bytes orelse 0});
-            return error.DownloadTooLarge;
-        },
-        .http_status => {
-            ctx.setDiagnosticContextFmt(subject, "HTTP {d}", .{t.status});
-            return error.Network;
-        },
-        .other => {
-            ctx.setDiagnosticContext(subject, t.detail());
-            return error.Network;
-        },
+        .timeout => return ctx.fail(error.ConnectionTimeout, subject, "connection timeout or stalled transfer"),
+        .too_large => return ctx.failFmt(error.DownloadTooLarge, subject, "download exceeds the {d}-byte limit", .{max_bytes orelse 0}),
+        .http_status => return ctx.failFmt(error.Network, subject, "HTTP {d}", .{t.status}),
+        .source_file => return fileFailure(ctx, t.cause, subject, "read the source file"),
+        .destination_file => return fileFailure(ctx, t.cause, temp_path, "write the download"),
+        .other => return ctx.fail(error.Network, subject, t.detail()),
     }
 }
 
@@ -420,26 +288,116 @@ const MultiDownloadSession = struct {
     temp_path: []u8,
     dest_abs: []u8,
     dest_exists: bool,
-    expected_hash: ?[]const u8,
-    expected_bytes: [std.crypto.hash.Blake3.digest_length]u8 = undefined,
-    force: bool,
+    options: DownloadOptions,
     file_open: bool = true,
     xfer: transport.Transfer,
 };
 
-fn finalizeTempIntoDestination(ctx: *Context, temp_path: []const u8, dest_abs: []const u8, dest_exists: bool, force: bool) !void {
-    if (!dest_exists) {
-        std.Io.Dir.renameAbsolute(temp_path, dest_abs, path.currentIo()) catch {
-            return ctx.fail(error.FileSystem, dest_abs, "failed to move download into destination");
+/// Record why a step on `file_path` failed, with the system error's name, and
+/// return the download error for it.
+fn fileFailure(ctx: *Context, failure: anyerror, file_path: []const u8, comptime step: []const u8) DownloadError {
+    const to: DownloadError = switch (failure) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => error.PermissionDenied,
+        else => error.FileSystem,
+    };
+    return ctx.failFmt(to, file_path, "failed to " ++ step ++ ": {s}", .{@errorName(failure)});
+}
+
+/// Whether `file_path` exists. Only a missing file is an answer of no: one
+/// that cannot be examined is a failure.
+fn fileIsThere(ctx: *Context, file_path: []const u8) DownloadError!bool {
+    std.Io.Dir.accessAbsolute(path.currentIo(), file_path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return fileFailure(ctx, err, file_path, "examine the file"),
+    };
+    return true;
+}
+
+/// Refuse an expected hash that is not hex, before anything is transferred.
+fn checkExpectedHash(ctx: *Context, url: []const u8, expected: []const u8) DownloadError!void {
+    var digest: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
+    const valid = if (std.fmt.hexToBytes(&digest, expected)) |bytes| bytes.len == digest.len else |_| false;
+    if (!valid) return ctx.failFmt(
+        error.InvalidInput,
+        url,
+        "invalid expected hash: must be 64 lowercase hex chars (blake3), got length={d}",
+        .{expected.len},
+    );
+}
+
+/// The hash of a downloaded file, owned by the caller.
+fn hashDownload(ctx: *Context, temp_path: []const u8) DownloadError![]const u8 {
+    // calculateFileHash records the system error's name without binding it to
+    // the error it returns, so an older record must not be taken for it.
+    ctx.diagnostic_context = null;
+    return hash_mod.calculateFileHash(ctx, temp_path) catch |err| {
+        const to: DownloadError = switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.PermissionDenied => error.PermissionDenied,
+            else => error.FileSystem,
         };
-    } else if (force) {
-        std.Io.Dir.deleteFileAbsolute(path.currentIo(), dest_abs) catch {
-            return ctx.fail(error.FileSystem, dest_abs, "failed to remove existing destination file");
-        };
-        std.Io.Dir.renameAbsolute(temp_path, dest_abs, path.currentIo()) catch {
-            return ctx.fail(error.FileSystem, dest_abs, "failed to replace destination file");
-        };
+        const reason = ctx.getDiagnosticContext().details orelse @errorName(err);
+        return ctx.failFmt(to, temp_path, "failed to hash the download: {s}", .{reason});
+    };
+}
+
+fn hashMatches(ctx: *Context, temp_path: []const u8, expected: []const u8) DownloadError!bool {
+    const actual = try hashDownload(ctx, temp_path);
+    defer ctx.allocator.free(actual);
+    return std.ascii.eqlIgnoreCase(actual, expected);
+}
+
+/// Fail unless the finished download has the hash `options` asks for, if any.
+fn verifyHash(ctx: *Context, url: []const u8, temp_path: []const u8, options: DownloadOptions) DownloadError!void {
+    const expected = options.expected_hash orelse return;
+    const actual = try hashDownload(ctx, temp_path);
+    defer ctx.allocator.free(actual);
+    if (std.ascii.eqlIgnoreCase(actual, expected)) return;
+    return ctx.failFmt(error.SignatureVerificationFailed, url, "blake3 mismatch; expected={s} actual={s}", .{ expected, actual });
+}
+
+/// The file a download is written to, positioned after the `size` bytes an
+/// earlier attempt left in it.
+const Partial = struct {
+    file: std.Io.File,
+    size: u64,
+};
+
+fn openPartial(ctx: *Context, url: []const u8, temp_path: []const u8, temp_exists: bool, options: DownloadOptions) DownloadError!Partial {
+    const io = path.currentIo();
+    if (options.allow_resume and temp_exists) {
+        const file = std.Io.Dir.openFileAbsolute(io, temp_path, .{ .mode = .read_write }) catch |err|
+            return fileFailure(ctx, err, temp_path, "open the partial download");
+        errdefer file.close(io);
+        const size = (file.stat(io) catch |err| return fileFailure(ctx, err, temp_path, "read the partial download's size")).size;
+        try checkSize(ctx, url, size, options);
+        var writer = std.Io.File.Writer.initStreaming(file, io, &.{});
+        writer.seekTo(size) catch |err| return fileFailure(ctx, err, temp_path, "seek in the partial download");
+        return .{ .file = file, .size = size };
     }
+    const file = std.Io.Dir.createFileAbsolute(io, temp_path, .{ .read = true, .truncate = true }) catch |err|
+        return fileFailure(ctx, err, temp_path, "create the download file");
+    return .{ .file = file, .size = 0 };
+}
+
+fn checkSize(ctx: *Context, url: []const u8, size: u64, options: DownloadOptions) DownloadError!void {
+    const max_bytes = options.max_bytes orelse return;
+    if (size > max_bytes) return ctx.failFmt(error.DownloadTooLarge, url, "download exceeds the {d}-byte limit", .{max_bytes});
+}
+
+/// Rename a finished download to its destination, unless a file is already
+/// there and `options` does not say to replace it. Returns the size.
+fn moveIntoPlace(ctx: *Context, url: []const u8, temp_path: []const u8, dest_abs: []const u8, dest_exists: bool, options: DownloadOptions) DownloadError!u64 {
+    const io = path.currentIo();
+    const stat = std.Io.Dir.cwd().statFile(io, temp_path, .{}) catch |err|
+        return fileFailure(ctx, err, temp_path, "read the download's size");
+    try checkSize(ctx, url, stat.size, options);
+    if (!dest_exists or options.force) {
+        std.Io.Dir.renameAbsolute(temp_path, dest_abs, io) catch |err|
+            return fileFailure(ctx, err, dest_abs, "move the download into place");
+    }
+    return stat.size;
 }
 
 pub fn downloadBatch(
@@ -501,103 +459,36 @@ pub fn downloadBatch(
         emit.downloadQueued(ctx, download_id, subject);
         errdefer emit.downloadError(ctx, download_id, subject);
 
-        const dest_exists = blk: {
-            std.Io.Dir.accessAbsolute(path.currentIo(), dest_abs, .{}) catch break :blk false;
-            break :blk true;
-        };
-        const temp_exists = blk: {
-            std.Io.Dir.accessAbsolute(path.currentIo(), temp_path, .{}) catch break :blk false;
-            break :blk true;
-        };
-
-        var expected_bytes: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
+        const dest_exists = try fileIsThere(ctx, dest_abs);
+        const temp_exists = try fileIsThere(ctx, temp_path);
         if (req.options.expected_hash) |expected| {
-            _ = std.fmt.hexToBytes(&expected_bytes, expected) catch {
-                return ctx.failFmt(
-                    error.InvalidInput,
-                    req.url,
-                    "invalid expected hash: must be 64 lowercase hex chars (blake3), got length={d}",
-                    .{expected.len},
-                );
-            };
-        }
-
-        if (temp_exists and req.options.expected_hash != null) {
-            const actual_hex_alloc = hash_mod.calculateFileHash(ctx, temp_path) catch |err| {
-                return ctx.fail(err, temp_path, "failed to hash partial download file");
-            };
-            defer ctx.allocator.free(actual_hex_alloc);
-
-            var hash_result: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
-            _ = std.fmt.hexToBytes(&hash_result, actual_hex_alloc) catch {
-                return ctx.fail(error.SignatureVerificationFailed, temp_path, "failed to parse partial downloaded hash");
-            };
-
-            if (std.mem.eql(u8, &hash_result, &expected_bytes)) {
-                const final_bytes_total = blk: {
-                    const temp_file = std.Io.Dir.openFileAbsolute(path.currentIo(), temp_path, .{}) catch break :blk 0;
-                    defer temp_file.close(path.currentIo());
-                    break :blk (temp_file.stat(path.currentIo()) catch break :blk 0).size;
-                };
-                try finalizeTempIntoDestination(ctx, temp_path, dest_abs, dest_exists, req.options.force);
-                emit.downloadComplete(ctx, download_id, subject, final_bytes_total);
+            try checkExpectedHash(ctx, req.url, expected);
+            if (temp_exists and try hashMatches(ctx, temp_path, expected)) {
+                const size = try moveIntoPlace(ctx, req.url, temp_path, dest_abs, dest_exists, req.options);
+                emit.downloadComplete(ctx, download_id, subject, size);
                 ctx.allocator.free(temp_path);
                 ctx.allocator.free(dest_abs);
                 continue;
             }
         }
 
-        var can_resume = false;
-        var initial_size: u64 = 0;
-        if (req.options.allow_resume and temp_exists) {
-            const temp_file = std.Io.Dir.openFileAbsolute(path.currentIo(), temp_path, .{ .mode = .read_write }) catch {
-                return ctx.fail(error.FileSystem, temp_path, "failed to open partial download file");
-            };
-            const temp_stat = temp_file.stat(path.currentIo()) catch {
-                temp_file.close(path.currentIo());
-                return ctx.fail(error.FileSystem, temp_path, "failed to get partial download size");
-            };
-            initial_size = temp_stat.size;
-            temp_file.close(path.currentIo());
-            can_resume = initial_size > 0;
-        }
-
-        const file = if (can_resume)
-            std.Io.Dir.openFileAbsolute(path.currentIo(), temp_path, .{ .mode = .read_write }) catch {
-                return ctx.fail(error.FileSystem, temp_path, "failed to open download file");
-            }
-        else
-            std.Io.Dir.createFileAbsolute(path.currentIo(), temp_path, .{ .read = true, .truncate = true }) catch {
-                return ctx.fail(error.FileSystem, temp_path, "failed to create download file");
-            };
-        errdefer file.close(path.currentIo());
-        if (can_resume) {
-            var file_writer = std.Io.File.Writer.initStreaming(file, path.currentIo(), &.{});
-            file_writer.seekTo(initial_size) catch {
-                return ctx.fail(error.FileSystem, temp_path, "failed to seek partial download file");
-            };
-        }
-
+        const partial = try openPartial(ctx, req.url, temp_path, temp_exists, req.options);
         sessions[session_count] = .{
             .download_id = download_id,
             .subject = subject,
-            .file = file,
+            .file = partial.file,
             .temp_path = temp_path,
             .dest_abs = dest_abs,
             .dest_exists = dest_exists,
-            .expected_hash = req.options.expected_hash,
-            .force = req.options.force,
+            .options = req.options,
             .xfer = .{
                 .shared = &http_client.shared,
                 .url = req.url,
-                .file = file,
-                .initial_size = initial_size,
+                .file = partial.file,
+                .initial_size = partial.size,
                 .options = HttpTransferClient.transferOptions(req.options),
             },
         };
-        if (req.options.expected_hash != null) {
-            sessions[session_count].expected_bytes = expected_bytes;
-        }
         session_count += 1;
     }
 
@@ -611,7 +502,7 @@ pub fn downloadBatch(
         if (!std.mem.startsWith(u8, session.xfer.url, "file://")) needs_ca = true;
     }
     if (needs_ca) {
-        http_client.ensureCaCertificates() catch |err| return ctx.fail(error.Network, "download batch", transport.describeError(err));
+        try http_client.ensureCaCertificates(ctx, "download batch");
     }
 
     var observer: BatchObserver = .{ .ctx = ctx, .sessions = sessions[0..session_count] };
@@ -620,39 +511,7 @@ pub fn downloadBatch(
         return ctx.fail(err, "download batch", "downloads canceled");
     };
 
-    if (observer.failed_details.items.len > 0) {
-        var diag: std.ArrayList(u8) = .empty;
-        defer diag.deinit(ctx.allocator);
-        for (observer.failed_details.items, 0..) |line, i| {
-            if (i > 0) try diag.appendSlice(ctx.allocator, "; ");
-            try diag.appendSlice(ctx.allocator, line);
-        }
-        const current_diag = ctx.getDiagnosticContext();
-        const subject = current_diag.subject orelse "download batch";
-        ctx.setDiagnosticContext(subject, diag.items);
-    }
-
-    if (observer.failed_labels.items.len > 0) {
-        var summary: std.ArrayList(u8) = .empty;
-        defer summary.deinit(ctx.allocator);
-        var out_buf: std.Io.Writer.Allocating = .fromArrayList(ctx.allocator, &summary);
-        const out = &out_buf.writer;
-
-        const shown = @min(observer.failed_labels.items.len, 5);
-        out.print("download failures ({d}): ", .{observer.failed_labels.items.len}) catch return error.OutOfMemory;
-        var i: usize = 0;
-        while (i < shown) : (i += 1) {
-            if (i > 0) out.writeAll(", ") catch return error.OutOfMemory;
-            out.writeAll(observer.failed_labels.items[i]) catch return error.OutOfMemory;
-        }
-        if (observer.failed_labels.items.len > shown) {
-            out.print(", +{d} more", .{observer.failed_labels.items.len - shown}) catch return error.OutOfMemory;
-        }
-        summary = out_buf.toArrayList();
-        ctx.debug("{s}", .{summary.items});
-    }
-
-    if (observer.first_error) |err| return err;
+    return observer.result();
 }
 
 /// Progress events and per-download completion for `downloadBatch`. Called
@@ -660,16 +519,16 @@ pub fn downloadBatch(
 const BatchObserver = struct {
     ctx: *Context,
     sessions: []MultiDownloadSession,
-    first_error: ?anyerror = null,
-    failed_labels: std.ArrayList([]u8) = .empty,
-    failed_details: std.ArrayList([]u8) = .empty,
+    first_error: ?DownloadError = null,
+    /// What `first_error` is about, in the context's diagnostic arena.
+    first_subject: []const u8 = "",
+    /// "<file>: <reason>" for each failed download.
+    failures: std.ArrayList([]const u8) = .empty,
     last_emitted: [max_parallel_downloads]struct { index: usize, bytes: u64 } = @splat(.{ .index = std.math.maxInt(usize), .bytes = 0 }),
 
     fn deinit(o: *BatchObserver) void {
-        for (o.failed_labels.items) |label| o.ctx.allocator.free(label);
-        o.failed_labels.deinit(o.ctx.allocator);
-        for (o.failed_details.items) |detail| o.ctx.allocator.free(detail);
-        o.failed_details.deinit(o.ctx.allocator);
+        for (o.failures.items) |line| o.ctx.allocator.free(line);
+        o.failures.deinit(o.ctx.allocator);
     }
 
     pub fn progress(o: *BatchObserver, index: usize, t: *transport.Transfer) void {
@@ -683,117 +542,51 @@ const BatchObserver = struct {
     }
 
     pub fn finished(o: *BatchObserver, index: usize, t: *transport.Transfer) void {
-        const ctx = o.ctx;
         const session = &o.sessions[index];
-        const session_url = session.subject.url orelse "download";
-        var session_failed = false;
-        var fail_reason: []const u8 = "transfer error";
-        var mismatch_expected: ?[]const u8 = null;
-        var mismatch_actual: [std.crypto.hash.Blake3.digest_length * 2]u8 = undefined;
-        var mismatch_actual_set = false;
-
         if (session.file_open) {
             session.file.close(path.currentIo());
             session.file_open = false;
         }
-
-        if (t.failure != .none) {
-            fail_reason = switch (t.failure) {
-                .timeout => "timeout",
-                .too_large => "too large",
-                .http_status => "http error",
-                .none, .other => "network error",
-            };
-            if (o.first_error == null) {
-                o.first_error = transferFailure(ctx, session_url, t, t.options.max_bytes);
-            }
-            session_failed = true;
+        if (complete(o.ctx, session, t)) |size| {
+            emit.downloadComplete(o.ctx, session.download_id, session.subject, size);
+        } else |err| {
+            o.addFailure(session, err);
+            emit.downloadError(o.ctx, session.download_id, session.subject);
         }
+    }
 
-        var final_bytes_total: u64 = 0;
-        if (!session_failed) {
-            final_bytes_total = blk: {
-                const temp_file = std.Io.Dir.openFileAbsolute(path.currentIo(), session.temp_path, .{}) catch break :blk 0;
-                defer temp_file.close(path.currentIo());
-                break :blk (temp_file.stat(path.currentIo()) catch break :blk 0).size;
-            };
+    fn complete(ctx: *Context, session: *const MultiDownloadSession, t: *const transport.Transfer) DownloadError!u64 {
+        const url = session.xfer.url;
+        if (transferFailure(ctx, url, session.temp_path, t, session.options.max_bytes)) |err| return err;
+        try verifyHash(ctx, url, session.temp_path, session.options);
+        return moveIntoPlace(ctx, url, session.temp_path, session.dest_abs, session.dest_exists, session.options);
+    }
 
-            if (session.expected_hash != null) {
-                var actual_hex_alloc_opt: ?[]const u8 = null;
-                actual_hex_alloc_opt = hash_mod.calculateFileHash(ctx, session.temp_path) catch blk: {
-                    if (o.first_error == null) {
-                        ctx.setDiagnosticContext(session.temp_path, "failed to hash downloaded file");
-                        o.first_error = error.FileSystem;
-                    }
-                    session_failed = true;
-                    break :blk null;
-                };
-                if (actual_hex_alloc_opt) |actual_hex_alloc| {
-                    defer ctx.allocator.free(actual_hex_alloc);
-
-                    var hash_result: [std.crypto.hash.Blake3.digest_length]u8 = undefined;
-                    if (std.fmt.hexToBytes(&hash_result, actual_hex_alloc)) |_| {
-                        if (!std.mem.eql(u8, &hash_result, &session.expected_bytes)) {
-                            const actual_hex = std.fmt.bytesToHex(hash_result, .lower);
-                            const expected_hex = session.expected_hash.?;
-                            if (o.first_error == null) {
-                                ctx.setDiagnosticContextFmt(
-                                    session_url,
-                                    "blake3 mismatch; expected={s} actual={s}",
-                                    .{ expected_hex, actual_hex },
-                                );
-                                o.first_error = error.SignatureVerificationFailed;
-                            }
-                            fail_reason = "hash mismatch";
-                            mismatch_expected = expected_hex;
-                            mismatch_actual = actual_hex;
-                            mismatch_actual_set = true;
-                            session_failed = true;
-                        }
-                    } else |_| {
-                        if (o.first_error == null) {
-                            ctx.setDiagnosticContext(session.temp_path, "failed to parse downloaded hash");
-                            o.first_error = error.SignatureVerificationFailed;
-                        }
-                        fail_reason = "hash parse error";
-                        session_failed = true;
-                    }
-                }
-            }
+    /// Keep what the record says about `err`: the next download may replace it.
+    fn addFailure(o: *BatchObserver, session: *const MultiDownloadSession, err: DownloadError) void {
+        const allocator = o.ctx.allocator;
+        if (o.first_error == null) {
+            o.first_error = err;
+            o.first_subject = o.ctx.getDiagnosticContext().subject orelse session.dest_abs;
         }
+        const line = allocator.print("{s}: {s}", .{ std.fs.path.basename(session.dest_abs), o.ctx.reasonFor(err) }) catch |failure| {
+            o.first_error = failure;
+            return;
+        };
+        o.failures.append(allocator, line) catch |failure| {
+            allocator.free(line);
+            o.first_error = failure;
+        };
+    }
 
-        if (!session_failed) {
-            finalizeTempIntoDestination(ctx, session.temp_path, session.dest_abs, session.dest_exists, session.force) catch {
-                if (o.first_error == null) {
-                    ctx.setDiagnosticContext(session.dest_abs, "failed to move download into destination");
-                    o.first_error = error.FileSystem;
-                }
-                fail_reason = "finalize error";
-                session_failed = true;
-            };
-        }
-
-        if (session_failed) {
-            const base = std.fs.path.basename(session.dest_abs);
-            const owned = ctx.allocator.print("{s} ({s})", .{ base, fail_reason }) catch null;
-            if (owned) |label| {
-                o.failed_labels.append(ctx.allocator, label) catch {
-                    ctx.allocator.free(label);
-                };
-            }
-            const detail = if (std.mem.eql(u8, fail_reason, "hash mismatch") and mismatch_expected != null and mismatch_actual_set)
-                ctx.allocator.print("{s}: blake3 mismatch; expected={s} actual={s}", .{ base, mismatch_expected.?, &mismatch_actual }) catch null
-            else
-                ctx.allocator.print("{s}: {s}", .{ base, fail_reason }) catch null;
-            if (detail) |line| {
-                o.failed_details.append(ctx.allocator, line) catch {
-                    ctx.allocator.free(line);
-                };
-            }
-            emit.downloadError(ctx, session.download_id, session.subject);
-        } else {
-            emit.downloadComplete(ctx, session.download_id, session.subject, final_bytes_total);
-        }
+    /// The first download's error, if any failed, explained with the reason
+    /// each one failed.
+    fn result(o: *const BatchObserver) DownloadError!void {
+        const err = o.first_error orelse return;
+        if (err == error.OutOfMemory) return err;
+        const reasons = try std.mem.join(o.ctx.allocator, "; ", o.failures.items);
+        defer o.ctx.allocator.free(reasons);
+        return o.ctx.fail(err, o.first_subject, reasons);
     }
 };
 
@@ -1237,7 +1030,10 @@ const TestHttpServer = struct {
 
     fn serve(ts: *TestHttpServer, io: std.Io) void {
         while (true) {
-            const stream = ts.server.accept(io) catch return;
+            const stream = ts.server.accept(io) catch |err| {
+                if (err != error.Canceled) std.debug.print("test HTTP server stopped: {s}\n", .{@errorName(err)});
+                return;
+            };
             defer stream.close(io);
             ts.handle(io, stream) catch |err| switch (err) {
                 error.Canceled => return,
@@ -1267,7 +1063,7 @@ const TestHttpServer = struct {
             if (std.ascii.startsWithIgnoreCase(line, "range: bytes=")) {
                 const value = line["range: bytes=".len..];
                 const dash = std.mem.indexOfScalar(u8, value, '-') orelse continue;
-                range_start = std.fmt.parseInt(usize, value[0..dash], 10) catch null;
+                range_start = try std.fmt.parseInt(usize, value[0..dash], 10);
             }
         }
         _ = ts.requests.fetchAdd(1, .monotonic);
@@ -1452,4 +1248,155 @@ test "isValidUrl accepts http, https and file URLs only when well formed" {
     try std.testing.expect(!isValidUrl("example.com/x"));
     try std.testing.expect(!isValidUrl("https:///nohost"));
     try std.testing.expect(!isValidUrl("https://example.com/a b"));
+}
+
+test "a file failure during a download names the file and the system error" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path.currentIo();
+    const http_client = try HttpTransferClient.init(ctx, "mere-test");
+    defer HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
+
+    const source = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "source" });
+    defer ctx.allocator.free(source);
+    {
+        const f = try path.makePathAndOpenFile(source);
+        defer f.close(io);
+        try f.writeStreamingAll(io, "content");
+    }
+    const url = try ctx.allocator.printSentinel("file://{s}", .{source}, 0);
+    defer ctx.allocator.free(url);
+    const any_hash: [64]u8 = @splat('0');
+
+    // Each of these paths is in the way of a different step.
+    try test_env.tmp.dir.createDirPath(io, "taken");
+    try test_env.tmp.dir.createDirPath(io, "partial.part");
+    const cases = [_]struct { dest: []const u8, options: DownloadOptions, subject: []const u8, details: []const u8 }{
+        .{ .dest = "absent/out", .options = .{}, .subject = "absent/out.part", .details = "failed to create the download file: FileNotFound" },
+        .{ .dest = "partial", .options = .{}, .subject = "partial.part", .details = "failed to open the partial download: IsDir" },
+        .{ .dest = "partial", .options = .{ .expected_hash = &any_hash }, .subject = "partial.part", .details = "failed to hash the download: IsDir" },
+        .{ .dest = "taken", .options = .{ .force = true }, .subject = "taken", .details = "failed to move the download into place: IsDir" },
+    };
+    for (cases) |case| {
+        const dest = try std.fs.path.join(ctx.allocator, &.{ test_env.path, case.dest });
+        defer ctx.allocator.free(dest);
+        ctx.resetDiagnostics();
+        try std.testing.expectError(error.FileSystem, downloadFile(client, ctx, url, dest, case.options));
+        try errors.expectExplained(ctx, error.FileSystem, .{ .subject = case.subject, .details = case.details });
+    }
+}
+
+test "a failed batch explains the error it returns and says why each download failed" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    var server: TestHttpServer = undefined;
+    try server.start();
+    defer server.stop();
+    const http_client = try HttpTransferClient.init(ctx, "mere-test");
+    defer HttpTransferClient.cleanupFn(ctx, http_client);
+
+    try test_env.tmp.dir.createDirPath(path.currentIo(), "taken");
+    var dests: [3][]u8 = undefined;
+    for (&dests, [_][]const u8{ "gone", "taken", "fine" }) |*dest, name| {
+        dest.* = try ctx.allocator.print("{s}/{s}", .{ test_env.path, name });
+    }
+    defer for (dests) |dest| ctx.allocator.free(dest);
+    var url_bufs: [2][128]u8 = undefined;
+    const missing = try server.url(&url_bufs[0], "/missing");
+    const data = try server.url(&url_bufs[1], "/data");
+    const requests = [_]BatchDownloadRequest{
+        .{ .url = missing, .dest_path = dests[0] },
+        .{ .url = data, .dest_path = dests[1], .options = .{ .force = true } },
+        .{ .url = data, .dest_path = dests[2] },
+    };
+
+    // Either failure may finish first; the record must be about that one.
+    if (downloadBatch(http_client.client(), ctx, &requests)) |_| {
+        return error.TestExpectedError;
+    } else |err| {
+        const subject = switch (err) {
+            error.Network => "/missing",
+            error.FileSystem => "taken",
+            else => return err,
+        };
+        try errors.expectExplained(ctx, err, .{ .subject = subject, .details = "gone: HTTP 404" });
+        try errors.expectExplained(ctx, err, .{ .subject = subject, .details = "taken: failed to move the download into place: IsDir" });
+    }
+    try std.testing.expect(path.fileExists(dests[2]));
+}
+
+test "an unusable proxy setting is reported with what is wrong with it" {
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    var ctx = Context.init(std.testing.allocator, null);
+    defer ctx.deinit();
+    if (std.c.getenv("http_proxy") != null) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(c_int, 0), env.setenv("http_proxy", "http://127.0.0.1:port", 1));
+    defer _ = env.unsetenv("http_proxy");
+    try std.testing.expectError(error.InvalidInput, HttpTransferClient.init(&ctx, "mere-test"));
+    try errors.expectExplained(&ctx, error.InvalidInput, .{ .subject = "proxy", .details = "all_proxy: UriMissingHost" });
+}
+
+test "a file failure during the transfer is not reported as a network error" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path.currentIo();
+    const http_client = try HttpTransferClient.init(ctx, "mere-test");
+    defer HttpTransferClient.cleanupFn(ctx, http_client);
+    const client = http_client.client();
+    const dest = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "out" });
+    defer ctx.allocator.free(dest);
+
+    // The source of a file:// URL is missing, or is a directory.
+    try test_env.tmp.dir.createDirPath(io, "directory");
+    for ([_][]const u8{ "missing", "directory" }, [_][]const u8{ "FileNotFound", "IsDir" }) |name, reason| {
+        const url = try ctx.allocator.printSentinel("file://{s}/{s}", .{ test_env.path, name }, 0);
+        defer ctx.allocator.free(url);
+        const details = try ctx.allocator.print("failed to read the source file: {s}", .{reason});
+        defer ctx.allocator.free(details);
+        ctx.resetDiagnostics();
+        try std.testing.expectError(error.FileSystem, downloadFile(client, ctx, url, dest, .{ .allow_resume = false }));
+        try errors.expectExplained(ctx, error.FileSystem, .{ .subject = name, .details = details });
+    }
+
+    // The disk fills up while the download is written.
+    if (!path.fileExists("/dev/full")) return error.SkipZigTest;
+    try test_env.tmp.dir.symLink(io, "/dev/full", "full.part", .{});
+    const full = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "full" });
+    defer ctx.allocator.free(full);
+    var server: TestHttpServer = undefined;
+    try server.start();
+    defer server.stop();
+    var url_buf: [128]u8 = undefined;
+    ctx.resetDiagnostics();
+    try std.testing.expectError(error.FileSystem, downloadFile(client, ctx, try server.url(&url_buf, "/data"), full, .{}));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "full.part", .details = "failed to write the download: NoSpaceLeft" });
+}
+
+test "a file that may not be used is a permission failure" {
+    var ctx = Context.init(std.testing.allocator, null);
+    defer ctx.deinit();
+    for ([_]anyerror{ error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem }) |cause| {
+        const err = fileFailure(&ctx, cause, "/cache/source.part", "create the download file");
+        try std.testing.expectEqual(error.PermissionDenied, err);
+        try errors.expectExplained(&ctx, err, .{ .subject = "/cache/source.part", .details = @errorName(cause) });
+    }
 }

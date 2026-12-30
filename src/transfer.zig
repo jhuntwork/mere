@@ -39,6 +39,10 @@ pub const Failure = enum {
     too_large,
     /// The server answered with a status we cannot use; see `status`.
     http_status,
+    /// The source of a `file://` URL could not be read; see `cause`.
+    source_file,
+    /// `file` could not be written; see `cause`.
+    destination_file,
     /// Anything else; see `detail`.
     other,
 };
@@ -62,6 +66,8 @@ pub const Transfer = struct {
 
     failure: Failure = .none,
     status: u16 = 0,
+    /// The system error behind `source_file` and `destination_file`.
+    cause: anyerror = error.Unexpected,
     detail_buf: [256]u8 = undefined,
     detail_len: usize = 0,
 
@@ -72,6 +78,13 @@ pub const Transfer = struct {
     fn setDetail(t: *Transfer, comptime fmt: []const u8, args: anytype) void {
         // A message too long for the buffer is kept truncated.
         t.detail_len = if (std.mem.print(&t.detail_buf, fmt, args)) |written| written.len else |_| t.detail_buf.len;
+    }
+
+    /// Record a failure on a local file, and return its error.
+    fn failFile(t: *Transfer, failure: Failure, err: anyerror) anyerror {
+        t.failure = failure;
+        t.cause = err;
+        return err;
     }
 
     /// The task body. Never returns an error: the outcome is in `failure`.
@@ -98,9 +111,9 @@ pub const Transfer = struct {
                 break :blk std.Uri.percentDecodeBackwards(&path_buf, encoded);
             },
         };
-        const source = try std.Io.Dir.openFileAbsolute(io, source_path, .{});
+        const source = std.Io.Dir.openFileAbsolute(io, source_path, .{ .allow_directory = false }) catch |err| return t.failFile(.source_file, err);
         defer source.close(io);
-        const size = try source.length(io);
+        const size = source.length(io) catch |err| return t.failFile(.source_file, err);
         if (t.initial_size > size) try t.restartFromZero(io);
         if (t.initial_size == size) {
             t.bytes_total.store(size, .monotonic);
@@ -109,8 +122,11 @@ pub const Transfer = struct {
         t.bytes_total.store(size, .monotonic);
         var read_buf: [64 * 1024]u8 = undefined;
         var reader = source.reader(io, &read_buf);
-        try reader.seekTo(t.initial_size);
-        try t.copyBody(io, &reader.interface);
+        reader.seekTo(t.initial_size) catch |err| return t.failFile(.source_file, err);
+        t.copyBody(io, &reader.interface) catch |err| switch (err) {
+            error.ReadFailed => return t.failFile(.source_file, reader.err orelse err),
+            else => return err,
+        };
     }
 
     fn runHttp(t: *Transfer, io: Io) !void {
@@ -241,7 +257,7 @@ pub const Transfer = struct {
 
     /// The server ignored the range: rewrite the file from the start.
     fn restartFromZero(t: *Transfer, io: Io) !void {
-        try t.file.setLength(io, 0);
+        t.file.setLength(io, 0) catch |err| return t.failFile(.destination_file, err);
         t.initial_size = 0;
         t.bytes_now.store(0, .monotonic);
     }
@@ -258,7 +274,7 @@ pub const Transfer = struct {
                     return error.DownloadTooLarge;
                 }
             }
-            try t.file.writePositionalAll(io, chunk[0..n], offset);
+            t.file.writePositionalAll(io, chunk[0..n], offset) catch |err| return t.failFile(.destination_file, err);
             offset += n;
             t.bytes_now.store(offset, .monotonic);
             t.last_progress_ms.store(monotonicMillis(io), .monotonic);

@@ -66,7 +66,6 @@ fn handleBuild(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!type
 
     // Initialize real curl-backed transfer client for the build request.
     var http_client = download.HttpTransferClient.init(ctx, command.user_agent) catch |err| {
-        ctx.setDiagnosticContext(recipe_path, "failed to initialize download client");
         return try command.errorResult(ctx, err, null);
     };
     defer download.HttpTransferClient.cleanupFn(ctx, http_client);
