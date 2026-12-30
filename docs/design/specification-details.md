@@ -2412,6 +2412,8 @@ for each package in resolved_packages:
 
 **Conflict handling**:
 - Path conflicts are **hard errors** by default
+- A path that one package provides as a file or symlink and another package needs as a directory is a path conflict. For example, `usr/lib64` as a symlink conflicts with `usr/lib64/libb.so`. It MUST be reported before any entry is written
+- Realization MUST NOT write through a symlink below the profile root, even when the plan is wrong. A projected symlink leads into the store, so following one would change a store object
 - No implicit resolution via repo priority or package order
 
 **Symlink granularity**: File-level symlinks by default. Directory symlinks are not used because:

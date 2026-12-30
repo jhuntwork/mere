@@ -39,7 +39,8 @@ pub const ROOT_DIRNAME = "root";
 /// - InvalidInput: Invalid profile path, store path, or empty inputs
 ///
 /// Profile-Specific Errors:
-/// - PathConflict: Two packages provide the same path with different targets
+/// - PathConflict: Two packages provide the same path with different targets,
+///   or one provides a path the other needs to be a directory
 /// - StorePathNotFound: Package store path doesn't exist
 /// - InvalidStoreLayout: Store path doesn't have valid projection metadata
 /// - SymlinkEscapesBoundary: Symlink target escapes allowed boundary
@@ -57,8 +58,15 @@ pub const PathConflict = struct {
     package_b: []const u8,
     target_a: []const u8,
     target_b: []const u8,
+    /// Set when `package_a` provides `path` as a file or link and `package_b`
+    /// needs it to be a directory: the path `package_b` provides below it.
+    nested_path: ?[]const u8 = null,
 
     pub fn format(self: PathConflict, allocator: std.mem.Allocator) ![]const u8 {
+        if (self.nested_path) |nested_path| return allocator.print(
+            "path conflict: '{s}' provided by '{s}' (-> {s}) must be a directory for '{s}' provided by '{s}' (-> {s})",
+            .{ self.path, self.package_a, self.target_a, nested_path, self.package_b, self.target_b },
+        );
         return allocator.print(
             "path conflict: '{s}' claimed by both '{s}' (-> {s}) and '{s}' (-> {s})",
             .{ self.path, self.package_a, self.target_a, self.package_b, self.target_b },
@@ -97,6 +105,7 @@ pub const PathConflictDetector = struct {
             self.allocator.free(conflict.package_b);
             self.allocator.free(conflict.target_a);
             self.allocator.free(conflict.target_b);
+            if (conflict.nested_path) |nested_path| self.allocator.free(nested_path);
         }
         self.conflicts.deinit();
 
@@ -174,6 +183,39 @@ pub const PathConflictDetector = struct {
         });
     }
 
+    /// Record that `path_a`, a file or link in one package, is a directory
+    /// above `path_b` in another.
+    fn recordNestedConflict(
+        self: *PathConflictDetector,
+        path_a: []const u8,
+        package_a: generation.PackageEntry,
+        path_b: []const u8,
+        package_b: generation.PackageEntry,
+    ) Std.OutOfMemory!void {
+        const allocator = self.allocator;
+        const profile_path = try allocator.dupe(u8, path_a);
+        errdefer allocator.free(profile_path);
+        const nested_path = try allocator.dupe(u8, path_b);
+        errdefer allocator.free(nested_path);
+        const name_a = try allocator.dupe(u8, package_a.name);
+        errdefer allocator.free(name_a);
+        const name_b = try allocator.dupe(u8, package_b.name);
+        errdefer allocator.free(name_b);
+        const target_a = try std.fs.path.join(allocator, &.{ package_a.store_path, path_a });
+        errdefer allocator.free(target_a);
+        const target_b = try std.fs.path.join(allocator, &.{ package_b.store_path, path_b });
+        errdefer allocator.free(target_b);
+
+        try self.addConflict(.{
+            .path = profile_path,
+            .package_a = name_a,
+            .package_b = name_b,
+            .target_a = target_a,
+            .target_b = target_b,
+            .nested_path = nested_path,
+        });
+    }
+
     fn addConflict(self: *PathConflictDetector, conflict: PathConflict) Std.OutOfMemory!void {
         self.conflicts.append(conflict) catch return error.OutOfMemory;
     }
@@ -203,10 +245,9 @@ pub const PathConflictDetector = struct {
                 try out.writeAll("\n");
             }
             try out.writeAll("  - ");
-            try out.print(
-                "path conflict: '{s}' claimed by both '{s}' (-> {s}) and '{s}' (-> {s})",
-                .{ conflict.path, conflict.package_a, conflict.target_a, conflict.package_b, conflict.target_b },
-            );
+            const message = try conflict.format(allocator);
+            defer allocator.free(message);
+            try out.writeAll(message);
         }
 
         result = out_buf.toArrayList();
@@ -437,6 +478,7 @@ fn planProfileRealization(
             else => ProfileError.FileSystem,
         }, profile_root, "failed to finalize profile realization");
     };
+    try detectNestedPaths(allocator, ctx, profile_root, packages, &realization, &detector);
 
     return .{
         .stats = .{
@@ -448,6 +490,62 @@ fn planProfileRealization(
         .conflicts = detector,
         .realization = realization,
     };
+}
+
+/// Record a conflict for each package that provides, as a file or link, a path
+/// another package needs to be a directory. Every planned path becomes a link
+/// in the profile, so a planned path above another would send the lower one
+/// through that link into the store.
+///
+/// Each path's ancestors are looked up because sorting does not bring the two
+/// together: `usr/lib64-x` sorts between `usr/lib64` and `usr/lib64/libb.so`.
+fn detectNestedPaths(
+    allocator: std.mem.Allocator,
+    ctx: *Context,
+    profile_root: []const u8,
+    packages: []const generation.PackageEntry,
+    realization: *const generation.RealizationData,
+    detector: *PathConflictDetector,
+) ProfileError!void {
+    const entries = realization.entries.items;
+    var entry_by_path = std.StringHashMap(usize).init(allocator);
+    defer entry_by_path.deinit();
+    entry_by_path.ensureTotalCapacity(@intCast(entries.len)) catch {
+        return ctx.fail(ProfileError.OutOfMemory, profile_root, "failed to index planned paths");
+    };
+    for (entries, 0..) |entry, i| entry_by_path.putAssumeCapacity(entry.path, i);
+
+    // One package can have thousands of paths below the same clash; report
+    // the first for each package.
+    const Clash = struct { upper_entry: usize, lower_owner: u32 };
+    var reported = std.AutoHashMap(Clash, void).init(allocator);
+    defer reported.deinit();
+
+    for (entries) |lower| {
+        var ancestor = std.fs.path.dirname(lower.path);
+        while (ancestor) |ancestor_path| : (ancestor = std.fs.path.dirname(ancestor_path)) {
+            const upper_entry = entry_by_path.get(ancestor_path) orelse continue;
+            const upper = entries[upper_entry];
+            const upper_package = packages[upper.owner_package_index];
+            // No payload has a path that is both a directory and not one.
+            if (upper.owner_package_index == lower.owner_package_index) {
+                return ctx.failFmt(
+                    ProfileError.InvalidStoreLayout,
+                    upper_package.store_path,
+                    "planned paths '{s}' and '{s}' cannot both come from this package",
+                    .{ upper.path, lower.path },
+                );
+            }
+            const seen = reported.getOrPut(.{
+                .upper_entry = upper_entry,
+                .lower_owner = lower.owner_package_index,
+            }) catch return ctx.fail(ProfileError.OutOfMemory, lower.path, "failed to record a nested path conflict");
+            if (seen.found_existing) continue;
+            detector.recordNestedConflict(upper.path, upper_package, lower.path, packages[lower.owner_package_index]) catch {
+                return ctx.fail(ProfileError.OutOfMemory, lower.path, "failed to record a nested path conflict");
+            };
+        }
+    }
 }
 
 fn planProfileRealizationFromParent(
@@ -669,6 +767,38 @@ fn addRealizationEntry(
     };
 }
 
+/// The directories of one tree, opened below its root without following a
+/// symlink. Entries arrive sorted, so the last directory is usually the next.
+const TreeDirs = struct {
+    allocator: std.mem.Allocator,
+    root: std.Io.Dir,
+    create_missing: bool,
+    last: ?std.Io.Dir = null,
+    last_path: std.ArrayList(u8) = .empty,
+
+    /// The returned handle is owned by this value and valid until the next call.
+    fn open(self: *TreeDirs, rel_path: []const u8) !std.Io.Dir {
+        if (self.last) |last| {
+            if (std.mem.eql(u8, self.last_path.items, rel_path)) return last;
+            last.close(path.currentIo());
+            self.last = null;
+        }
+        self.last_path.clearRetainingCapacity();
+        try self.last_path.appendSlice(self.allocator, rel_path);
+        self.last = try path.openDirBeneath(self.root, rel_path, self.create_missing);
+        return self.last.?;
+    }
+
+    fn deinit(self: *TreeDirs) void {
+        if (self.last) |last| last.close(path.currentIo());
+        self.last_path.deinit(self.allocator);
+        self.root.close(path.currentIo());
+    }
+};
+
+/// Create the planned links below `profile_root`. Nothing is written through a
+/// symlink below that root, whatever the plan says: a projected link leads
+/// into the store, so following one would change a store object.
 fn applyRealization(
     allocator: std.mem.Allocator,
     ctx: *Context,
@@ -677,10 +807,31 @@ fn applyRealization(
     realization: *const generation.RealizationData,
     parent_state: ?*const ParentRealizationState,
 ) ProfileError!ProjectionStats {
-    var materialized_entries: usize = 0;
-    var reused_entries: usize = 0;
-    var last_parent: std.ArrayList(u8) = .empty;
-    defer last_parent.deinit(allocator);
+    var stats = ProjectionStats{
+        .total_entries = realization.entries.items.len,
+        .materialized_entries = 0,
+        .reused_entries = 0,
+        .duration_ns = 0,
+    };
+    if (realization.entries.items.len == 0) return stats;
+
+    var dirs = TreeDirs{
+        .allocator = allocator,
+        .root = path.makePathAndOpenDir(profile_root) catch |err| {
+            return ctx.failFmt(mapDirError(err), profile_root, "failed to open profile root: {s}", .{@errorName(err)});
+        },
+        .create_missing = true,
+    };
+    defer dirs.deinit();
+
+    var parent_dirs: ?TreeDirs = if (parent_state) |parent_gen| .{
+        .allocator = allocator,
+        .root = path.openExistingDir(parent_gen.realization_dir) catch |err| {
+            return ctx.failFmt(mapDirError(err), parent_gen.realization_dir, "failed to open parent generation: {s}", .{@errorName(err)});
+        },
+        .create_missing = false,
+    } else null;
+    defer if (parent_dirs) |*opened| opened.deinit();
 
     for (realization.entries.items) |entry| {
         if (entry.owner_package_index >= packages.len) {
@@ -693,23 +844,22 @@ fn applyRealization(
         };
         defer allocator.free(profile_path);
 
-        const parent = std.fs.path.dirname(profile_path) orelse profile_root;
-        try ensureProfileParent(ctx, parent, &last_parent);
+        const parent_path = std.fs.path.dirname(entry.path) orelse "";
+        const name = std.fs.path.basename(entry.path);
+        const dir = dirs.open(parent_path) catch |err| return switch (err) {
+            error.NotDir, error.SymLinkLoop => ctx.fail(
+                ProfileError.FileSystem,
+                profile_path,
+                "refusing to write below a symlink or file in the profile",
+            ),
+            else => ctx.failFmt(mapDirError(err), profile_path, "failed to open parent directory: {s}", .{@errorName(err)}),
+        };
 
         if (parent_state) |parent_gen| {
-            if (parent_gen.path_lookup.get(entry.path)) |parent_owner_index| {
-                if (parent_owner_index < parent_gen.manifest.packages.items.len) {
-                    const parent_pkg = parent_gen.manifest.packages.items[parent_owner_index];
-                    if (std.mem.eql(u8, parent_pkg.store_path, pkg.store_path)) {
-                        const source_path = std.fs.path.join(allocator, &.{ parent_gen.realization_dir, entry.path }) catch {
-                            return ctx.fail(ProfileError.OutOfMemory, parent_gen.realization_dir, "failed to construct parent realization path");
-                        };
-                        defer allocator.free(source_path);
-
-                        try linkExistingEntry(ctx, source_path, profile_path);
-                        reused_entries += 1;
-                        continue;
-                    }
+            if (parentProvides(parent_gen, entry.path, pkg.store_path)) {
+                if (try reuseParentEntry(ctx, &parent_dirs.?, parent_path, dir, name, profile_path)) {
+                    stats.reused_entries += 1;
+                    continue;
                 }
             }
         }
@@ -731,66 +881,59 @@ fn applyRealization(
         };
         defer allocator.free(store_target);
 
-        try replaceSymlinkAtomically(ctx, profile_path, store_target);
-        materialized_entries += 1;
+        publish.replaceSymlink(ctx, dir, store_target, name, .{ .guarantee = .atomic }) catch |err| {
+            return ctx.failFmt(mapPublicationError(err), profile_path, "failed to replace profile symlink: {s}", .{@errorName(err)});
+        };
+        stats.materialized_entries += 1;
     }
 
-    return .{
-        .total_entries = realization.entries.items.len,
-        .materialized_entries = materialized_entries,
-        .reused_entries = reused_entries,
-        .duration_ns = 0,
+    return stats;
+}
+
+fn mapDirError(err: anyerror) ProfileError {
+    return switch (err) {
+        error.OutOfMemory => ProfileError.OutOfMemory,
+        error.AccessDenied, error.PermissionDenied => ProfileError.PermissionDenied,
+        else => ProfileError.FileSystem,
     };
 }
 
-fn ensureProfileParent(
+/// Whether the parent generation records `entry_path` as coming from the
+/// package at `store_path`.
+fn parentProvides(parent: *const ParentRealizationState, entry_path: []const u8, store_path: []const u8) bool {
+    const owner_index = parent.path_lookup.get(entry_path) orelse return false;
+    if (owner_index >= parent.manifest.packages.items.len) return false;
+    return std.mem.eql(u8, parent.manifest.packages.items[owner_index].store_path, store_path);
+}
+
+/// Hard-link the parent generation's entry into `dir`. Returns false when the
+/// entry's directory is not a real one in the parent, so that the caller
+/// creates the entry instead of linking whatever a symlink leads to.
+fn reuseParentEntry(
     ctx: *Context,
-    parent: []const u8,
-    last_parent: *std.ArrayList(u8),
-) ProfileError!void {
-    if (std.mem.eql(u8, last_parent.items, parent)) return;
-
-    path.ensureDirExists(parent) catch |err| {
-        return ctx.fail(switch (err) {
-            error.AccessDenied => ProfileError.PermissionDenied,
-            else => ProfileError.FileSystem,
-        }, parent, "failed to create parent directory");
-    };
-
-    last_parent.clearRetainingCapacity();
-    last_parent.appendSlice(ctx.allocator, parent) catch {
-        return ctx.fail(ProfileError.OutOfMemory, parent, "failed to cache realized parent directory");
-    };
-}
-
-fn linkExistingEntry(ctx: *Context, source_path: []const u8, dest_path: []const u8) ProfileError!void {
-    std.Io.Dir.deleteFileAbsolute(path.currentIo(), dest_path) catch |err| switch (err) {
-        error.FileNotFound => {},
-        error.AccessDenied => return ctx.fail(ProfileError.PermissionDenied, dest_path, "failed to remove existing destination before reuse"),
-        else => return ctx.fail(ProfileError.FileSystem, dest_path, "failed to remove existing destination before reuse"),
-    };
-
-    std.Io.Dir.cwd().hardLink(source_path, std.Io.Dir.cwd(), dest_path, path.currentIo(), .{}) catch |err| {
-        return ctx.fail(switch (err) {
-            error.FileNotFound => ProfileError.FileSystem,
-            error.AccessDenied, error.PermissionDenied => ProfileError.PermissionDenied,
-            else => ProfileError.FileSystem,
-        }, dest_path, "failed to reuse parent generation entry");
-    };
-}
-
-fn replaceSymlinkAtomically(
-    ctx: *Context,
+    parent_dirs: *TreeDirs,
+    parent_path: []const u8,
+    dir: std.Io.Dir,
+    name: []const u8,
     profile_path: []const u8,
-    store_target: []const u8,
-) ProfileError!void {
-    var parent = publish.openParent(profile_path) catch |err| {
-        return ctx.failFmt(mapPublicationError(err), profile_path, "failed to open symlink parent: {s}", .{@errorName(err)});
+) ProfileError!bool {
+    const io = path.currentIo();
+    const source_dir = parent_dirs.open(parent_path) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => {
+            ctx.debug("creating {s} instead of reusing it: its directory in the parent generation: {s}", .{ profile_path, @errorName(err) });
+            return false;
+        },
+        else => return ctx.failFmt(mapDirError(err), profile_path, "failed to open parent generation directory: {s}", .{@errorName(err)}),
     };
-    defer parent.close();
-    publish.replaceSymlink(ctx, parent.dir, store_target, parent.name, .{ .guarantee = .atomic }) catch |err| {
-        return ctx.failFmt(mapPublicationError(err), profile_path, "failed to replace profile symlink: {s}", .{@errorName(err)});
+
+    dir.deleteFile(io, name) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return ctx.failFmt(mapDirError(err), profile_path, "failed to remove existing destination before reuse: {s}", .{@errorName(err)}),
     };
+    source_dir.hardLink(name, dir, name, io, .{}) catch |err| {
+        return ctx.failFmt(mapDirError(err), profile_path, "failed to reuse parent generation entry: {s}", .{@errorName(err)});
+    };
+    return true;
 }
 
 fn loadParentRealizationState(
@@ -1367,7 +1510,285 @@ fn writeProjectionForTestPackage(allocator: std.mem.Allocator, store_path: []con
     try projection_index.writeFile(allocator, store_path, &projection);
 }
 
+/// A payload entry for `writeTestPackage`: a regular file, or a symlink when
+/// `link` is set.
+const TestEntry = struct {
+    path: []const u8,
+    link: ?[]const u8 = null,
+};
+
+/// Write a package with `entries` and its projection under `store_root`, in
+/// the directory a manifest recording `content_hash` resolves to. The caller
+/// frees the returned entry's `store_path`.
+fn writeTestPackage(
+    allocator: std.mem.Allocator,
+    store_root: []const u8,
+    name: []const u8,
+    content_hash: []const u8,
+    entries: []const TestEntry,
+) !generation.PackageEntry {
+    const store_path = try allocator.print("{s}/{s}-{s}-1.0", .{ store_root, content_hash, name });
+    errdefer allocator.free(store_path);
+    for (entries) |entry| {
+        const entry_path = try std.fs.path.join(allocator, &.{ store_path, entry.path });
+        defer allocator.free(entry_path);
+        try path.ensureParent(entry_path);
+        if (entry.link) |target| {
+            var parent = try publish.openParent(entry_path);
+            defer parent.close();
+            try parent.dir.symLink(path.currentIo(), target, parent.name, .{});
+        } else {
+            var file = try std.Io.Dir.createFileAbsolute(path.currentIo(), entry_path, .{});
+            defer file.close(path.currentIo());
+            try file.writeStreamingAll(path.currentIo(), name);
+        }
+    }
+    try writeProjectionForTestPackage(allocator, store_path);
+
+    var package = testPackageEntry(name, store_path);
+    package.content_hash = content_hash;
+    return package;
+}
+
+/// Check that a package's payload still has exactly the paths its projection
+/// was derived from.
+fn expectPayloadUnchanged(allocator: std.mem.Allocator, package: generation.PackageEntry) !void {
+    var recorded = try projection_index.readFile(allocator, package.store_path);
+    defer recorded.deinit();
+    try projection_index.validateAgainstPayload(allocator, package.store_path, &recorded);
+}
+
 // Tests
+
+test "buildProfile reports a path one package needs as another's directory" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const allocator = test_env.ctx.allocator;
+    // Outside `<root>/mere/store` a link target stays a physical path, so the
+    // projected links resolve into this test's own store.
+    const store_root = try std.fs.path.join(allocator, &.{ test_env.path, "store" });
+    defer allocator.free(store_root);
+
+    const cases = [_]struct {
+        // The first package in name order is materialized first on a tie, so
+        // try the owner of the clashing path on both sides.
+        owner: []const u8,
+        nested: []const u8,
+        link: ?[]const u8,
+    }{
+        .{ .owner = "aaa", .nested = "bbb", .link = "lib" },
+        .{ .owner = "bbb", .nested = "aaa", .link = "lib" },
+        .{ .owner = "aaa", .nested = "bbb", .link = "missing" },
+        .{ .owner = "aaa", .nested = "bbb", .link = null },
+        .{ .owner = "bbb", .nested = "aaa", .link = null },
+    };
+    for (cases, 0..) |case, i| {
+        const case_store = try allocator.print("{s}/{d}", .{ store_root, i });
+        defer allocator.free(case_store);
+        // `usr/lib64-x` sorts between `usr/lib64` and `usr/lib64/libb.so`.
+        const owner = try writeTestPackage(allocator, case_store, case.owner, test_content_hash, &.{
+            .{ .path = "usr/lib/liba.so" },
+            .{ .path = "usr/lib64", .link = case.link },
+            .{ .path = "usr/lib64-x" },
+        });
+        defer allocator.free(owner.store_path);
+        const nested = try writeTestPackage(allocator, case_store, case.nested, test_content_hash_b, &.{
+            .{ .path = "usr/lib64/libb.so" },
+            .{ .path = "usr/lib64/libc.so" },
+        });
+        defer allocator.free(nested.store_path);
+
+        const profile_root = try allocator.print("{s}/profiles/{d}", .{ test_env.path, i });
+        defer allocator.free(profile_root);
+        try path.ensureDirExists(profile_root);
+
+        var result = try buildProfile(allocator, &test_env.ctx, profile_root, case_store, &.{ owner, nested });
+        defer result.deinit();
+        // One conflict for the pair, however many paths are below the clash.
+        try std.testing.expectEqual(@as(usize, 1), result.conflicts.conflictCount());
+        const message = try result.conflicts.formatAllConflicts(allocator);
+        defer allocator.free(message);
+        for ([_][]const u8{ "'aaa'", "'bbb'", "'usr/lib64'", "'usr/lib64/libb.so'" }) |expected| {
+            try std.testing.expect(std.mem.indexOf(u8, message, expected) != null);
+        }
+
+        const profile_usr = try std.fs.path.join(allocator, &.{ profile_root, "usr" });
+        defer allocator.free(profile_usr);
+        try std.testing.expect(!path.fileExists(profile_usr));
+        try expectPayloadUnchanged(allocator, owner);
+        try expectPayloadUnchanged(allocator, nested);
+    }
+}
+
+test "createGeneration reports a nested path clash with a package kept from the parent" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const allocator = test_env.ctx.allocator;
+    const store_root = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store" });
+    defer allocator.free(store_root);
+
+    const owner = try writeTestPackage(allocator, store_root, "aaa", test_content_hash, &.{
+        .{ .path = "usr/lib/liba.so" },
+        .{ .path = "usr/lib64", .link = "lib" },
+    });
+    defer allocator.free(owner.store_path);
+    const nested = try writeTestPackage(allocator, store_root, "bbb", test_content_hash_b, &.{
+        .{ .path = "usr/lib64/libb.so" },
+    });
+    defer allocator.free(nested.store_path);
+
+    for ([_]generation.PackageEntry{ owner, nested }, [_][]const u8{ "owner", "nested" }) |kept, profile_name| {
+        const profile_dir = try std.fs.path.join(allocator, &.{ test_env.path, "profiles", profile_name });
+        defer allocator.free(profile_dir);
+        try path.ensureDirExists(profile_dir);
+
+        const parent = try createGeneration(&test_env.ctx, profile_dir, store_root, &.{kept}, null);
+        // Without its projection the kept package can only be planned from
+        // the parent, so this proves the parent-based planner ran.
+        const projection_path = try std.fs.path.join(allocator, &.{ kept.store_path, package_manifest.PROJECTION_FILENAME });
+        defer allocator.free(projection_path);
+        try std.Io.Dir.deleteFileAbsolute(path.currentIo(), projection_path);
+        defer writeProjectionForTestPackage(allocator, kept.store_path) catch |err|
+            std.debug.panic("restoring a test projection: {s}", .{@errorName(err)});
+
+        try std.testing.expectError(
+            ProfileError.PathConflict,
+            createGeneration(&test_env.ctx, profile_dir, store_root, &.{ owner, nested }, parent),
+        );
+        try errors.expectExplained(&test_env.ctx, ProfileError.PathConflict, .{});
+        test_env.ctx.resetDiagnostics();
+        const refused = try generation.getGenerationPath(allocator, profile_dir, parent + 1);
+        defer allocator.free(refused);
+        try std.testing.expect(!path.fileExists(refused));
+    }
+}
+
+test "applying a realization never writes through a link below the profile root" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const allocator = test_env.ctx.allocator;
+    const store_root = try std.fs.path.join(allocator, &.{ test_env.path, "store" });
+    defer allocator.free(store_root);
+
+    const owner = try writeTestPackage(allocator, store_root, "aaa", test_content_hash, &.{
+        .{ .path = "usr/lib/libx.so" },
+        .{ .path = "usr/lib64", .link = "lib" },
+    });
+    defer allocator.free(owner.store_path);
+    const nested = try writeTestPackage(allocator, store_root, "bbb", test_content_hash_b, &.{
+        .{ .path = "usr/lib64/libx.so" },
+    });
+    defer allocator.free(nested.store_path);
+    const packages = [_]generation.PackageEntry{ owner, nested };
+
+    // A plan the planner would refuse: the first entry makes the second's
+    // parent a link into the store.
+    {
+        var plan = generation.RealizationData.init(allocator);
+        defer plan.deinit();
+        try plan.addEntry("usr/lib64", 0);
+        try plan.addEntry("usr/lib64/libx.so", 1);
+        const profile_root = try std.fs.path.join(allocator, &.{ test_env.path, "profiles", "plan" });
+        defer allocator.free(profile_root);
+        try path.ensureDirExists(profile_root);
+
+        try std.testing.expectError(
+            ProfileError.FileSystem,
+            applyRealization(allocator, &test_env.ctx, profile_root, &packages, &plan, null),
+        );
+        try errors.expectExplained(&test_env.ctx, ProfileError.FileSystem, .{});
+        test_env.ctx.resetDiagnostics();
+
+        // The write would have replaced the library itself with a link.
+        const library = try std.fs.path.join(allocator, &.{ owner.store_path, "usr", "lib", "libx.so" });
+        defer allocator.free(library);
+        const stat = try std.Io.Dir.cwd().statFile(path.currentIo(), library, .{ .follow_symlinks = false });
+        try std.testing.expectEqual(std.Io.File.Kind.file, stat.kind);
+    }
+
+    // A link already in the profile root, leading outside it.
+    {
+        const outside = try std.fs.path.join(allocator, &.{ test_env.path, "outside" });
+        defer allocator.free(outside);
+        try path.ensureDirExists(outside);
+        const profile_root = try std.fs.path.join(allocator, &.{ test_env.path, "profiles", "link" });
+        defer allocator.free(profile_root);
+        try path.ensureDirExists(profile_root);
+        var root_dir = try path.openExistingDir(profile_root);
+        defer root_dir.close(path.currentIo());
+        try root_dir.symLink(path.currentIo(), outside, "usr", .{});
+
+        var plan = generation.RealizationData.init(allocator);
+        defer plan.deinit();
+        try plan.addEntry("usr/lib64/libx.so", 1);
+        try std.testing.expectError(
+            ProfileError.FileSystem,
+            applyRealization(allocator, &test_env.ctx, profile_root, &packages, &plan, null),
+        );
+        try errors.expectExplained(&test_env.ctx, ProfileError.FileSystem, .{});
+
+        const escaped = try std.fs.path.join(allocator, &.{ outside, "lib64" });
+        defer allocator.free(escaped);
+        try std.testing.expect(!path.fileExists(escaped));
+    }
+}
+
+test "createGeneration does not reuse entries through a link in the parent" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const allocator = test_env.ctx.allocator;
+    const io = path.currentIo();
+    const store_root = try std.fs.path.join(allocator, &.{ test_env.path, "mere", "store" });
+    defer allocator.free(store_root);
+    const package = try writeTestPackage(allocator, store_root, "aaa", test_content_hash, &.{
+        .{ .path = "bin/tool" },
+    });
+    defer allocator.free(package.store_path);
+    const profile_dir = try std.fs.path.join(allocator, &.{ test_env.path, "profiles", "dev" });
+    defer allocator.free(profile_dir);
+    try path.ensureDirExists(profile_dir);
+    const parent = try createGeneration(&test_env.ctx, profile_dir, store_root, &.{package}, null);
+
+    // Replace the parent's directory with a link to one holding another file.
+    const outside = try std.fs.path.join(allocator, &.{ test_env.path, "outside" });
+    defer allocator.free(outside);
+    try path.ensureDirExists(outside);
+    var outside_dir = try path.openExistingDir(outside);
+    defer outside_dir.close(io);
+    var other = try outside_dir.createFile(io, "tool", .{});
+    other.close(io);
+    const parent_path = try generation.getGenerationPath(allocator, profile_dir, parent);
+    defer allocator.free(parent_path);
+    var parent_dir = try path.openExistingDir(parent_path);
+    defer parent_dir.close(io);
+    try parent_dir.deleteTree(io, "bin");
+    try parent_dir.symLink(io, outside, "bin", .{});
+
+    const child = try createGeneration(&test_env.ctx, profile_dir, store_root, &.{package}, parent);
+    const child_path = try generation.getGenerationPath(allocator, profile_dir, child);
+    defer allocator.free(child_path);
+    const child_tool = try std.fs.path.join(allocator, &.{ child_path, "bin", "tool" });
+    defer allocator.free(child_tool);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try std.Io.Dir.readLinkAbsolute(io, child_tool, &buf);
+    try std.testing.expectEqualStrings("/mere/store/" ++ test_content_hash ++ "-aaa-1.0/bin/tool", buf[0..len]);
+}
 
 // Spec #19: Profile build creates symlink tree projection from store paths
 test "buildProfile creates symlinks for package files" {
