@@ -125,9 +125,6 @@ fn handleShell(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!type
 
     // Error boundary: catch all errors and map them to user-friendly messages at CLI boundary
     namespace.enterEnv(ctx, .shell, opts) catch |err| {
-        var owned_details: ?[]u8 = null;
-        defer if (owned_details) |details| ctx.allocator.free(details);
-
         // Get specific error details for namespace errors
         const details: []const u8 = switch (err) {
             namespace.EnvError.UserNamespacesDisabled => "enable with: sysctl -w kernel.unprivileged_userns_clone=1",
@@ -136,13 +133,7 @@ fn handleShell(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!type
             namespace.EnvError.SyntheticRootSetupError => "failed to build synthetic root for the selected profile",
             namespace.EnvError.DeviceSetupError => "failed to set up /dev inside the namespace",
             namespace.EnvError.EtcSetupError => "failed to generate the namespace /etc overlay",
-            namespace.EnvError.WorkingDirectoryUnavailable => blk: {
-                owned_details = ctx.allocator.print(
-                    "requested working directory is not available inside the namespace: {s}",
-                    .{invocation_cwd},
-                ) catch null;
-                break :blk owned_details orelse "requested working directory is not available inside the namespace";
-            },
+            namespace.EnvError.WorkingDirectoryUnavailable => "requested working directory is not available inside the namespace",
             namespace.EnvError.MountRestricted => "bind mounts are restricted in this environment; sandbox or kernel policy is blocking mount(2)",
             namespace.EnvError.MountSourceMissing => "bind mount source path is missing",
             namespace.EnvError.MountBindError => "bind mount syscall failed after validating the source path",
@@ -159,7 +150,11 @@ fn handleShell(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!type
         // Namespace setup reports the failing operation, path and cause through
         // the context. Keep that, and use the static text only as a fallback.
         if (ctx.getDiagnosticContext().details == null) {
-            ctx.withDiagnosticContext(diag_ctx.withDetails(details));
+            if (err == namespace.EnvError.WorkingDirectoryUnavailable) {
+                ctx.setDiagnosticContextFmt(profile_root, "{s}: {s}", .{ details, invocation_cwd });
+            } else {
+                ctx.withDiagnosticContext(diag_ctx.withDetails(details));
+            }
         }
 
         return try command.errorResult(ctx, err, null);

@@ -60,7 +60,7 @@ pub fn handleUpgrade(ctx: *mere.Context, args: *const types.ParsedArgs) MereErro
     const package_names = args.positional;
     const profile_name = args.getString("profile") orelse "system";
     const verify_store = args.getBool("verify-store");
-    const sync_policy = sync_options.repositorySyncPolicy(args) catch return MereError.InvalidInput;
+    const sync_policy = try sync_options.repositorySyncPolicy(ctx, args);
     const dry_run = args.getBool("dry-run");
 
     ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(

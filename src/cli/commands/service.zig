@@ -161,11 +161,15 @@ fn handleLogs(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!types
     const stdout = std.Io.File.stdout();
     var buf: [4096]u8 = undefined;
     var writer = stdout.writer(sio, &buf);
-    // Like every result line, a log that cannot reach stdout (a closed pipe)
-    // does not fail the command.
-    ctx.ignore(writer.interface.writeAll(output), "writing the service log to stdout");
-    ctx.ignore(writer.interface.flush(), "writing the service log to stdout");
+    return writeLog(&writer.interface, output);
+}
 
+/// Write a service's log as it is. The log is the command's result, so one
+/// that cannot be written fails the command.
+pub fn writeLog(out: *std.Io.Writer, log: []const u8) types.CommandResult {
+    const unwritten: types.CommandResult = .{ .success = false, .exit_code = 1, .message = "cannot write to stdout" };
+    out.writeAll(log) catch return unwritten;
+    out.flush() catch return unwritten;
     return .{ .success = true };
 }
 

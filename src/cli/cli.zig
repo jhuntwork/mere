@@ -22,8 +22,8 @@ pub const CLI = struct {
     registry: command.CommandRegistry,
     arg_parser: parser.ArgumentParser,
     help_formatter: help.HelpFormatter,
-    /// Where requested help is written. Null means stdout; tests point it at
-    /// a buffer to check what a command printed there.
+    /// Where requested help and the version are written. Null means stdout;
+    /// tests point it at a buffer to check what a command printed there.
     help_out: ?*std.Io.Writer = null,
     /// Where results that do not go through the emitter are written: `--json`
     /// documents and the `describe` document. Null means stdout; `main`
@@ -76,14 +76,23 @@ pub const CLI = struct {
     }
 
     /// Execute the CLI with given arguments. Under `--json`, stdout gets
-    /// exactly one document, whatever happens.
+    /// exactly one document, whatever happens. A command whose result cannot
+    /// be written to stdout fails, even if its work succeeded.
     pub fn execute(self: *CLI, args: []const []const u8, ctx: *mere.Context) u8 {
         self.json = .{ .enabled = wantsJson(args) };
         var stdout_buffer: [4096]u8 = undefined;
         var stdout_writer = std.Io.File.stdout().writer(path.currentIo(), &stdout_buffer);
         self.out = self.result_out orelse &stdout_writer.interface;
-        defer ctx.ignore(self.out.flush(), "flushing stdout at exit; a document that could not be written was reported when it was");
 
+        const exit_code = self.runToDocument(args, ctx);
+        const flushed = self.out.flush();
+        if (exit_code == 0) flushed catch return writeFailed(ctx);
+        ctx.ignore(flushed, "flushing stdout after a failure, which has been reported");
+        return exit_code;
+    }
+
+    /// `run`, with a document for a `--json` invocation that wrote none.
+    fn runToDocument(self: *CLI, args: []const []const u8, ctx: *mere.Context) u8 {
         const exit_code = self.run(args, ctx);
         if (!self.json.enabled or self.json.written) return exit_code;
 
@@ -177,14 +186,14 @@ pub const CLI = struct {
         if (self.helpWord(args)) |word| switch (word) {
             // `mere help` alone is the list of commands; under --json the
             // `help` command lists the topics.
-            .alone => if (!self.json.enabled) return self.showHelpFor(&.{}),
+            .alone => if (!self.json.enabled) return self.showHelpFor(ctx, &.{}),
             .command => |command_path| {
                 var owned = command_path;
                 defer owned.deinit(self.allocator);
                 if (self.json.enabled) return self.refuseJson(ctx, null, "a command's help");
                 // A mistyped subcommand, such as `mere help store verfy`.
                 if (self.registry.findCommand(owned.items) == null) return self.reportUnknownCommand(ctx, owned.items);
-                return self.showHelpFor(owned.items);
+                return self.showHelpFor(ctx, owned.items);
             },
             .unknown => |name| {
                 const closest = self.closestHelpName(name);
@@ -202,12 +211,12 @@ pub const CLI = struct {
 
             // Check for version request before parsing
             if (self.isVersionRequest(args)) {
-                return self.handleVersionRequest();
+                return self.handleVersionRequest(ctx);
             }
 
             // First, check for help requests before parsing
             if (self.isHelpRequest(args)) {
-                return self.handleHelpRequest(args);
+                return self.handleHelpRequest(ctx, args);
             }
         }
 
@@ -486,7 +495,10 @@ pub const CLI = struct {
             .missing_subcommand => {
                 if (self.json.enabled) return self.usageError(ctx, args.command_path, null, "missing subcommand", .{});
                 // Show the group's help, as a usage error.
-                self.showCommandHelp(cmd, args.command_path) catch {};
+                self.showCommandHelp(cmd, args.command_path) catch |err| {
+                    _ = helpFailed(ctx, err);
+                    return self.usageError(ctx, args.command_path, null, "missing subcommand", .{});
+                };
                 return 2;
             },
             .json_unsupported => {
@@ -845,7 +857,7 @@ pub const CLI = struct {
             .unknown_flag => {
                 var suggestion_buf: [72]u8 = undefined;
                 const suggestion = if (problem.long) |long|
-                    self.suggestFlag(&suggestion_buf, long[2..], command_path)
+                    self.suggestFlag(ctx, &suggestion_buf, long[2..], command_path)
                 else
                     null;
                 return self.usageError(ctx, command_path, suggestion, "unknown option '{s}'", .{token});
@@ -860,16 +872,11 @@ pub const CLI = struct {
     /// Report a global option that failed before any command was identified.
     fn reportPrescanError(self: *CLI, ctx: *mere.Context, err: MereError, args: []const []const u8) u8 {
         if (findUnknownGlobalFlag(args, self.global_flags)) |flag| {
-            var names = std.ArrayList([]const u8).empty;
-            defer names.deinit(self.allocator);
             var suggestion_buf: [72]u8 = undefined;
             var suggestion: ?[]const u8 = null;
             if (std.mem.startsWith(u8, flag, "--")) {
                 const name_end = std.mem.indexOfScalar(u8, flag, '=') orelse flag.len;
-                for (self.global_flags) |global| names.append(self.allocator, global.name) catch break;
-                if (suggest.closest(flag[2..name_end], names.items)) |name| {
-                    suggestion = std.mem.print(&suggestion_buf, "--{s}", .{name}) catch null;
-                }
+                suggestion = self.suggestFlag(ctx, &suggestion_buf, flag[2..name_end], &.{});
             }
             return self.usageError(ctx, &.{}, suggestion, "unknown option '{s}'", .{flag});
         }
@@ -882,15 +889,21 @@ pub const CLI = struct {
 
     /// The closest long flag `command_path` accepts, including global flags,
     /// written as "--name" into `buf`.
-    fn suggestFlag(self: *CLI, buf: []u8, name: []const u8, command_path: []const []const u8) ?[]const u8 {
+    fn suggestFlag(self: *CLI, ctx: *mere.Context, buf: []u8, name: []const u8, command_path: []const []const u8) ?[]const u8 {
+        const closest = self.closestFlag(buf, name, command_path);
+        ctx.ignore(closest, "suggesting an option for a mistyped one, which then has no suggestion");
+        return if (closest) |found| found else |_| null;
+    }
+
+    fn closestFlag(self: *CLI, buf: []u8, name: []const u8, command_path: []const []const u8) !?[]const u8 {
         var names = std.ArrayList([]const u8).empty;
         defer names.deinit(self.allocator);
         if (self.registry.findCommand(command_path)) |cmd| {
-            for (cmd.meta.flags) |flag| names.append(self.allocator, flag.name) catch return null;
+            for (cmd.meta.flags) |flag| try names.append(self.allocator, flag.name);
         }
-        for (self.global_flags) |flag| names.append(self.allocator, flag.name) catch return null;
+        for (self.global_flags) |flag| try names.append(self.allocator, flag.name);
         const closest = suggest.closest(name, names.items) orelse return null;
-        return std.mem.print(buf, "--{s}", .{closest}) catch null;
+        return try std.mem.print(buf, "--{s}", .{closest});
     }
 
     fn typedFlag(buf: []u8, problem: parser.UsageProblem) []const u8 {
@@ -920,7 +933,8 @@ pub const CLI = struct {
         return 0;
     }
 
-    fn writeFailed(ctx: *mere.Context) u8 {
+    /// Report output that could not be written, and return the exit status.
+    pub fn writeFailed(ctx: *mere.Context) u8 {
         emit.logFmtSeverity(ctx, null, .err, "error: cannot write to stdout", .{});
         return 1;
     }
@@ -1012,33 +1026,41 @@ pub const CLI = struct {
     }
 
     /// Handle version requests
-    fn handleVersionRequest(self: *CLI) u8 {
-        _ = self;
-
-        var version_buffer: [256]u8 = undefined;
-        const version_str = std.mem.print(&version_buffer, "mere {s}\n", .{command.build_zon.version}) catch return 1;
-
+    fn handleVersionRequest(self: *CLI, ctx: *mere.Context) u8 {
         var stdout_buffer: [1024]u8 = undefined;
         var stdout_writer = std.Io.File.stdout().writer(path.currentIo(), &stdout_buffer);
-        stdout_writer.interface.writeAll(version_str) catch return 1;
-        stdout_writer.interface.flush() catch return 1;
+        const stdout = self.help_out orelse &stdout_writer.interface;
+        stdout.print("mere {s}\n", .{command.build_zon.version}) catch return writeFailed(ctx);
+        stdout.flush() catch return writeFailed(ctx);
         return 0;
     }
 
     /// Handle help requests by determining the correct context
-    fn handleHelpRequest(self: *CLI, args: []const []const u8) u8 {
-        var command_path = self.inferHelpCommandPath(args) catch return self.showHelpFor(&.{});
+    fn handleHelpRequest(self: *CLI, ctx: *mere.Context, args: []const []const u8) u8 {
+        var command_path = self.inferHelpCommandPath(args) catch return self.showHelpFor(ctx, &.{});
         defer command_path.deinit(self.allocator);
-        return self.showHelpFor(command_path.items);
+        return self.showHelpFor(ctx, command_path.items);
     }
 
     /// Show the help of the command `command_path` names, or the root help
-    /// when it names none. Help that was asked for exits 0.
-    fn showHelpFor(self: *CLI, command_path: []const []const u8) u8 {
+    /// when it names none. Help that was asked for exits 0, unless it could
+    /// not be shown.
+    fn showHelpFor(self: *CLI, ctx: *mere.Context, command_path: []const []const u8) u8 {
         const cmd = if (command_path.len == 0) null else self.registry.findCommand(command_path);
         const shown = if (cmd) |found| self.showCommandHelp(found, command_path) else self.showRootHelp();
-        shown catch {};
+        shown catch |err| return helpFailed(ctx, err);
         return 0;
+    }
+
+    /// Report help that could not be shown, and return the exit status.
+    fn helpFailed(ctx: *mere.Context, err: error{ OutOfMemory, WriteFailed }) u8 {
+        switch (err) {
+            error.OutOfMemory => {
+                emitFormattedCliError(ctx, null, MereError.OutOfMemory, null);
+                return command.exitCodeForError(MereError.OutOfMemory);
+            },
+            error.WriteFailed => return writeFailed(ctx),
+        }
     }
 
     /// The top-level command or help topic closest to `name`, if one is close.
@@ -1209,9 +1231,9 @@ pub const CLI = struct {
             const arg = args[i];
             if (std.mem.eql(u8, arg, "--")) break;
             if (!seen_command_token and std.mem.startsWith(u8, arg, "-")) {
-                if (findGlobalFlag(global_flags, arg) != null) {
-                    // Known bool or exact short flag — skip (value-taking flags
-                    // consume the next arg, but this function only checks names).
+                if (findGlobalFlag(global_flags, arg)) |flag| {
+                    // The next argument is this flag's value, not a command.
+                    if (flag.flag_type != .bool) i += 1;
                     continue;
                 }
                 // Check --flag=value form

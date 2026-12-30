@@ -115,11 +115,13 @@ pub fn main(init: std.process.Init) !void {
         };
     }
 
-    const config_color = mere.config.loadSystemColorSetting(&ctx) catch null;
+    const config_color = mere.config.loadSystemColorSetting(&ctx);
+    // A command that needs the config reads it again and reports it then.
+    ctx.resetDiagnostics();
     // stdout carries only the command's result; headers, progress, logs,
     // warnings and errors go to stderr. Each stream is colored only when it
     // is a terminal.
-    const color_allowed = (config_color orelse true) and !no_color and !global_options.no_color;
+    const color_allowed = (if (config_color) |color| color orelse true else |_| true) and !no_color and !global_options.no_color;
     var ui_emitter = mere.ui.ProgressEmitter.init(allocator, &stderr_writer, &stderr_writer, .{
         .tty = stderr_tty,
         .use_color = stderr_tty and color_allowed,
@@ -132,6 +134,8 @@ pub fn main(init: std.process.Init) !void {
     var discarding: std.Io.Writer.Discarding = .init(&discard_buf);
     if (cli.CLI.wantsJson(args)) ui_emitter.setResultWriter(&discarding.writer, false);
     ctx.setEmitter(&ui_emitter.emitter);
+    ctx.verbose = global_options.verbose;
+    ctx.ignore(config_color, "reading the color setting, which then has its default");
     cli_system.result_out = &stdout_writer.interface;
     cli_system.result_tty = stdout_tty;
 
@@ -156,9 +160,12 @@ pub fn main(init: std.process.Init) !void {
     describe.setSurface("mere", &global_flags, &root_command);
 
     // Execute the CLI
-    const exit_code = cli_system.execute(args, &ctx);
-    _ = stdout_writer.interface.flush() catch {};
-    _ = stderr_writer.interface.flush() catch {};
+    var exit_code = cli_system.execute(args, &ctx);
+    // `execute` reports a last flush that failed. An earlier write can fail
+    // inside the emitter, which has nowhere to return it and may leave
+    // nothing to flush, so ask the writer too.
+    if (exit_code == 0 and stdout_writer.err != null) exit_code = cli.CLI.writeFailed(&ctx);
+    ctx.ignore(stderr_writer.interface.flush(), "flushing stderr at exit, where nothing is left to report it on");
     std.process.exit(exit_code);
 }
 
