@@ -206,7 +206,7 @@ If dir (0x11):
 **Metadata location**:
 - `.mere/manifest.v1` through `.mere/manifest.v5` and their signatures are excluded from the content hash (see spec #4) because the selected manifest contains the hash it describes and its signature authenticates that manifest
 - `.mere/meta.kdl` is canonical package intent metadata and **is included in the content hash**
-- `.mere/projection.v1` is a derived index and **is excluded from the content hash**; it is regenerated and validated from the package contents and metadata
+- `.mere/projection.v1` is a derived index and **is excluded from the content hash**; it is generated when the package is built. A matching content hash says nothing about it, so whatever admits an object to the store or a repository MUST check that it lists exactly the payload's paths. For an object already in the store, whose payload has just been verified, a wrong index is replaced with one derived from the payload
 - The `content_hash` field in the manifest and the hash in the store path are **identical** (same 32 bytes, displayed as 64 hex chars in path)
 
 #### 1.1 Content Identity Invariants
@@ -326,6 +326,7 @@ For unprivileged `mere install` or `mere dev build`:
    - Enforce symlink boundary rules (no escapes outside package root)
    - Read and validate canonical `.mere/meta.kdl`
    - Compute content hash from the realized payload and `.mere/meta.kdl`
+   - Check `.mere/projection.v1` against the payload's paths
 
 4. **Write manifest files to temp dir's `.mere/` subdirectory**:
    - Create `.mere/` directory in temp dir
@@ -357,7 +358,7 @@ If `/mere/store/<hash>-<name>-<version>/` already exists and `reinstall` is fals
 - A package with changed metadata produces a different `content_hash` and therefore a different immutable store path
 - The existing object is never overwritten or augmented with metadata from a later package revision
 - **Unprivileged**: MUST establish and verify the object's recursive read-only state before returning it for profile use. If the caller owns the object, Mere may repair interrupted finalization; an already read-only object requires no permission change. If finalization cannot succeed, reject the object. No additional content verification is required because the user is only affecting their own profile.
-- **Privileged**: MUST harden the existing store object before referencing it in a system profile. An unprivileged user may have admitted this object previously; the privileged fast-path ensures it is root-owned, read-only, has valid symlink boundaries, has verified content hash, and has filesystem immutable flags set before any system generation uses it. If the object is already hardened (root-owned with immutable flags set), verification and hardening are skipped — the object was verified when first admitted.
+- **Privileged**: MUST harden the existing store object before referencing it in a system profile. An unprivileged user may have admitted this object previously; the privileged fast-path ensures it is root-owned, read-only, has valid symlink boundaries, has verified content hash and projection index, and has filesystem immutable flags set before any system generation uses it. If the object is already hardened (root-owned with immutable flags set), verification and hardening are skipped — the object was verified when first admitted.
 
 This keeps installs fast for already-admitted complete identities while enforcing the trust boundary for system profiles.
 
