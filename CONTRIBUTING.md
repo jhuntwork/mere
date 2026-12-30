@@ -29,6 +29,7 @@ path from the failing call to the CLI may discard it.
   the error tag already does.
 - Do not discard an error with `catch {}`, `catch null`, `catch return;`,
   `catch continue` or `catch break`, or replace it with `catch return error.X`.
+  Braces around the one statement make no difference.
   When dropping one is correct, use `ctx.ignore(result, "why")`; when changing
   it is, `return ctx.remap(err, error.X)`, which keeps the lower record.
   `zig build test` counts the old patterns per file and fails if a file gains

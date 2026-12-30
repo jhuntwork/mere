@@ -1567,12 +1567,12 @@ pub fn withRequirements(
     var resolved_requirements = std.StringHashMap([]const u8).init(allocator);
     defer deinitResolvedRequirements(&resolved_requirements, allocator);
 
-    var pins = pin.list(allocator, gc_roots_dir) catch |err| {
+    var pins = pin.list(ctx, gc_roots_dir) catch |err| {
         return switch (err) {
             error.OutOfMemory => ResolverError.OutOfMemory,
-            error.PermissionDenied => ctx.fail(ResolverError.PermissionDenied, gc_roots_dir, "permission denied while listing pins"),
-            error.InvalidInput, error.InvalidStorePath => ctx.fail(ResolverError.InvalidInput, gc_roots_dir, "invalid pin metadata"),
-            else => ctx.fail(ResolverError.FileSystem, gc_roots_dir, "failed to list pins"),
+            error.PermissionDenied => ctx.remapOrFail(err, ResolverError.PermissionDenied, gc_roots_dir, "permission denied while listing pins"),
+            error.InvalidInput, error.InvalidStorePath => ctx.remapOrFail(err, ResolverError.InvalidInput, gc_roots_dir, "invalid pin metadata"),
+            else => ctx.remapOrFail(err, ResolverError.FileSystem, gc_roots_dir, "failed to list pins"),
         };
     };
     defer pins.deinit();

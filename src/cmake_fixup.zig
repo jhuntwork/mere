@@ -23,6 +23,7 @@
 const std = @import("std");
 const path_mod = @import("path.zig");
 const errors = @import("errors.zig");
+const Context = @import("mere.zig").Context;
 
 const Std = errors.StandardErrors;
 pub const CmakeFixupError = Std.OutOfMemory || Std.FileSystem;
@@ -31,20 +32,24 @@ pub const FixupResult = struct {
     files_fixed: usize = 0,
 };
 
+fn failure(ctx: *Context, err: anyerror, subject: []const u8, comptime doing: []const u8) CmakeFixupError {
+    if (err == error.OutOfMemory) return CmakeFixupError.OutOfMemory;
+    return ctx.failFmt(CmakeFixupError.FileSystem, subject, "failed to " ++ doing ++ " ({s})", .{@errorName(err)});
+}
+
 /// Scan a staging directory for cmake files and fix store path resolution.
-pub fn fixupStagingDir(allocator: std.mem.Allocator, staging_dir: []const u8) CmakeFixupError!FixupResult {
+pub fn fixupStagingDir(ctx: *Context, staging_dir: []const u8) CmakeFixupError!FixupResult {
+    const allocator = ctx.allocator;
     const cmake_dir = std.fs.path.join(allocator, &.{ staging_dir, "usr", "lib", "cmake" }) catch {
         return CmakeFixupError.OutOfMemory;
     };
     defer allocator.free(cmake_dir);
 
     const io = path_mod.currentIo();
-    std.Io.Dir.accessAbsolute(io, cmake_dir, .{}) catch {
-        return .{};
-    };
-
-    var dir = std.Io.Dir.openDirAbsolute(io, cmake_dir, .{ .iterate = true }) catch {
-        return CmakeFixupError.FileSystem;
+    var dir = std.Io.Dir.openDirAbsolute(io, cmake_dir, .{ .iterate = true }) catch |err| switch (err) {
+        // NotDir: the package has a file at usr/lib or at usr/lib/cmake.
+        error.FileNotFound, error.NotDir => return .{},
+        else => return failure(ctx, err, cmake_dir, "open the cmake directory"),
     };
     defer dir.close(io);
 
@@ -55,9 +60,7 @@ pub fn fixupStagingDir(allocator: std.mem.Allocator, staging_dir: []const u8) Cm
     };
     defer walker.deinit();
 
-    while (walker.next(io) catch {
-        return CmakeFixupError.FileSystem;
-    }) |entry| {
+    while (walker.next(io) catch |err| return failure(ctx, err, cmake_dir, "list the cmake directory")) |entry| {
         if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.path, ".cmake")) continue;
 
@@ -66,10 +69,7 @@ pub fn fixupStagingDir(allocator: std.mem.Allocator, staging_dir: []const u8) Cm
         };
         defer allocator.free(full_path);
 
-        const fixed = fixupFile(allocator, full_path) catch |err| switch (err) {
-            CmakeFixupError.OutOfMemory => return CmakeFixupError.OutOfMemory,
-            CmakeFixupError.FileSystem => return CmakeFixupError.FileSystem,
-        };
+        const fixed = try fixupFile(ctx, full_path);
         if (fixed) result.files_fixed += 1;
     }
 
@@ -77,10 +77,9 @@ pub fn fixupStagingDir(allocator: std.mem.Allocator, staging_dir: []const u8) Cm
 }
 
 /// Fix a single cmake file. Returns true if the file was modified.
-pub fn fixupFile(allocator: std.mem.Allocator, file_path: []const u8) CmakeFixupError!bool {
-    const content = readFile(allocator, file_path) catch {
-        return CmakeFixupError.FileSystem;
-    };
+pub fn fixupFile(ctx: *Context, file_path: []const u8) CmakeFixupError!bool {
+    const allocator = ctx.allocator;
+    const content = readFile(allocator, file_path) catch |err| return failure(ctx, err, file_path, "read the cmake file");
     defer allocator.free(content);
 
     // Only process files that use REALPATH — others don't need fixing.
@@ -144,9 +143,7 @@ pub fn fixupFile(allocator: std.mem.Allocator, file_path: []const u8) CmakeFixup
         }
     }
 
-    writeFile(file_path, output.items) catch {
-        return CmakeFixupError.FileSystem;
-    };
+    writeFile(file_path, output.items) catch |err| return failure(ctx, err, file_path, "write the cmake file");
     return true;
 }
 
@@ -298,7 +295,7 @@ test "fixupFile rewrites _IMPORT_PREFIX block" {
         try f.writeStreamingAll(path_mod.currentIo(), input);
     }
 
-    const fixed = try fixupFile(std.testing.allocator, cmake_file);
+    const fixed = try fixupFile(&test_env.ctx, cmake_file);
     try std.testing.expect(fixed);
 
     const result = try readFile(std.testing.allocator, cmake_file);
@@ -343,7 +340,7 @@ test "fixupFile rewrites INSTALL_PREFIX block" {
         try f.writeStreamingAll(path_mod.currentIo(), input);
     }
 
-    const fixed = try fixupFile(std.testing.allocator, cmake_file);
+    const fixed = try fixupFile(&test_env.ctx, cmake_file);
     try std.testing.expect(fixed);
 
     const result = try readFile(std.testing.allocator, cmake_file);
@@ -379,7 +376,7 @@ test "fixupFile skips files without REALPATH" {
         try f.writeStreamingAll(path_mod.currentIo(), input);
     }
 
-    const fixed = try fixupFile(std.testing.allocator, cmake_file);
+    const fixed = try fixupFile(&test_env.ctx, cmake_file);
     try std.testing.expect(!fixed);
 }
 
@@ -433,7 +430,7 @@ test "fixupStagingDir processes cmake directory" {
         try f.writeStreamingAll(path_mod.currentIo(), "not a cmake file");
     }
 
-    const result = try fixupStagingDir(std.testing.allocator, staging);
+    const result = try fixupStagingDir(&test_env.ctx, staging);
     try std.testing.expectEqual(@as(usize, 1), result.files_fixed);
 
     const fixed_content = try readFile(std.testing.allocator, exports_path);
@@ -450,7 +447,7 @@ test "fixupStagingDir returns zero when no cmake directory exists" {
         std.testing.allocator.destroy(test_env);
     }
 
-    const result = try fixupStagingDir(std.testing.allocator, test_env.path);
+    const result = try fixupStagingDir(&test_env.ctx, test_env.path);
     try std.testing.expectEqual(@as(usize, 0), result.files_fixed);
 }
 
@@ -497,7 +494,7 @@ test "fixupFile handles both patterns in one file" {
         try f.writeStreamingAll(path_mod.currentIo(), input);
     }
 
-    const fixed = try fixupFile(std.testing.allocator, cmake_file);
+    const fixed = try fixupFile(&test_env.ctx, cmake_file);
     try std.testing.expect(fixed);
 
     const result = try readFile(std.testing.allocator, cmake_file);
@@ -535,7 +532,7 @@ test "fixupFile leaves incomplete import prefix logic unchanged" {
         try f.writeStreamingAll(path_mod.currentIo(), input);
     }
 
-    const fixed = try fixupFile(std.testing.allocator, cmake_file);
+    const fixed = try fixupFile(&test_env.ctx, cmake_file);
     try std.testing.expect(!fixed);
 
     const result = try readFile(std.testing.allocator, cmake_file);
@@ -566,6 +563,37 @@ test "fixupFile leaves install prefix without walk-up lines unchanged" {
         try f.writeStreamingAll(path_mod.currentIo(), input);
     }
 
-    const fixed = try fixupFile(std.testing.allocator, cmake_file);
+    const fixed = try fixupFile(&test_env.ctx, cmake_file);
     try std.testing.expect(!fixed);
+}
+
+test "a cmake file that cannot be read is explained" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+    try test_env.tmp.dir.createDirPath(io, "usr/lib/cmake");
+    const too_big = try ctx.allocator.alloc(u8, 4 * 1024 * 1024 + 1);
+    defer ctx.allocator.free(too_big);
+    @memset(too_big, ' ');
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "usr/lib/cmake/Big.cmake", .data = too_big });
+    try std.testing.expectError(CmakeFixupError.FileSystem, fixupStagingDir(ctx, test_env.path));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "usr/lib/cmake/Big.cmake", .details = "FileTooBig" });
+}
+
+test "a package whose usr/lib is a file has no cmake files to fix" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    try test_env.tmp.dir.createDirPath(path_mod.currentIo(), "usr");
+    try test_env.tmp.dir.writeFile(path_mod.currentIo(), .{ .sub_path = "usr/lib", .data = "a file" });
+    try std.testing.expectEqual(@as(usize, 0), (try fixupStagingDir(ctx, test_env.path)).files_fixed);
 }

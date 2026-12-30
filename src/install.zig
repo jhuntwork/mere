@@ -3101,7 +3101,7 @@ fn stageAndValidatePayload(
     ctx.debug("package extracted to staging dir", .{});
 
     // Validate payload symlinks stay within the package boundary (spec #7)
-    path_safety.validateStorePayload(ctx.allocator, staging_dir) catch |err| {
+    path_safety.validateStorePayload(ctx, staging_dir) catch |err| {
         ctx.debug("symlink validation failed: {}", .{err});
         const detail = switch (err) {
             path_safety.PathSafetyError.EscapesBoundary => "symlink escapes package boundary",
@@ -3109,7 +3109,8 @@ fn stageAndValidatePayload(
             path_safety.PathSafetyError.ChainTooDeep => "symlink chain too deep",
             else => "symlink validation failed",
         };
-        return ctx.fail(switch (err) {
+        return ctx.remapOrFail(err, switch (err) {
+            path_safety.PathSafetyError.OutOfMemory => error.OutOfMemory,
             path_safety.PathSafetyError.EscapesBoundary => error.SymlinkEscapesBoundary,
             path_safety.PathSafetyError.SymlinkLoop => error.InvalidSymlink,
             path_safety.PathSafetyError.ChainTooDeep => error.InvalidSymlink,

@@ -11,8 +11,8 @@
 //!   without a value (`catch break :blk false` is a value, like `catch false`)
 //! - `catch return error.X` (or `SomeError.X`), except `OutOfMemory`
 //!
-//! The payload (`catch |err|`) does not matter: what counts is what the
-//! handler does. Code inside `test` blocks and in `*_test.zig` and
+//! The payload (`catch |err|`) does not matter, and neither do braces around
+//! a single statement: what counts is what the handler does. Code inside `test` blocks and in `*_test.zig` and
 //! `test_helpers.zig` files is not counted.
 //!
 //! The approved replacements are `Context.ignore`, which says why an error
@@ -88,8 +88,10 @@ pub fn findSites(gpa: std.mem.Allocator, source: [:0]const u8) ![]Site {
 fn classify(tree: *const Ast, handler: Ast.Node.Index) ?Kind {
     return switch (tree.nodeTag(handler)) {
         .block_two, .block_two_semicolon => blk: {
-            const statements = tree.nodeData(handler).opt_node_and_opt_node;
-            break :blk if (statements[0] == .none) .empty_block else null;
+            const first, const second = tree.nodeData(handler).opt_node_and_opt_node;
+            const statement = first.unwrap() orelse break :blk .empty_block;
+            // A block of one statement does what the statement does.
+            break :blk if (second == .none) classify(tree, statement) else null;
         },
         .identifier => if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(handler)), "null")) .null_value else null,
         .@"continue" => .@"continue",
@@ -305,6 +307,22 @@ test "findSites flags each dropping pattern, whatever the payload" {
     , &.{ .empty_block, .null_value, .bare_return, .@"continue", .@"break", .replaced_error, .replaced_error });
 }
 
+test "findSites looks inside a block of one statement" {
+    try expectKinds(
+        \\fn f() !void {
+        \\    a() catch {
+        \\        return error.FileSystem;
+        \\    };
+        \\    b() catch |err| {
+        \\        // Said, but not to the user.
+        \\        return MereError.InvalidInput;
+        \\    };
+        \\    c() catch { return; };
+        \\    for (xs) |y| { d(y) catch { continue; }; e(y) catch { break; }; }
+        \\}
+    , &.{ .replaced_error, .replaced_error, .bare_return, .@"continue", .@"break" });
+}
+
 test "findSites leaves handled errors, OutOfMemory and tests alone" {
     try expectKinds(
         \\fn f() !void {
@@ -315,6 +333,10 @@ test "findSites leaves handled errors, OutOfMemory and tests alone" {
         \\    const x = e() catch 0;
         \\    g() catch unreachable;
         \\    h() catch return SomeType.value;
+        \\    i() catch { return error.OutOfMemory; };
+        \\    j() catch |err| { return err; };
+        \\    k() catch |err| { return ctx.remap(err, error.FileSystem); };
+        \\    l() catch |err| { ctx.debug("{}", .{err}); return error.FileSystem; };
         \\}
         \\test "dropping is fine here" {
         \\    a() catch {};

@@ -855,8 +855,8 @@ pub fn parseGenerationNumber(dir_name: []const u8) ?u32 {
 
 pub fn getCurrentGeneration(profile_dir: []const u8) GenerationError!?u32 {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const current_path = std.mem.print(&path_buf, "{s}/{s}", .{ profile_dir, CURRENT_SYMLINK }) catch {
-        return GenerationError.InvalidInput;
+    const current_path = std.mem.print(&path_buf, "{s}/{s}", .{ profile_dir, CURRENT_SYMLINK }) catch |err| switch (err) {
+        error.NoSpaceLeft => return GenerationError.InvalidInput,
     };
 
     var target_buf: [std.fs.max_path_bytes]u8 = undefined;

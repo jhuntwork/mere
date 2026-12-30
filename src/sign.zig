@@ -551,8 +551,10 @@ fn verifyMsgAgainstTrustedKeys(
         trusted_key_count += 1;
 
         // Try to verify with this key
-        verifyBytes(loaded_key.public_key.key[0..], msg, signature) catch {
-            continue; // Try next key
+        verifyBytes(loaded_key.public_key.key[0..], msg, signature) catch |err| {
+            // Try the next key. A signature made with another key is expected.
+            if (err != error.VerifyFailed) ctx.debug("cannot verify with trusted key {s}: {s}", .{ loaded_key.fingerprint, @errorName(err) });
+            continue;
         };
 
         // Verification succeeded
