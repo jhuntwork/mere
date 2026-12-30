@@ -19,10 +19,15 @@ const TreeHashEntry = struct {
 fn mapHashFsError(err: anyerror) HashError {
     return switch (err) {
         error.OutOfMemory => HashError.OutOfMemory,
-        error.AccessDenied => HashError.PermissionDenied,
+        error.AccessDenied, error.PermissionDenied => HashError.PermissionDenied,
         error.NameTooLong, error.BadPathName, error.InvalidUtf8 => HashError.InvalidInput,
         else => HashError.FileSystem,
     };
+}
+
+test "both permission errors of the system are a permission failure" {
+    try std.testing.expectEqual(HashError.PermissionDenied, mapHashFsError(error.AccessDenied));
+    try std.testing.expectEqual(HashError.PermissionDenied, mapHashFsError(error.PermissionDenied));
 }
 
 pub const HashDiag = struct {

@@ -1032,7 +1032,7 @@ fn syncDownloadAndVerify(
         db_tmp,
         download.DownloadOptions{ .force = true, .timeout = timeout_seconds },
     ) catch |err| {
-        return mapDownloadError(err);
+        return mapDownloadError(self.ctx, err);
     };
     download.downloadFile(
         client,
@@ -1041,7 +1041,7 @@ fn syncDownloadAndVerify(
         sig_tmp,
         download.DownloadOptions{ .force = true, .timeout = timeout_seconds },
     ) catch |err| {
-        return mapDownloadError(err);
+        return mapDownloadError(self.ctx, err);
     };
 
     // Verify the signature on the temp DB using trusted fingerprints
@@ -1083,14 +1083,25 @@ fn isLocalRepo(self: *const RepoCache) bool {
     return self.is_local;
 }
 
-fn mapDownloadError(err: anyerror) RepoCacheError {
-    return switch (err) {
+/// The repository error for a failed download, still explained by the record
+/// the download left.
+fn mapDownloadError(ctx: *mere.Context, err: anyerror) RepoCacheError {
+    return ctx.remap(err, switch (err) {
         error.OutOfMemory => RepoCacheError.OutOfMemory,
         error.Network, error.ConnectionTimeout => RepoCacheError.Network,
-        error.PermissionDenied => RepoCacheError.PermissionDenied,
-        error.AccessDenied => RepoCacheError.PermissionDenied,
+        error.PermissionDenied, error.AccessDenied => RepoCacheError.PermissionDenied,
         else => RepoCacheError.FileSystem,
-    };
+    });
+}
+
+test "a failed repository download keeps its explanation" {
+    var ctx = mere.Context.init(std.testing.allocator, null);
+    defer ctx.deinit();
+    const url = "https://repo.example.com/repo.db";
+    ctx.recordFailure(error.ConnectionTimeout, url, "connection timeout or stalled transfer");
+    const err = mapDownloadError(&ctx, error.ConnectionTimeout);
+    try std.testing.expectEqual(RepoCacheError.Network, err);
+    try errors.expectExplained(&ctx, err, .{ .subject = url, .details = "stalled transfer" });
 }
 
 test "remote repo urls resolve to repo.db and repo.db.sig under repo directory" {
