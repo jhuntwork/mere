@@ -93,7 +93,7 @@ fn createBenchmarkPackage(ctx: anytype, fixture_root: []const u8, package_index:
 
     const secret_key_path = try std.fs.path.join(ctx.allocator, &.{ fixture_root, ".mere", "keys", "mere.key" });
     defer ctx.allocator.free(secret_key_path);
-    const secret_key = try sign.SecretKey.loadFromFile(secret_key_path);
+    const secret_key = try sign.SecretKey.loadFromFile(ctx, secret_key_path);
     const package_manifest = manifest.PackageManifestV1{
         .schema_version = 1,
         .created_at = 1706745600,

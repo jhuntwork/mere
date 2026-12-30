@@ -405,11 +405,11 @@ fn configUsesOfficialKey(config: *const config_mod.Config, policy: BootstrapPoli
 
 /// Inspect only keys rooted in the selected store. A matching key in HOME
 /// must not make first-use setup appear complete for an alternate root.
-fn rootHasFingerprint(allocator: std.mem.Allocator, key_dir_path: []const u8, fingerprint: []const u8) !bool {
-    var keys = try sign_mod.scanKeyDirectory(allocator, key_dir_path);
+fn rootHasFingerprint(ctx: *Context, key_dir_path: []const u8, fingerprint: []const u8) !bool {
+    var keys = try sign_mod.scanKeyDirectory(ctx, key_dir_path, .log);
     defer {
-        for (keys.items) |*key| key.deinit(allocator);
-        keys.deinit(allocator);
+        for (keys.items) |*key| key.deinit(ctx.allocator);
+        keys.deinit(ctx.allocator);
     }
     for (keys.items) |key| {
         if (std.mem.eql(u8, key.fingerprint, fingerprint)) return true;
@@ -450,15 +450,15 @@ fn configTrustsFingerprint(config: *const config_mod.Config, fingerprint: []cons
 }
 
 fn rootHasKeyForConfig(
-    allocator: std.mem.Allocator,
+    ctx: *Context,
     key_dir_path: []const u8,
     config: *const config_mod.Config,
     policy: BootstrapPolicy,
 ) !bool {
-    var keys = try sign_mod.scanKeyDirectory(allocator, key_dir_path);
+    var keys = try sign_mod.scanKeyDirectory(ctx, key_dir_path, .log);
     defer {
-        for (keys.items) |*key| key.deinit(allocator);
-        keys.deinit(allocator);
+        for (keys.items) |*key| key.deinit(ctx.allocator);
+        keys.deinit(ctx.allocator);
     }
     for (keys.items) |key| {
         for (config.repos.items) |repo| {
@@ -523,10 +523,9 @@ fn validateOfficialConfig(ctx: *Context, file_path: []const u8, policy: Bootstra
 }
 
 fn validateOfficialKey(ctx: *Context, file_path: []const u8, policy: BootstrapPolicy) !void {
-    const public_key = sign_mod.PublicKey.loadFromFile(file_path) catch |err| switch (err) {
+    const public_key = sign_mod.PublicKey.loadFromFile(ctx, file_path) catch |err| switch (err) {
         error.InvalidKey => {
-            ctx.setDiagnosticContext(file_path, "downloaded official public key has an invalid Mere key-file format");
-            return InitError.InvalidOfficialKey;
+            return ctx.failFmt(InitError.InvalidOfficialKey, file_path, "the downloaded official public key cannot be used: {s}", .{ctx.reasonFor(err)});
         },
         else => return err,
     };
@@ -572,11 +571,11 @@ fn planBootstrap(ctx: *Context, no_defaults: bool, policy: BootstrapPolicy) !Boo
         plan.config_action = .already_present;
 
         if (configTrustsFingerprint(&config, policy.current_key_fingerprint)) {
-            if (try rootHasFingerprint(ctx.allocator, key_dir_path, policy.current_key_fingerprint)) {
+            if (try rootHasFingerprint(ctx, key_dir_path, policy.current_key_fingerprint)) {
                 plan.key_action = .already_present;
                 return plan;
             }
-        } else if (try rootHasKeyForConfig(ctx.allocator, key_dir_path, &config, policy)) {
+        } else if (try rootHasKeyForConfig(ctx, key_dir_path, &config, policy)) {
             // An older installed key remains usable when a preserved config
             // explicitly trusts that approved identity, even after rotation.
             plan.key_action = .already_present;
@@ -587,7 +586,7 @@ fn planBootstrap(ctx: *Context, no_defaults: bool, policy: BootstrapPolicy) !Boo
         }
     } else {
         plan.config_action = .would_install;
-        if (try rootHasFingerprint(ctx.allocator, key_dir_path, policy.current_key_fingerprint)) {
+        if (try rootHasFingerprint(ctx, key_dir_path, policy.current_key_fingerprint)) {
             plan.key_action = .already_present;
             return plan;
         }
@@ -768,7 +767,7 @@ fn syncRootParentChain(ctx: *Context) !void {
 /// fsync the regular file that satisfied the pin, so a key written by another
 /// setup process is durable before a config that depends on it.
 fn syncExistingKeyFile(ctx: *Context, pinned: *const PinnedDirs, plan: *const BootstrapPlan, policy: BootstrapPolicy) !void {
-    var keys = try sign_mod.scanKeyDirectory(ctx.allocator, pinned.keysPath());
+    var keys = try sign_mod.scanKeyDirectory(ctx, pinned.keysPath(), .log);
     defer {
         for (keys.items) |*key| key.deinit(ctx.allocator);
         keys.deinit(ctx.allocator);
@@ -953,7 +952,7 @@ fn publishBootstrapLocked(
         } else {
             result.key_action = .already_present;
         }
-        if (!try rootHasFingerprint(ctx.allocator, pinned.keysPath(), policy.current_key_fingerprint)) {
+        if (!try rootHasFingerprint(ctx, pinned.keysPath(), policy.current_key_fingerprint)) {
             ctx.setDiagnosticContext(plan.key_path, "a conflicting file appeared during setup; the existing file was preserved");
             return InitError.KeyConflict;
         }
@@ -966,7 +965,7 @@ fn publishBootstrapLocked(
             return InitError.BootstrapStateChanged;
         }
         const config_source = prepared.config_path orelse return InitError.BootstrapStateChanged;
-        if (!try rootHasFingerprint(ctx.allocator, pinned.keysPath(), policy.current_key_fingerprint)) {
+        if (!try rootHasFingerprint(ctx, pinned.keysPath(), policy.current_key_fingerprint)) {
             ctx.setDiagnosticContext(plan.key_path, "the current official key must be installed and verified before its repository config");
             return InitError.KeyConflict;
         }
@@ -994,9 +993,9 @@ fn publishBootstrapLocked(
     defer existing_config.deinit();
     if (configUsesOfficialKey(&existing_config, policy)) {
         const has_required_key = if (configTrustsFingerprint(&existing_config, policy.current_key_fingerprint))
-            try rootHasFingerprint(ctx.allocator, pinned.keysPath(), policy.current_key_fingerprint)
+            try rootHasFingerprint(ctx, pinned.keysPath(), policy.current_key_fingerprint)
         else
-            try rootHasKeyForConfig(ctx.allocator, pinned.keysPath(), &existing_config, policy);
+            try rootHasKeyForConfig(ctx, pinned.keysPath(), &existing_config, policy);
         if (!has_required_key) {
             ctx.setDiagnosticContext(plan.config_path, "configuration trusts an approved key, but no matching key is present in the selected root");
             return InitError.BootstrapStateChanged;
@@ -1276,7 +1275,7 @@ test "store init installs the approved key before the official config and does n
 
     const installed_key_path = try std.fs.path.join(testing.allocator, &.{ root, "mere", "keys", "mere.pub" });
     defer testing.allocator.free(installed_key_path);
-    const installed_key = try sign_mod.PublicKey.loadFromFile(installed_key_path);
+    const installed_key = try sign_mod.PublicKey.loadFromFile(&ctx, installed_key_path);
     const installed_fingerprint = try installed_key.fingerprint(testing.allocator);
     defer testing.allocator.free(installed_fingerprint);
     try testing.expectEqualStrings(fingerprint, installed_fingerprint);
@@ -1581,11 +1580,11 @@ test "store init rechecks and preserves a custom mere.pub that appears during st
     try testing.expectEqualStrings(alternate_path, result.key_path.?);
     try testing.expectEqual(@as(usize, 2), transfer.calls);
 
-    const preserved_key = try sign_mod.PublicKey.loadFromFile(custom_key_path);
+    const preserved_key = try sign_mod.PublicKey.loadFromFile(&ctx, custom_key_path);
     const preserved_fingerprint = try preserved_key.fingerprint(testing.allocator);
     defer testing.allocator.free(preserved_fingerprint);
     try testing.expectEqualStrings(custom_fingerprint, preserved_fingerprint);
-    const installed_key = try sign_mod.PublicKey.loadFromFile(alternate_path);
+    const installed_key = try sign_mod.PublicKey.loadFromFile(&ctx, alternate_path);
     const installed_fingerprint = try installed_key.fingerprint(testing.allocator);
     defer testing.allocator.free(installed_fingerprint);
     try testing.expectEqualStrings(official_fingerprint, installed_fingerprint);
@@ -1749,11 +1748,11 @@ test "store init installs the current rotated key beside an approved older key" 
     try testing.expectEqualStrings(alternate_path, result.key_path.?);
     try testing.expectEqual(SetupAction.installed, result.key_action);
 
-    const preserved_old_key = try sign_mod.PublicKey.loadFromFile(old_key_path);
+    const preserved_old_key = try sign_mod.PublicKey.loadFromFile(&ctx, old_key_path);
     const old_readback = try preserved_old_key.fingerprint(testing.allocator);
     defer testing.allocator.free(old_readback);
     try testing.expectEqualStrings(old_fingerprint, old_readback);
-    const installed_current_key = try sign_mod.PublicKey.loadFromFile(alternate_path);
+    const installed_current_key = try sign_mod.PublicKey.loadFromFile(&ctx, alternate_path);
     const current_readback = try installed_current_key.fingerprint(testing.allocator);
     defer testing.allocator.free(current_readback);
     try testing.expectEqualStrings(current_fingerprint, current_readback);

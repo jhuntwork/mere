@@ -1,5 +1,6 @@
 const std = @import("std");
-const Context = @import("mere.zig").Context;
+const mere = @import("mere.zig");
+const Context = mere.Context;
 const hash = @import("hash.zig");
 const path_mod = @import("path.zig");
 const sign_crypto = @import("sign_crypto.zig");
@@ -35,12 +36,14 @@ fn mapCryptoError(err: sign_crypto.CryptoError) SignError {
     }
 }
 
-fn mapIOReadError(err: sign_io.SignIOError) SignError {
-    return mapIOError(err, true);
+/// The SignError for a failed read, keeping the record `sign_io` made of it.
+fn mapIOReadError(ctx: *Context, err: sign_io.SignIOError) SignError {
+    return ctx.remap(err, mapIOError(err, true));
 }
 
-fn mapIOWriteError(err: sign_io.SignIOError) SignError {
-    return mapIOError(err, false);
+/// The SignError for a failed write, keeping the record `sign_io` made of it.
+fn mapIOWriteError(ctx: *Context, err: sign_io.SignIOError) SignError {
+    return ctx.remap(err, mapIOError(err, false));
 }
 
 fn mapIOError(err: sign_io.SignIOError, is_read: bool) SignError {
@@ -59,26 +62,24 @@ pub const KeyResolverFn = fn (ctx: *Context) SignError![]const u8;
 pub const SignerFn = fn (ctx: *Context, key_path: []const u8, file_path: []const u8) SignError![signature_len]u8;
 
 fn defaultSigner(ctx: *Context, key_path: []const u8, file_path: []const u8) SignError![signature_len]u8 {
-    var secret_key = SecretKey.loadFromFile(key_path) catch |err| return err;
+    var secret_key = try SecretKey.loadFromFile(ctx, key_path);
     defer secret_key.deinit();
 
-    const file_hash = getFileHash(ctx, file_path) catch |err| return err;
-
-    const signature = signBytes(secret_key.key[0..], file_hash[0..]) catch |err| return err;
-
-    return signature;
+    const file_hash = try getFileHash(ctx, file_path);
+    return signBytes(secret_key.key[0..], file_hash[0..]) catch |err| ctx.fail(err, file_path, "the signing key cannot sign it");
 }
 
-pub fn getDefaultKeyDirectory(ctx: *Context) ![]const u8 {
-    return path_mod.getDefaultMereKeysDirectory(ctx) catch {
-        return SignError.FileSystem;
-    };
+fn homeFailure(ctx: *Context, err: anyerror) SignError {
+    if (err == error.OutOfMemory) return SignError.OutOfMemory;
+    return ctx.failFmt(SignError.FileSystem, "~/.mere/keys", "the home directory is not known ({s})", .{@errorName(err)});
 }
 
-fn getDefaultKeyPath(ctx: *Context) ![]const u8 {
-    return path_mod.getDefaultSigningKeyPath(ctx) catch {
-        return SignError.FileSystem;
-    };
+pub fn getDefaultKeyDirectory(ctx: *Context) SignError![]const u8 {
+    return path_mod.getDefaultMereKeysDirectory(ctx) catch |err| return homeFailure(ctx, err);
+}
+
+fn getDefaultKeyPath(ctx: *Context) SignError![]const u8 {
+    return path_mod.getDefaultSigningKeyPath(ctx) catch |err| return homeFailure(ctx, err);
 }
 
 pub fn resolveSigningKey(ctx: *Context, injected: ?*const KeyResolverFn) SignError![]const u8 {
@@ -117,24 +118,22 @@ pub fn signWithResolvedKey(
 pub const PublicKey = struct {
     key: [public_key_len]u8,
 
-    pub fn loadFromFile(path: []const u8) SignError!PublicKey {
-        const key = sign_io.readPublicKeyFile(path) catch |e| return mapIOReadError(e);
+    pub fn loadFromFile(ctx: *Context, path: []const u8) SignError!PublicKey {
+        const key = sign_io.readPublicKeyFile(ctx, path) catch |e| return mapIOReadError(ctx, e);
         return PublicKey{ .key = key };
     }
 
     pub fn saveToFile(self: *const PublicKey, ctx: *Context, path: []const u8) SignError!void {
-        sign_io.writePublicKeyFile(ctx, path, &self.key) catch |e| return mapIOWriteError(e);
+        sign_io.writePublicKeyFile(ctx, path, &self.key) catch |e| return mapIOWriteError(ctx, e);
         return;
     }
 
-    pub fn fingerprint(self: *const PublicKey, allocator: std.mem.Allocator) SignError![]const u8 {
+    pub fn fingerprint(self: *const PublicKey, allocator: std.mem.Allocator) error{OutOfMemory}![]const u8 {
         var hasher = std.crypto.hash.Blake3.init(.{});
         hasher.update(&self.key);
         var hash_bytes: [32]u8 = undefined;
         hasher.final(&hash_bytes);
-        const fp = allocator.print("{x}", .{hash_bytes}) catch {
-            return SignError.OutOfMemory;
-        };
+        const fp = try allocator.print("{x}", .{hash_bytes});
         _ = std.ascii.lowerString(fp, fp);
         return fp;
     }
@@ -144,17 +143,18 @@ pub const PublicKey = struct {
 pub const SecretKey = struct {
     key: [secret_key_len]u8,
 
-    pub fn loadFromFile(path: []const u8) SignError!SecretKey {
-        const key = sign_io.readSecretKeyFile(path) catch |e| return mapIOReadError(e);
-        const expected = sign_crypto.deriveKeypairFromSeed(key[0..seed_len]) catch |err| return mapCryptoError(err);
+    pub fn loadFromFile(ctx: *Context, path: []const u8) SignError!SecretKey {
+        const key = sign_io.readSecretKeyFile(ctx, path) catch |e| return mapIOReadError(ctx, e);
+        const expected = sign_crypto.deriveKeypairFromSeed(key[0..seed_len]) catch |err|
+            return ctx.fail(mapCryptoError(err), path, "the secret key is damaged: no key can be made from its seed");
         if (!std.mem.eql(u8, key[0..], expected.secret[0..])) {
-            return SignError.InvalidKey;
+            return ctx.fail(SignError.InvalidKey, path, "the secret key is damaged: its public half does not match its seed");
         }
         return SecretKey{ .key = key };
     }
 
     pub fn saveToFile(self: *const SecretKey, ctx: *Context, path: []const u8) SignError!void {
-        sign_io.writeSecretKeyFile(ctx, path, &self.key) catch |e| return mapIOWriteError(e);
+        sign_io.writeSecretKeyFile(ctx, path, &self.key) catch |e| return mapIOWriteError(ctx, e);
         return;
     }
 
@@ -180,8 +180,12 @@ pub fn generateKeyPair() !struct { public_key: PublicKey, secret_key: SecretKey 
 }
 
 pub fn generateAndSaveKeyPair(ctx: *Context, output_dir: []const u8) !struct { public_key_path: []const u8, secret_key_path: []const u8 } {
-    var dir = path_mod.makePathAndOpenDir(output_dir) catch {
-        return SignError.FileSystem;
+    var dir = path_mod.makePathAndOpenDir(output_dir) catch |err| {
+        const failure: SignError = switch (err) {
+            error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+            else => error.FileSystem,
+        };
+        return ctx.failFmt(failure, output_dir, "failed to open the key directory ({s})", .{@errorName(err)});
     };
     defer dir.close(path_mod.currentIo());
 
@@ -193,34 +197,11 @@ pub fn generateAndSaveKeyPair(ctx: *Context, output_dir: []const u8) !struct { p
     const secret_key_path = try std.fs.path.join(ctx.allocator, &.{ output_dir, "mere.key" });
     errdefer ctx.allocator.free(secret_key_path);
 
-    const public_tmp_path = try std.fs.path.join(ctx.allocator, &.{ output_dir, ".mere.pub.tmp" });
-    defer ctx.allocator.free(public_tmp_path);
-
-    const secret_tmp_path = try std.fs.path.join(ctx.allocator, &.{ output_dir, ".mere.key.tmp" });
-    defer ctx.allocator.free(secret_tmp_path);
-
-    if (path_mod.fileExists(public_key_path) or path_mod.fileExists(secret_key_path)) {
-        return SignError.FileSystem;
-    }
-
-    key_pair.public_key.saveToFile(ctx, public_tmp_path) catch {
-        return SignError.FileSystem;
-    };
-    errdefer ctx.ignore(std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), public_tmp_path), "removing a partial public key");
-
-    key_pair.secret_key.saveToFile(ctx, secret_tmp_path) catch {
-        return SignError.FileSystem;
-    };
-    errdefer ctx.ignore(std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), secret_tmp_path), "removing a partial secret key");
-
-    std.Io.Dir.renameAbsolute(public_tmp_path, public_key_path, path_mod.currentIo()) catch {
-        return SignError.FileSystem;
-    };
-    errdefer ctx.ignore(std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), public_key_path), "removing a public key whose secret key could not be saved");
-
-    std.Io.Dir.renameAbsolute(secret_tmp_path, secret_key_path, path_mod.currentIo()) catch {
-        return SignError.FileSystem;
-    };
+    // Neither file replaces an existing one. The secret key goes first: it is
+    // the one that cannot be made again from the other.
+    try key_pair.secret_key.saveToFile(ctx, secret_key_path);
+    errdefer sign_io.removeKeyFile(ctx, secret_key_path);
+    try key_pair.public_key.saveToFile(ctx, public_key_path);
 
     return .{
         .public_key_path = public_key_path,
@@ -228,28 +209,20 @@ pub fn generateAndSaveKeyPair(ctx: *Context, output_dir: []const u8) !struct { p
     };
 }
 
-pub fn writePublicKeyFromSecretFile(ctx: *Context, secret_key_path: []const u8, pub_path: []const u8) SignError!void {
-    var secret = try SecretKey.loadFromFile(secret_key_path);
-    defer secret.deinit();
-
-    const public_key = secret.derivePublicKey();
-    sign_io.writePublicKeyFile(ctx, pub_path, &public_key.key) catch |e| return mapIOWriteError(e);
-    return;
+fn resolveFailure(ctx: *Context, err: anyerror, file_path: []const u8) SignError {
+    if (err == error.OutOfMemory) return SignError.OutOfMemory;
+    return ctx.failFmt(SignError.FileSystem, file_path, "failed to resolve the path ({s})", .{@errorName(err)});
 }
 
 fn getFileHash(ctx: *Context, file_path: []const u8) SignError![32]u8 {
     var file_path_abs_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const file_path_abs = path_mod.resolveToAbsolutePath(file_path, &file_path_abs_buf) catch {
-        return SignError.FileSystem;
-    };
+    const file_path_abs = path_mod.resolveToAbsolutePath(file_path, &file_path_abs_buf) catch |err| return resolveFailure(ctx, err, file_path);
 
-    const hex_hash = hash.calculateFileHash(ctx, file_path_abs) catch |err| return err;
+    const hex_hash = try hash.calculateFileHash(ctx, file_path_abs);
     defer ctx.allocator.free(hex_hash);
 
     var result: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&result, hex_hash) catch {
-        return SignError.InvalidInput;
-    };
+    _ = std.fmt.hexToBytes(&result, hex_hash) catch return ctx.fail(SignError.InvalidInput, file_path, "the hash of the file is malformed");
 
     return result;
 }
@@ -342,48 +315,28 @@ pub fn writeSignatureFileWithResolver(
     resolver: ?*const KeyResolverFn,
 ) SignError![signature_len]u8 {
     // Resolve & sign in one operation (single signer invocation)
-    const signature = signWithResolvedKey(ctx, file_path, signer, resolver) catch |err| return err;
+    const signature = try signWithResolvedKey(ctx, file_path, signer, resolver);
 
     // Write signature file to disk using centralized IO helper
-    sign_io.writeSignatureFileRaw(signature_path, signature[0..]) catch |e| return mapIOWriteError(e);
+    sign_io.writeSignatureFileRaw(ctx, signature_path, signature[0..]) catch |e| return mapIOWriteError(ctx, e);
 
     // Return the raw signature bytes to the caller so callers can persist or inspect them.
     return signature;
 }
 
-fn determineSignaturePath(
-    file_path: []const u8,
-    signature_path: ?[]const u8,
-    sig_path_buf: *[std.fs.max_path_bytes]u8,
-) SignError![]const u8 {
-    if (signature_path) |path| return path;
-    return std.mem.print(sig_path_buf, "{s}.sig", .{file_path}) catch {
-        return SignError.FileSystem;
+fn loadSignatureBytes(ctx: *Context, sig_path: []const u8) SignError![signature_len]u8 {
+    return sign_io.readSignatureFile(ctx, sig_path) catch |e| switch (e) {
+        // A file of the wrong size is a bad signature, not a bad key.
+        error.InvalidSize => return ctx.remap(e, SignError.VerifyFailed),
+        else => return mapIOReadError(ctx, e),
     };
 }
 
-fn loadSignatureBytes(sig_path: []const u8) SignError![signature_len]u8 {
-    return sign_io.readSignatureFile(sig_path) catch |e| {
-        switch (e) {
-            sign_io.SignIOError.InvalidSize => return SignError.VerifyFailed,
-            else => return mapIOReadError(e),
-        }
-    };
-}
-
-fn resolveAndLoadSignature(
-    file_path: []const u8,
-    signature_path: ?[]const u8,
-) SignError![signature_len]u8 {
-    var sig_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const sig_path = try determineSignaturePath(file_path, signature_path, &sig_path_buf);
-    return try loadSignatureBytes(sig_path);
-}
-
-fn hashFileForVerification(ctx: *Context, file_path: []const u8) SignError![32]u8 {
-    return getFileHash(ctx, file_path) catch {
-        return SignError.FileSystem;
-    };
+fn resolveAndLoadSignature(ctx: *Context, file_path: []const u8, signature_path: ?[]const u8) SignError![signature_len]u8 {
+    if (signature_path) |sig_path| return loadSignatureBytes(ctx, sig_path);
+    const sig_path = try ctx.allocator.print("{s}.sig", .{file_path});
+    defer ctx.allocator.free(sig_path);
+    return loadSignatureBytes(ctx, sig_path);
 }
 
 /// Verify a file signature using Ed25519
@@ -391,27 +344,23 @@ pub fn verifySignature(ctx: *Context, file_path: []const u8, public_key_path: []
     ctx.debug("verifySignature: file_path={s} public_key_path={s} signature_path={?s}", .{ file_path, public_key_path, signature_path });
 
     // Load the public key
-    const public_key = PublicKey.loadFromFile(public_key_path) catch |err| return err;
+    const public_key = try PublicKey.loadFromFile(ctx, public_key_path);
 
     // Hash before verification.
-    const file_hash_before = try hashFileForVerification(ctx, file_path);
+    const file_hash_before = try getFileHash(ctx, file_path);
 
     // Load signature using centralized path+IO helper
-    const signature = try resolveAndLoadSignature(file_path, signature_path);
+    const signature = try resolveAndLoadSignature(ctx, file_path, signature_path);
 
     // Verify the signature using pure API
-    verifyBytes(public_key.key[0..], file_hash_before[0..], signature[0..]) catch |err| {
-        if (err == SignError.VerifyFailed) {
-            return SignError.VerifyFailed;
-        }
-        return err;
-    };
+    verifyBytes(public_key.key[0..], file_hash_before[0..], signature[0..]) catch |err|
+        return ctx.failFmt(err, file_path, "the signature did not verify with {s}", .{public_key_path});
 
     // Re-hash after verification and require byte-stable content across the
     // verify window to reduce TOCTOU exposure.
-    const file_hash_after = try hashFileForVerification(ctx, file_path);
+    const file_hash_after = try getFileHash(ctx, file_path);
     if (!std.mem.eql(u8, file_hash_before[0..], file_hash_after[0..])) {
-        return SignError.VerifyFailed;
+        return ctx.fail(SignError.VerifyFailed, file_path, "the file changed while its signature was checked");
     }
 
     ctx.debug("signature verification passed for file: {s} and pubkey: {s}", .{ file_path, public_key_path });
@@ -430,12 +379,32 @@ pub const LoadedKey = struct {
     }
 };
 
-/// Scan a directory for .pub files and load them with their fingerprints.
+/// How to report a `.pub` file that is skipped because it cannot be used.
+pub const SkippedKeys = enum {
+    /// Warn the user.
+    warn,
+    /// Mention it under --verbose, when the user has been warned or the key
+    /// does not matter to them.
+    log,
+
+    fn report(self: SkippedKeys, ctx: *Context, key_path: []const u8, why: []const u8) void {
+        const fmt = "the key {s} cannot be used ({s}), so it is skipped";
+        switch (self) {
+            .warn => mere.ui.emit.logFmtSeverity(ctx, null, .warn, fmt, .{ key_path, why }),
+            .log => ctx.debug(fmt, .{ key_path, why }),
+        }
+    }
+};
+
+/// Scan a directory for .pub files and load them with their fingerprints. A
+/// file that is not a usable key is skipped, as `skipped` says.
 /// Returns an ArrayList of LoadedKey structs.
 ///
-/// Caller owns the returned ArrayList and all its contents; must call deinit() on each
-/// LoadedKey and then deinit the ArrayList itself.
-pub fn scanKeyDirectory(allocator: std.mem.Allocator, dir_path: []const u8) SignError!std.ArrayList(LoadedKey) {
+/// Caller owns the returned ArrayList and all its contents (allocated with
+/// ctx.allocator); must call deinit() on each LoadedKey and then deinit the
+/// ArrayList itself.
+pub fn scanKeyDirectory(ctx: *Context, dir_path: []const u8, skipped: SkippedKeys) SignError!std.ArrayList(LoadedKey) {
+    const allocator = ctx.allocator;
     var keys: std.ArrayList(LoadedKey) = .empty;
     errdefer {
         for (keys.items) |*k| k.deinit(allocator);
@@ -443,35 +412,42 @@ pub fn scanKeyDirectory(allocator: std.mem.Allocator, dir_path: []const u8) Sign
     }
 
     var dir = std.Io.Dir.openDirAbsolute(path_mod.currentIo(), dir_path, .{ .iterate = true }) catch |err| {
-        return switch (err) {
-            error.FileNotFound => keys,
-            error.AccessDenied, error.PermissionDenied => SignError.PermissionDenied,
-            else => SignError.FileSystem,
+        const failure: SignError = switch (err) {
+            error.FileNotFound => return keys,
+            error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+            else => error.FileSystem,
         };
+        return ctx.failFmt(failure, dir_path, "failed to open the key directory ({s})", .{@errorName(err)});
     };
     defer dir.close(path_mod.currentIo());
 
     var iter = dir.iterate();
     while (true) {
         const entry = iter.next(path_mod.currentIo()) catch |err| {
-            return switch (err) {
-                error.AccessDenied => SignError.PermissionDenied,
-                else => SignError.FileSystem,
-            };
+            const failure: SignError = if (err == error.AccessDenied) error.PermissionDenied else error.FileSystem;
+            return ctx.failFmt(failure, dir_path, "failed to list the key directory ({s})", .{@errorName(err)});
         } orelse break;
-        if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".pub")) continue;
 
         // Running out of memory is reported, never treated as "this key is
         // absent": dropping a key here would shrink the trusted set silently.
         const full_path = std.fs.path.join(allocator, &.{ dir_path, entry.name }) catch return SignError.OutOfMemory;
         errdefer allocator.free(full_path);
+        if (entry.kind != .file) {
+            skipped.report(ctx, full_path, "not a regular file");
+            allocator.free(full_path);
+            continue;
+        }
 
-        const pub_key = PublicKey.loadFromFile(full_path) catch |err| switch (err) {
+        const prior_record = ctx.diagnostic_context;
+        const pub_key = PublicKey.loadFromFile(ctx, full_path) catch |err| switch (err) {
             error.OutOfMemory => return SignError.OutOfMemory,
             else => {
+                skipped.report(ctx, full_path, ctx.reasonFor(err));
+                // The key is only skipped, so its record explains no failure.
+                ctx.diagnostic_context = prior_record;
                 allocator.free(full_path);
-                continue; // Skip invalid key files
+                continue;
             },
         };
 
@@ -495,6 +471,9 @@ pub fn scanKeyDirectory(allocator: std.mem.Allocator, dir_path: []const u8) Sign
 /// Returns an ArrayList of LoadedKey structs containing all discovered keys.
 /// Caller owns the returned ArrayList and must free it.
 pub fn loadAllKeys(ctx: *Context) SignError!std.ArrayList(LoadedKey) {
+    // A command may load the keys several times, and warns only the first.
+    const skipped: SkippedKeys = if (ctx.unusable_keys_reported) .log else .warn;
+    defer ctx.unusable_keys_reported = true;
     var all_keys: std.ArrayList(LoadedKey) = .empty;
     errdefer {
         for (all_keys.items) |*k| k.deinit(ctx.allocator);
@@ -508,7 +487,7 @@ pub fn loadAllKeys(ctx: *Context) SignError!std.ArrayList(LoadedKey) {
     defer ctx.allocator.free(system_keys_dir);
 
     ctx.debug("loadAllKeys: scanning system keys dir: {s}", .{system_keys_dir});
-    try appendKeysFromDirectory(ctx, &all_keys, system_keys_dir);
+    try appendKeysFromDirectory(ctx, &all_keys, system_keys_dir, skipped);
 
     // Scan user keys directory
     if (ctx.home_dir) |home| {
@@ -517,7 +496,7 @@ pub fn loadAllKeys(ctx: *Context) SignError!std.ArrayList(LoadedKey) {
         };
         defer ctx.allocator.free(user_keys_dir);
 
-        try appendKeysFromDirectory(ctx, &all_keys, user_keys_dir);
+        try appendKeysFromDirectory(ctx, &all_keys, user_keys_dir, skipped);
     }
 
     return all_keys;
@@ -527,8 +506,9 @@ fn appendKeysFromDirectory(
     ctx: *Context,
     all_keys: *std.ArrayList(LoadedKey),
     dir_path: []const u8,
+    skipped: SkippedKeys,
 ) SignError!void {
-    var keys = try scanKeyDirectory(ctx.allocator, dir_path);
+    var keys = try scanKeyDirectory(ctx, dir_path, skipped);
     defer keys.deinit(ctx.allocator);
     try moveLoadedKeys(ctx.allocator, all_keys, &keys);
 }
@@ -584,27 +564,27 @@ fn verifyMsgAgainstTrustedKeys(
     }
 
     if (trusted_key_count == 0) {
-        ctx.setDiagnosticContext(
+        return ctx.fail(
+            SignError.VerifyFailed,
             "signature",
             "no local public key matches the configured trusted fingerprint(s); install the signer .pub into /mere/keys or ~/.mere/keys",
         );
-    } else {
-        ctx.setDiagnosticContextFmt(
-            "signature",
-            "signature did not verify with any of the {d} trusted key(s) available locally",
-            .{trusted_key_count},
-        );
     }
-    return SignError.VerifyFailed;
+    return ctx.failFmt(
+        SignError.VerifyFailed,
+        "signature",
+        "signature did not verify with any of the {d} trusted key(s) available locally",
+        .{trusted_key_count},
+    );
 }
 
 fn requireTrustedFingerprints(
     ctx: *Context,
+    file_path: []const u8,
     trusted_fingerprints: []const []const u8,
 ) SignError!void {
     if (trusted_fingerprints.len == 0) {
-        ctx.debug("verifyMsgWithTrustedFingerprints: no trusted fingerprints provided", .{});
-        return SignError.VerifyFailed;
+        return ctx.fail(SignError.VerifyFailed, file_path, "no trusted fingerprints were given to check the signature against");
     }
 }
 
@@ -633,22 +613,27 @@ pub const VerifyFileResult = struct {
     }
 };
 
+fn readFailure(ctx: *Context, err: anyerror, file_path: []const u8) SignError {
+    return ctx.failFmt(SignError.FileSystem, file_path, "failed to read the signed file ({s})", .{@errorName(err)});
+}
+
 fn readWholeFile(ctx: *Context, file_path: []const u8) SignError![]u8 {
     const io = path_mod.currentIo();
     var file = std.Io.Dir.openFileAbsolute(io, file_path, .{}) catch |err| {
-        return switch (err) {
-            error.AccessDenied, error.PermissionDenied => SignError.PermissionDenied,
-            else => SignError.FileSystem,
+        const failure: SignError = switch (err) {
+            error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+            else => error.FileSystem,
         };
+        return ctx.failFmt(failure, file_path, "failed to open the signed file ({s})", .{@errorName(err)});
     };
     defer file.close(io);
 
-    const stat = file.stat(io) catch return SignError.FileSystem;
+    const stat = file.stat(io) catch |err| return readFailure(ctx, err, file_path);
     const buffer = ctx.allocator.alloc(u8, @intCast(stat.size)) catch return SignError.OutOfMemory;
     errdefer ctx.allocator.free(buffer);
 
-    const n = file.readPositionalAll(io, buffer, 0) catch return SignError.FileSystem;
-    if (n != stat.size) return SignError.FileSystem;
+    const n = file.readPositionalAll(io, buffer, 0) catch |err| return readFailure(ctx, err, file_path);
+    if (n != stat.size) return ctx.fail(SignError.FileSystem, file_path, "the signed file changed while it was read");
 
     return buffer;
 }
@@ -676,19 +661,15 @@ pub fn verifyWithTrustedFingerprints(
     all_keys: []const LoadedKey,
 ) SignError!VerifyFileResult {
     var file_path_abs_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const file_path_abs = path_mod.resolveToAbsolutePath(file_path, &file_path_abs_buf) catch {
-        return SignError.FileSystem;
-    };
+    const file_path_abs = path_mod.resolveToAbsolutePath(file_path, &file_path_abs_buf) catch |err| return resolveFailure(ctx, err, file_path);
 
     // Read the whole file once; hash and, on success, return the exact same
     // bytes so callers never need a second, separately-timed read.
     const file_bytes = try readWholeFile(ctx, file_path_abs);
     errdefer ctx.allocator.free(file_bytes);
 
-    const file_hash_hex = hash.calculateBytesHash(ctx.allocator, file_bytes) catch return SignError.OutOfMemory;
-    defer ctx.allocator.free(file_hash_hex);
     var file_hash: [32]u8 = undefined;
-    _ = std.fmt.hexToBytes(&file_hash, file_hash_hex) catch return SignError.InvalidInput;
+    std.crypto.hash.Blake3.hash(file_bytes, &file_hash, .{});
 
     const result = try verifyMsgWithTrustedFingerprints(
         ctx,
@@ -737,16 +718,13 @@ pub fn verifyManifestWithTrustedFingerprints(
     trusted_fingerprints: []const []const u8,
     all_keys: []const LoadedKey,
 ) SignError!VerifyManifestResult {
-    const manifest_bytes = sign_io.readRawFile(manifest_path) catch |e| {
-        return mapIOReadError(e);
-    };
-    defer std.heap.page_allocator.free(manifest_bytes);
+    const manifest_bytes = sign_io.readRawFile(ctx, manifest_path, "manifest") catch |e| return mapIOReadError(ctx, e);
+    errdefer ctx.allocator.free(manifest_bytes);
 
-    const signature_bytes = sign_io.readRawFile(signature_path) catch |e| {
-        return mapIOReadError(e);
-    };
-    defer std.heap.page_allocator.free(signature_bytes);
-    const signature = try decodeManifestSignature(signature_bytes, format);
+    const signature_bytes = sign_io.readRawFile(ctx, signature_path, "signature file") catch |e| return mapIOReadError(ctx, e);
+    defer ctx.allocator.free(signature_bytes);
+    const signature = decodeManifestSignature(signature_bytes, format) catch |err|
+        return ctx.fail(err, signature_path, "not a signature of the kind this manifest format uses");
 
     const message = switch (format) {
         .legacy_raw => manifest_bytes,
@@ -754,14 +732,11 @@ pub fn verifyManifestWithTrustedFingerprints(
     };
     defer if (format == .domain_v2) ctx.allocator.free(message);
 
-    const owned_bytes = ctx.allocator.dupe(u8, manifest_bytes) catch return SignError.OutOfMemory;
-    errdefer ctx.allocator.free(owned_bytes);
-
-    try requireTrustedFingerprints(ctx, trusted_fingerprints);
+    try requireTrustedFingerprints(ctx, manifest_path, trusted_fingerprints);
     const result = try verifyMsgAgainstTrustedKeys(ctx, all_keys, trusted_fingerprints, message, signature);
     return VerifyManifestResult{
         .verifying_fingerprint = result.verifying_fingerprint,
-        .manifest_bytes = owned_bytes,
+        .manifest_bytes = manifest_bytes,
     };
 }
 
@@ -779,7 +754,7 @@ test "verifyManifestWithTrustedFingerprints returns manifest bytes usable after 
 
     const secret_key_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, ".mere", "keys", "mere.key" });
     defer ctx.allocator.free(secret_key_path);
-    const secret_key = try SecretKey.loadFromFile(secret_key_path);
+    const secret_key = try SecretKey.loadFromFile(ctx, secret_key_path);
     const public_key = secret_key.derivePublicKey();
     const fingerprint = try public_key.fingerprint(ctx.allocator);
     defer ctx.allocator.free(fingerprint);
@@ -830,18 +805,12 @@ fn verifyMsgWithTrustedFingerprints(
     trusted_fingerprints: []const []const u8,
     all_keys: []const LoadedKey,
 ) SignError!VerifyWithFingerprintResult {
-    try requireTrustedFingerprints(ctx, trusted_fingerprints);
+    try requireTrustedFingerprints(ctx, file_path, trusted_fingerprints);
 
     // Load signature
-    const signature = try resolveAndLoadSignature(file_path, signature_path);
+    const signature = try resolveAndLoadSignature(ctx, file_path, signature_path);
 
-    const result = verifyMsgAgainstTrustedKeys(ctx, all_keys, trusted_fingerprints, msg, &signature) catch |err| {
-        if (err == SignError.VerifyFailed) {
-            ctx.debug("verifyMsgWithTrustedFingerprints: no trusted key verified the signature", .{});
-        }
-        return err;
-    };
-    return result;
+    return verifyMsgAgainstTrustedKeys(ctx, all_keys, trusted_fingerprints, msg, &signature);
 }
 
 // Unit tests
@@ -938,6 +907,7 @@ test "handle malformed inputs" {
         std.testing.allocator.destroy(test_env);
     }
     var ctx = test_env.ctx;
+    defer ctx.resetDiagnostics();
 
     // Test invalid key files
     {
@@ -949,7 +919,7 @@ test "handle malformed inputs" {
         try invalid_pub_file.writeStreamingAll(path_mod.currentIo(), "too short");
         invalid_pub_file.close(path_mod.currentIo());
 
-        try testing.expectError(SignError.InvalidKey, PublicKey.loadFromFile(invalid_pub_path));
+        try testing.expectError(SignError.InvalidKey, PublicKey.loadFromFile(&ctx, invalid_pub_path));
     }
 
     // Test invalid signature file
@@ -993,6 +963,7 @@ test "verifySignature fails when file is mutated concurrently" {
         std.testing.allocator.destroy(test_env);
     }
     var ctx = test_env.ctx;
+    defer ctx.resetDiagnostics();
 
     const test_file_path = try std.fs.path.join(testing.allocator, &.{ test_env.path, "concurrent-verify.bin" });
     defer testing.allocator.free(test_file_path);
@@ -1107,6 +1078,7 @@ test "generateAndSaveKeyPair creates directory and saves keys" {
 
     // Use the context from the test environment
     var ctx = test_env.ctx;
+    defer ctx.resetDiagnostics();
 
     // Create a subdirectory path for testing
     const key_dir = try std.fs.path.join(testing.allocator, &.{ test_env.path, "keys/subdir" });
@@ -1147,6 +1119,7 @@ test "generateAndSaveKeyPair with existing directory" {
 
     // Use the context from the test environment
     var ctx = test_env.ctx;
+    defer ctx.resetDiagnostics();
 
     // Create a directory path for testing
     const key_dir = try std.fs.path.join(testing.allocator, &.{ test_env.path, "existing_dir" });
@@ -1182,6 +1155,7 @@ test "generateAndSaveKeyPair with absolute path" {
 
     // Use the context from the test environment
     var ctx = test_env.ctx;
+    defer ctx.resetDiagnostics();
 
     // Create an absolute directory path for testing
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1220,6 +1194,7 @@ test "generateAndSaveKeyPair does not overwrite existing key files" {
 
     // Use the context from the test environment
     var ctx = test_env.ctx;
+    defer ctx.resetDiagnostics();
 
     // Create a directory path for testing
     const key_dir = try std.fs.path.join(testing.allocator, &.{ test_env.path, "key_dir_no_overwrite" });
@@ -1286,6 +1261,7 @@ test "generateAndSaveKeyPair leaves no partial files on failure" {
     }
 
     var ctx = test_env.ctx;
+    defer ctx.resetDiagnostics();
 
     const key_dir = try std.fs.path.join(testing.allocator, &.{ test_env.path, "key_dir_partial_failure" });
     defer testing.allocator.free(key_dir);
@@ -1381,6 +1357,7 @@ test "signFile with relative paths" {
 
     // Use the context from the test environment
     var ctx = test_env.ctx;
+    defer ctx.resetDiagnostics();
 
     // Create a test file to sign
     const test_file_path = try std.fs.path.join(testing.allocator, &.{ test_env.path, "rel_test_file.txt" });
@@ -1542,6 +1519,7 @@ test "writeSignatureFileWithResolver produces valid signature" {
 
     // Use the context from the test environment
     var ctx = test_env.ctx;
+    defer ctx.resetDiagnostics();
 
     // Create a test file to sign
     const test_file_path = try std.fs.path.join(testing.allocator, &.{ test_env.path, "test_file_bytes.txt" });
@@ -1712,8 +1690,8 @@ test "standardized error handling" {
     defer testing.allocator.free(nonexistent_file);
 
     // Test FileSystem error for missing files
-    try testing.expectError(SignError.FileSystem, PublicKey.loadFromFile(nonexistent_file));
-    try testing.expectError(SignError.FileSystem, SecretKey.loadFromFile(nonexistent_file));
+    try testing.expectError(SignError.FileSystem, PublicKey.loadFromFile(&test_env.ctx, nonexistent_file));
+    try testing.expectError(SignError.FileSystem, SecretKey.loadFromFile(&test_env.ctx, nonexistent_file));
 
     // Test 3: InvalidKey error for malformed keys
     const invalid_key_path = try std.fs.path.join(testing.allocator, &.{ test_env.path, "invalid.key" });
@@ -1724,7 +1702,7 @@ test "standardized error handling" {
     try invalid_key_file.writeStreamingAll(path_mod.currentIo(), "invalid key content");
     invalid_key_file.close(path_mod.currentIo());
 
-    try testing.expectError(SignError.InvalidKey, SecretKey.loadFromFile(invalid_key_path));
+    try testing.expectError(SignError.InvalidKey, SecretKey.loadFromFile(&test_env.ctx, invalid_key_path));
 
     // Test 4: VerifyFailed error for signature verification
     // Generate a valid key pair
@@ -1812,6 +1790,7 @@ test "Property 2: Diagnostic Context Preservation in sign module error propagati
             testing.allocator.destroy(test_env);
         }
         var ctx = test_env.ctx;
+        defer ctx.resetDiagnostics();
 
         switch (i) {
             0 => {
@@ -1850,7 +1829,7 @@ test "Property 2: Diagnostic Context Preservation in sign module error propagati
                 try invalid_pub_file.writeStreamingAll(path_mod.currentIo(), "too short");
                 invalid_pub_file.close(path_mod.currentIo());
 
-                try testing.expectError(SignError.InvalidKey, PublicKey.loadFromFile(invalid_pub_path));
+                try testing.expectError(SignError.InvalidKey, PublicKey.loadFromFile(&ctx, invalid_pub_path));
             },
             3 => {
                 // Test 4: Load invalid secret key file (too short)
@@ -1861,7 +1840,7 @@ test "Property 2: Diagnostic Context Preservation in sign module error propagati
                 try invalid_sec_file.writeStreamingAll(path_mod.currentIo(), "too short");
                 invalid_sec_file.close(path_mod.currentIo());
 
-                try testing.expectError(SignError.InvalidKey, SecretKey.loadFromFile(invalid_sec_path));
+                try testing.expectError(SignError.InvalidKey, SecretKey.loadFromFile(&ctx, invalid_sec_path));
             },
             4 => {
                 // Test 5: Verify bytes with invalid signature
@@ -1903,7 +1882,7 @@ test "SecretKey.loadFromFile rejects mismatched embedded public key" {
     defer file.close(path_mod.currentIo());
     try file.writeStreamingAll(path_mod.currentIo(), tampered[0..]);
 
-    try testing.expectError(SignError.InvalidKey, SecretKey.loadFromFile(key_path));
+    try testing.expectError(SignError.InvalidKey, SecretKey.loadFromFile(&test_env.ctx, key_path));
 }
 
 // Spec #5: Public key fingerprint computation
@@ -1970,10 +1949,10 @@ test "scanKeyDirectory loads keys from directory" {
     }
 
     // Scan the directory
-    var loaded_keys = try scanKeyDirectory(testing.allocator, keys_dir);
+    var loaded_keys = try scanKeyDirectory(&test_env.ctx, keys_dir, .warn);
     defer {
-        for (loaded_keys.items) |*k| k.deinit(testing.allocator);
-        loaded_keys.deinit(testing.allocator);
+        for (loaded_keys.items) |*k| k.deinit(test_env.ctx.allocator);
+        loaded_keys.deinit(test_env.ctx.allocator);
     }
 
     // Should have loaded exactly 2 keys
@@ -1988,7 +1967,9 @@ test "scanKeyDirectory loads keys from directory" {
 test "scanKeyDirectory returns empty for nonexistent directory" {
     const testing = std.testing;
 
-    var loaded_keys = try scanKeyDirectory(testing.allocator, "/nonexistent/path/keys");
+    var ctx = Context.init(testing.allocator, "/");
+    defer ctx.deinit();
+    var loaded_keys = try scanKeyDirectory(&ctx, "/nonexistent/path/keys", .warn);
     defer {
         for (loaded_keys.items) |*k| k.deinit(testing.allocator);
         loaded_keys.deinit(testing.allocator);
@@ -2018,12 +1999,12 @@ test "scanKeyDirectory returns PermissionDenied for unreadable directory" {
     try restricted.setPermissions(path_mod.currentIo(), .fromMode(0o000));
     defer restricted.setPermissions(path_mod.currentIo(), .fromMode(0o755)) catch {};
 
-    const result = scanKeyDirectory(testing.allocator, keys_dir);
+    const result = scanKeyDirectory(&test_env.ctx, keys_dir, .warn);
     if (result) |loaded_keys| {
         var success = loaded_keys;
         defer {
-            for (success.items) |*k| k.deinit(testing.allocator);
-            success.deinit(testing.allocator);
+            for (success.items) |*k| k.deinit(test_env.ctx.allocator);
+            success.deinit(test_env.ctx.allocator);
         }
         return error.TestExpectedError;
     } else |err| {
@@ -2043,6 +2024,7 @@ test "verifyWithTrustedFingerprints succeeds with matching fingerprint" {
     }
 
     var ctx = test_env.ctx;
+    defer ctx.resetDiagnostics();
 
     // Create user keys directory (test home_dir is test_env.path)
     const keys_dir = try std.fs.path.join(testing.allocator, &.{ test_env.path, ".mere", "keys" });
@@ -2162,6 +2144,7 @@ test "verifyWithTrustedFingerprints fails with empty fingerprint list" {
     }
 
     var ctx = test_env.ctx;
+    defer ctx.resetDiagnostics();
 
     const test_file = try std.fs.path.join(testing.allocator, &.{ test_env.path, "testfile.txt" });
     defer testing.allocator.free(test_file);
@@ -2197,8 +2180,8 @@ test "SecretKey.derivePublicKey extracts correct public key" {
 }
 
 fn readHexFixture(allocator: std.mem.Allocator, fixture_path: []const u8) ![]u8 {
-    const hex_file = try sign_io.readRawFile(fixture_path);
-    defer std.heap.page_allocator.free(hex_file);
+    const hex_file = try std.Io.Dir.cwd().readFileAlloc(path_mod.currentIo(), fixture_path, allocator, .limited(1024 * 1024));
+    defer allocator.free(hex_file);
     const hex = std.mem.trim(u8, hex_file, "\r\n");
     const bytes = try allocator.alloc(u8, hex.len / 2);
     errdefer allocator.free(bytes);
@@ -2350,4 +2333,131 @@ test "manifest signature formats reject substitution and malformed envelopes" {
     @memcpy(&malformed, envelope);
     std.mem.writeInt(u16, malformed[10..12], 99, .little);
     try std.testing.expectError(SignError.VerifyFailed, decodeManifestSignature(&malformed, .domain_v2));
+}
+
+test "a signature that cannot be checked says why" {
+    const testing = std.testing;
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+    const file = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "data" });
+    defer ctx.allocator.free(file);
+
+    const kp = try generateKeyPair();
+    const fp = try kp.public_key.fingerprint(ctx.allocator);
+    defer ctx.allocator.free(fp);
+    const trusted = [_][]const u8{fp};
+    const keys = [_]LoadedKey{.{ .public_key = kp.public_key, .fingerprint = fp, .path = "test.pub" }};
+
+    try testing.expectError(SignError.FileSystem, verifyWithTrustedFingerprints(ctx, file, null, &trusted, &keys));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = file, .details = "failed to open the signed file (FileNotFound)" });
+
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "data", .data = "content" });
+    try testing.expectError(SignError.VerifyFailed, verifyWithTrustedFingerprints(ctx, file, null, &.{}, &keys));
+    try errors.expectExplained(ctx, error.VerifyFailed, .{ .subject = file, .details = "no trusted fingerprints" });
+
+    try testing.expectError(SignError.FileSystem, verifyWithTrustedFingerprints(ctx, file, null, &trusted, &keys));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "data.sig", .details = "failed to open the signature file (FileNotFound)" });
+
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "data.sig", .data = "short" });
+    try testing.expectError(SignError.VerifyFailed, verifyWithTrustedFingerprints(ctx, file, null, &trusted, &keys));
+    try errors.expectExplained(ctx, error.VerifyFailed, .{ .subject = "data.sig", .details = "64 bytes" });
+
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "data.sig", .data = &@as([signature_len]u8, @splat(1)) });
+    try testing.expectError(SignError.VerifyFailed, verifyWithTrustedFingerprints(ctx, file, null, &trusted, &keys));
+    try errors.expectExplained(ctx, error.VerifyFailed, .{ .details = "did not verify with any of the 1 trusted key(s)" });
+}
+
+test "a damaged public key is skipped with a warning that names it" {
+    const testing = std.testing;
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    ctx.home_dir = null;
+    try test_env.tmp.dir.createDirPath(path_mod.currentIo(), "mere/keys");
+    try test_env.tmp.dir.writeFile(path_mod.currentIo(), .{ .sub_path = "mere/keys/cut.pub", .data = "MEREKEY" });
+
+    var probe = th.LogProbe{ .needle = "mere/keys/cut.pub cannot be used (not a Mere public key file" };
+    ctx.setEmitter(&probe.emitter);
+    var keys = try loadAllKeys(ctx);
+    defer keys.deinit(ctx.allocator);
+    try testing.expectEqual(@as(usize, 0), keys.items.len);
+    try testing.expectEqual(@as(usize, 1), probe.seen);
+    // The skipped key must not explain a later failure.
+    try testing.expect(ctx.diagnostic_context == null);
+}
+
+test "key generation says which file is in the way" {
+    const testing = std.testing;
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "taken" });
+    defer ctx.allocator.free(dir);
+    try test_env.tmp.dir.createDirPath(path_mod.currentIo(), "taken");
+    try test_env.tmp.dir.writeFile(path_mod.currentIo(), .{ .sub_path = "taken/mere.key", .data = "" });
+    try testing.expectError(SignError.FileSystem, generateAndSaveKeyPair(ctx, dir));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "taken/mere.key", .details = "already exists" });
+}
+
+test "key generation keeps a key file it cannot read" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+    const dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "locked" });
+    defer ctx.allocator.free(dir);
+    try test_env.tmp.dir.createDirPath(io, "locked");
+    for ([_][]const u8{ "locked/mere.key", "locked/mere.pub" }) |name| {
+        const file = try test_env.tmp.dir.createFile(io, name, .{ .permissions = .fromMode(0) });
+        const before = try file.stat(io);
+        file.close(io);
+
+        try std.testing.expectError(SignError.FileSystem, generateAndSaveKeyPair(ctx, dir));
+        try errors.expectExplained(ctx, error.FileSystem, .{ .subject = name, .details = "already exists" });
+        const after = try test_env.tmp.dir.statFile(io, name, .{});
+        try std.testing.expectEqual(before.inode, after.inode);
+        try test_env.tmp.dir.deleteFile(io, name);
+        // Nothing of the failed attempt is left either.
+        var left = try test_env.tmp.dir.openDir(io, "locked", .{ .iterate = true });
+        defer left.close(io);
+        var it = left.iterate();
+        try std.testing.expect(try it.next(io) == null);
+    }
+}
+
+test "a public key that is not a regular file is skipped with a warning" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    ctx.home_dir = null;
+    try test_env.tmp.dir.createDirPath(path_mod.currentIo(), "mere/keys");
+    try test_env.tmp.dir.symLink(path_mod.currentIo(), "/elsewhere.pub", "mere/keys/link.pub", .{});
+    var probe = th.LogProbe{ .needle = "mere/keys/link.pub cannot be used (not a regular file)" };
+    ctx.setEmitter(&probe.emitter);
+    var keys = try loadAllKeys(ctx);
+    defer keys.deinit(ctx.allocator);
+    try std.testing.expectEqual(@as(usize, 1), probe.seen);
 }

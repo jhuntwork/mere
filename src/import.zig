@@ -189,12 +189,9 @@ fn verifyManifestSignatureAndGetBytes(
     };
 
     const result = sign.verifyManifestWithTrustedFingerprints(ctx, manifest_path, sig_path, format.signatureFormat(), trusted_fingerprints, loaded_keys) catch |err| {
-        ctx.debug("manifest signature verification failed: {}", .{err});
-        ctx.setDiagnosticContextFmt(manifest_path, "manifest signature verification failed ({d} trusted key{s} tried)", .{
-            trusted_fingerprints.len,
-            if (trusted_fingerprints.len == 1) "" else "s",
-        });
-        return ImportError.SignatureInvalid;
+        if (err == error.OutOfMemory) return ImportError.OutOfMemory;
+        const failure = ctx.remapOrFail(err, ImportError.SignatureInvalid, manifest_path, "manifest signature verification failed");
+        return ctx.addContext(failure, "checking the signature of the package manifest", .{});
     };
 
     ctx.debug("manifest signature verified successfully by key: {s}", .{result.verifying_fingerprint});
@@ -596,7 +593,12 @@ fn prepareVerifiedImport(ctx: *Context, final_pkg_path: []const u8) !PreparedImp
         extract_res.temp.cleanup();
     }
 
-    var trusted_fingerprints = try collectTrustedFingerprintsForImport(ctx);
+    var loaded_keys = try sign.loadAllKeys(ctx);
+    defer {
+        for (loaded_keys.items) |*key| key.deinit(ctx.allocator);
+        loaded_keys.deinit(ctx.allocator);
+    }
+    var trusted_fingerprints = try collectTrustedFingerprintsForImport(ctx, loaded_keys.items);
     defer {
         for (trusted_fingerprints.items) |fp| {
             ctx.allocator.free(fp);
@@ -606,11 +608,6 @@ fn prepareVerifiedImport(ctx: *Context, final_pkg_path: []const u8) !PreparedImp
 
     if (trusted_fingerprints.items.len == 0) {
         return ctx.fail(ImportError.SignatureInvalid, final_pkg_path, "no trusted keys available for manifest signature verification");
-    }
-    var loaded_keys = try sign.loadAllKeys(ctx);
-    defer {
-        for (loaded_keys.items) |*key| key.deinit(ctx.allocator);
-        loaded_keys.deinit(ctx.allocator);
     }
 
     // Verify the manifest signature first, and build the package directly
@@ -662,7 +659,7 @@ fn validatePackageArchiveFormat(ctx: *Context, pkg_path: []const u8) !void {
     }
 }
 
-fn collectTrustedFingerprintsForImport(ctx: *Context) !std.ArrayList([]const u8) {
+fn collectTrustedFingerprintsForImport(ctx: *Context, loaded_keys: []const sign.LoadedKey) !std.ArrayList([]const u8) {
     var trusted_fingerprints: std.ArrayList([]const u8) = .empty;
     errdefer {
         for (trusted_fingerprints.items) |fp| {
@@ -675,27 +672,25 @@ fn collectTrustedFingerprintsForImport(ctx: *Context) !std.ArrayList([]const u8)
     // is different: dropping a key silently would shrink the trusted set, so
     // it is reported rather than skipped.
     if (ctx.signing_key_path) |key_path| {
-        if (sign.SecretKey.loadFromFile(key_path)) |secret_key| {
-            const pub_key = secret_key.derivePublicKey();
-            try appendFingerprint(ctx, &trusted_fingerprints, &pub_key);
-        } else |_| {
-            if (sign.PublicKey.loadFromFile(key_path)) |pub_key| {
-                try appendFingerprint(ctx, &trusted_fingerprints, &pub_key);
-            } else |_| {}
+        const prior_record = ctx.diagnostic_context;
+        const signing_key: ?sign.PublicKey = if (sign.SecretKey.loadFromFile(ctx, key_path)) |secret_key|
+            secret_key.derivePublicKey()
+        else |secret_err| blk: {
+            const why = ctx.reasonFor(secret_err);
+            break :blk sign.PublicKey.loadFromFile(ctx, key_path) catch |public_err| {
+                ctx.debug("the signing key {s} is not trusted for this import: {s}; {s}", .{ key_path, why, ctx.reasonFor(public_err) });
+                break :blk null;
+            };
+        };
+        ctx.diagnostic_context = prior_record;
+        if (signing_key) |key| {
+            const fp = try key.fingerprint(ctx.allocator);
+            errdefer ctx.allocator.free(fp);
+            try trusted_fingerprints.append(ctx.allocator, fp);
         }
     }
 
-    var loaded_keys = sign.loadAllKeys(ctx) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => std.ArrayList(sign.LoadedKey).empty,
-    };
-    defer {
-        for (loaded_keys.items) |*key| {
-            key.deinit(ctx.allocator);
-        }
-        loaded_keys.deinit(ctx.allocator);
-    }
-    for (loaded_keys.items) |loaded_key| {
+    for (loaded_keys) |loaded_key| {
         const fp_copy = try ctx.allocator.dupe(u8, loaded_key.fingerprint);
         errdefer ctx.allocator.free(fp_copy);
         try trusted_fingerprints.append(ctx.allocator, fp_copy);
@@ -704,24 +699,14 @@ fn collectTrustedFingerprintsForImport(ctx: *Context) !std.ArrayList([]const u8)
     return trusted_fingerprints;
 }
 
-/// Add the fingerprint of `pub_key`, if it can be computed, to the list.
-fn appendFingerprint(ctx: *Context, list: *std.ArrayList([]const u8), pub_key: *const sign.PublicKey) !void {
-    const fp = pub_key.fingerprint(ctx.allocator) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return,
-    };
-    errdefer ctx.allocator.free(fp);
-    try list.append(ctx.allocator, fp);
-}
-
 fn resolveOrBootstrapRepoDir(ctx: *Context, repo_name_or_path: []const u8) !RepoSourceResult {
     if (resolveRepoSource(ctx, repo_name_or_path)) |resolve_result| {
         return resolve_result;
     } else |err| {
         if (err != ImportError.PackageNotFound) return err;
 
-        const resolved_key = sign.resolveSigningKey(ctx, null) catch {
-            return ctx.fail(ImportError.PackageNotFound, repo_name_or_path, "signing key resolution failed");
+        const resolved_key = sign.resolveSigningKey(ctx, null) catch |key_err| {
+            return ctx.remapOrFail(key_err, ImportError.PackageNotFound, repo_name_or_path, "signing key resolution failed");
         };
         defer ctx.allocator.free(resolved_key);
 
@@ -1346,7 +1331,7 @@ test "packages with invalid manifest format" {
     // instead of exercising the decode-failure path this test targets.
     const default_secret_key_path = try std.fs.path.join(std.testing.allocator, &.{ test_env.path, ".mere", "keys", "mere.key" });
     defer std.testing.allocator.free(default_secret_key_path);
-    const default_secret_key = try sign.SecretKey.loadFromFile(default_secret_key_path);
+    const default_secret_key = try sign.SecretKey.loadFromFile(ctx, default_secret_key_path);
     const signature = try sign.signBytes(&default_secret_key.key, invalid_manifest_content);
 
     // Create package archive
@@ -1557,7 +1542,7 @@ test "packages with multiple ELF files" {
     // Use the default key created by createTestEnv() at ~/.mere/keys/mere.key
     const secret_key_path = try std.fs.path.join(std.testing.allocator, &.{ test_env.path, ".mere", "keys", "mere.key" });
     defer std.testing.allocator.free(secret_key_path);
-    const secret_key = try sign.SecretKey.loadFromFile(secret_key_path);
+    const secret_key = try sign.SecretKey.loadFromFile(&ctx, secret_key_path);
 
     // Create manifest
     const pkg_manifest = manifest.PackageManifestV1{
@@ -1839,7 +1824,7 @@ test "packages handles ./manifest.v1 path prefix" {
     // Use the default key created by createTestEnv() at ~/.mere/keys/mere.key
     const secret_key_path = try std.fs.path.join(std.testing.allocator, &.{ test_env.path, ".mere", "keys", "mere.key" });
     defer std.testing.allocator.free(secret_key_path);
-    const secret_key = try sign.SecretKey.loadFromFile(secret_key_path);
+    const secret_key = try sign.SecretKey.loadFromFile(&ctx, secret_key_path);
 
     // Create signed manifest
     const pkg_manifest = manifest.PackageManifestV1{
@@ -1945,7 +1930,7 @@ test "packages prevents SQL injection" {
     // Use the default key created by createTestEnv() at ~/.mere/keys/mere.key
     const secret_key_path = try std.fs.path.join(std.testing.allocator, &.{ test_env.path, ".mere", "keys", "mere.key" });
     defer std.testing.allocator.free(secret_key_path);
-    const secret_key = try sign.SecretKey.loadFromFile(secret_key_path);
+    const secret_key = try sign.SecretKey.loadFromFile(&ctx, secret_key_path);
 
     // Create manifest with SQL injection payload as package name
     const pkg_manifest = manifest.PackageManifestV1{
@@ -2018,7 +2003,7 @@ test "packages allows older created_at during dev import when force-replacing" {
     // Create secret key for signing
     const secret_key_path = try std.fs.path.join(std.testing.allocator, &.{ test_env.path, ".mere", "keys", "mere.key" });
     defer std.testing.allocator.free(secret_key_path);
-    const secret_key = try sign.SecretKey.loadFromFile(secret_key_path);
+    const secret_key = try sign.SecretKey.loadFromFile(&ctx, secret_key_path);
 
     // Helper to create a package with a specific timestamp
     const createPackageWithTimestamp = struct {
@@ -2136,7 +2121,7 @@ test "packages rejects missing projection.v1" {
 
     const secret_key_path = try std.fs.path.join(std.testing.allocator, &.{ test_env.path, ".mere", "keys", "mere.key" });
     defer std.testing.allocator.free(secret_key_path);
-    const secret_key = try sign.SecretKey.loadFromFile(secret_key_path);
+    const secret_key = try sign.SecretKey.loadFromFile(&test_env.ctx, secret_key_path);
 
     const pkg_manifest = manifest.PackageManifestV1{
         .schema_version = 1,
@@ -2169,7 +2154,12 @@ fn sweepTrustedFingerprints(allocator: std.mem.Allocator, key_path: []const u8, 
     ctx.allocator = allocator;
     ctx.signing_key_path = key_path;
 
-    var list = collectTrustedFingerprintsForImport(&ctx) catch return error.OutOfMemory;
+    var keys = sign.loadAllKeys(&ctx) catch return error.OutOfMemory;
+    defer {
+        for (keys.items) |*key| key.deinit(allocator);
+        keys.deinit(allocator);
+    }
+    var list = collectTrustedFingerprintsForImport(&ctx, keys.items) catch return error.OutOfMemory;
     defer {
         for (list.items) |fp| allocator.free(fp);
         list.deinit(allocator);
@@ -2312,4 +2302,27 @@ test "importing says why the repository database cannot be staged" {
     }
     try std.testing.expectError(error.InvalidInput, insertPruneAndCommit(ctx, std.fs.path.dirname(db_path).?, &.{}, false));
     try @import("errors.zig").expectExplained(ctx, error.InvalidInput, .{ .details = "file is not a database" });
+}
+
+test "a manifest signature that cannot be checked says why" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const ctx = &env.ctx;
+    const io = p.currentIo();
+    const format: manifest.Format = .v2;
+    const manifest_path = try std.fs.path.join(ctx.allocator, &.{ env.path, format.manifestFilename() });
+    defer ctx.allocator.free(manifest_path);
+    try p.ensureParent(manifest_path);
+    try env.tmp.dir.writeFile(io, .{ .sub_path = format.manifestFilename(), .data = "manifest" });
+
+    try std.testing.expectError(ImportError.SignatureInvalid, verifyManifestSignatureAndGetBytes(ctx, env.path, &.{"ab"}, &.{}, format));
+    try errors.expectExplained(ctx, error.SignatureInvalid, .{
+        .subject = format.signatureFilename(),
+        .details = "failed to open the signature file (FileNotFound)",
+        .frame = "checking the signature of the package manifest",
+    });
 }

@@ -36,7 +36,9 @@ pub fn genKeypair() CryptoError!Keypair {
 
 pub fn deriveKeypairFromSeed(seed: []const u8) CryptoError!Keypair {
     if (seed.len != seed_len) return CryptoError.InvalidInput;
-    const kp = Ed25519.KeyPair.generateDeterministic(seed[0..seed_len].*) catch return CryptoError.CryptoFailed;
+    const kp = Ed25519.KeyPair.generateDeterministic(seed[0..seed_len].*) catch |err| switch (err) {
+        error.IdentityElement => return CryptoError.InvalidInput,
+    };
     return fromStd(kp);
 }
 
@@ -44,9 +46,13 @@ pub fn deriveKeypairFromSeed(seed: []const u8) CryptoError!Keypair {
 /// the one the seed derives; a mismatched key is refused rather than used.
 pub fn signDetached(secret_key: []const u8, msg: []const u8) CryptoError![signature_len]u8 {
     if (secret_key.len != secret_key_len) return CryptoError.InvalidInput;
-    const kp = Ed25519.KeyPair.generateDeterministic(secret_key[0..seed_len].*) catch return CryptoError.InvalidInput;
+    const kp = Ed25519.KeyPair.generateDeterministic(secret_key[0..seed_len].*) catch |err| switch (err) {
+        error.IdentityElement => return CryptoError.InvalidInput,
+    };
     if (!std.mem.eql(u8, &kp.public_key.toBytes(), secret_key[seed_len..])) return CryptoError.InvalidInput;
-    const signature = kp.sign(msg, null) catch return CryptoError.CryptoFailed;
+    const signature = kp.sign(msg, null) catch |err| switch (err) {
+        error.IdentityElement, error.NonCanonical, error.KeyMismatch, error.WeakPublicKey => return CryptoError.CryptoFailed,
+    };
     return signature.toBytes();
 }
 

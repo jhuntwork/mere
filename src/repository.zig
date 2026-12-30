@@ -55,6 +55,17 @@ pub const Repository = struct {
         return self.sig_path;
     }
 
+    /// The repository error for a failure to sign, keeping its explanation.
+    fn signingFailure(self: Repository, err: sign.SignError) Error {
+        return self.ctx.remapOrFail(err, switch (err) {
+            error.OutOfMemory => Error.OutOfMemory,
+            error.PermissionDenied => Error.PermissionDenied,
+            error.FileSystem => Error.FileSystem,
+            error.InvalidInput => Error.InvalidInput,
+            error.InvalidKey, error.VerifyFailed => Error.SignatureInvalid,
+        }, self.db_path, "failed to sign the repository database");
+    }
+
     pub fn signDb(self: Repository) !void {
         const db_path = self.db_path;
         const sig_path = self.sig_path;
@@ -62,32 +73,17 @@ pub const Repository = struct {
         self.ctx.debug("signing DB: db_path={s} sig_path={s}", .{ db_path, sig_path });
 
         const key_path = sign.resolveSigningKey(self.ctx, null) catch |err| {
-            return switch (err) {
-                error.OutOfMemory => Error.OutOfMemory,
-                error.PermissionDenied => Error.PermissionDenied,
-                error.FileSystem => Error.FileSystem,
-                error.InvalidInput => Error.InvalidInput,
-                error.InvalidKey,
-                error.VerifyFailed,
-                => Error.SignatureInvalid,
-            };
+            return self.signingFailure(err);
         };
         defer self.ctx.allocator.free(key_path);
-        if (!path.fileExists(key_path)) {
-            return Error.SignatureInvalid;
-        }
+        // Any other trouble with the key is explained when it is read.
+        std.Io.Dir.cwd().access(path.currentIo(), key_path, .{}) catch |err| {
+            if (err == error.FileNotFound) return self.ctx.fail(Error.SignatureInvalid, key_path, "there is no signing key here");
+        };
 
         try fault_injection.hit(.repository_before_signature_publish);
         _ = sign.writeSignatureFileWithResolver(self.ctx, db_path, sig_path, null, null) catch |err| {
-            return switch (err) {
-                error.OutOfMemory => Error.OutOfMemory,
-                error.PermissionDenied => Error.PermissionDenied,
-                error.FileSystem => Error.FileSystem,
-                error.InvalidInput => Error.InvalidInput,
-                error.InvalidKey,
-                error.VerifyFailed,
-                => Error.SignatureInvalid,
-            };
+            return self.signingFailure(err);
         };
         try fault_injection.hit(.repository_after_signature_publish);
 
@@ -315,4 +311,51 @@ test "Repository.init read-only does not create missing directory" {
 
     try std.testing.expectError(Error.FileSystem, Repository.init(ctx, missing_repo_dir, true));
     try std.testing.expectError(error.FileNotFound, path.openExistingDir(missing_repo_dir));
+}
+
+test "signing a repository names the key that is missing or damaged" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const repo_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "repo" });
+    defer ctx.allocator.free(repo_dir);
+    var repo = try Repository.init(ctx, repo_dir, false);
+    defer repo.deinit();
+    const key = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "own.key" });
+    defer ctx.allocator.free(key);
+    ctx.signing_key_path = key;
+
+    try std.testing.expectError(Error.SignatureInvalid, repo.signDb());
+    try errors.expectExplained(ctx, error.SignatureInvalid, .{ .subject = "own.key", .details = "there is no signing key here" });
+
+    try test_env.tmp.dir.writeFile(path.currentIo(), .{ .sub_path = "own.key", .data = "MEREKEY" });
+    try std.testing.expectError(Error.SignatureInvalid, repo.signDb());
+    try errors.expectExplained(ctx, error.SignatureInvalid, .{ .subject = "own.key", .details = "not a Mere secret key file" });
+}
+
+test "signing a repository says when the key cannot be read" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const repo_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "repo" });
+    defer ctx.allocator.free(repo_dir);
+    var repo = try Repository.init(ctx, repo_dir, false);
+    defer repo.deinit();
+    const key = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "locked.key" });
+    defer ctx.allocator.free(key);
+    ctx.signing_key_path = key;
+    const file = try test_env.tmp.dir.createFile(path.currentIo(), "locked.key", .{ .permissions = .fromMode(0) });
+    file.close(path.currentIo());
+
+    try std.testing.expectError(Error.PermissionDenied, repo.signDb());
+    try errors.expectExplained(ctx, error.PermissionDenied, .{ .subject = "locked.key", .details = "failed to open the secret key file (AccessDenied)" });
 }

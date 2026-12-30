@@ -435,7 +435,7 @@ pub fn setupTestImport(
     // Use the default key created by createTestEnv() at ~/.mere/keys/mere.key
     // This ensures loadAllKeys() will find the key when verifying
     const secret_key_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, ".mere", "keys", "mere.key" });
-    const secret_key = try sign.SecretKey.loadFromFile(secret_key_path);
+    const secret_key = try sign.SecretKey.loadFromFile(ctx, secret_key_path);
 
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
     try manifest.writeManifest(ctx, content_dir, &pkg_manifest, &secret_key.key);
@@ -766,7 +766,7 @@ pub fn setupBusyboxRepo(test_env: *TestEnv) !TestRepoSetup {
         .content_hash = content_hash_bytes,
     };
 
-    const secret_key = try sign.SecretKey.loadFromFile(key_path);
+    const secret_key = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_staging, &pkg_manifest, &secret_key.key);
     var projection = try projection_index.deriveFromPayload(ctx.allocator, pkg_staging);
     defer projection.deinit();
