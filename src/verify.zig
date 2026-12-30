@@ -336,6 +336,15 @@ fn verifyStore(
                 result.store_issues += 1;
                 try addIssue(ctx, result, .store, entry_path, "computed store hash does not match manifest content hash");
             }
+            const index_matches = store.projectionIndexMatches(ctx, entry_path) catch {
+                result.store_issues += 1;
+                try addIssue(ctx, result, .store, entry_path, "failed to check projection.v1");
+                continue;
+            };
+            if (!index_matches) {
+                result.store_issues += 1;
+                try addIssue(ctx, result, .store, entry_path, "projection.v1 is missing or does not match the package payload");
+            }
         }
     }
 }

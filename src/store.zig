@@ -6,6 +6,7 @@ const path_mod = @import("path.zig");
 const path_safety = @import("path_safety.zig");
 const hash_mod = @import("hash.zig");
 const manifest = @import("manifest.zig");
+const projection_index = @import("projection_index.zig");
 const fault_injection = @import("fault_injection.zig");
 
 /// Store operations error set
@@ -52,6 +53,110 @@ pub fn verifyObjectContent(
         return ctx.fail(error.CorruptData, store_path, "store content hash mismatch");
     }
     return outcome;
+}
+
+/// Whether an object's `projection.v1` lists exactly the paths in its
+/// payload. False when it is missing, malformed or not a regular file too. The
+/// index decides which paths a profile gets, but it is excluded from the
+/// content hash, so `verifyObjectContent` says nothing about it.
+pub fn projectionIndexMatches(ctx: *Context, store_path: []const u8) ContentError!bool {
+    const is_file = projectionIndexIsFile(store_path) catch |err| {
+        return ctx.failFmt(mapIndexFsError(err), store_path, "failed to examine projection.v1: {s}", .{@errorName(err)});
+    };
+    if (!is_file) return false;
+    var recorded = projection_index.readFile(ctx.allocator, store_path) catch |err| {
+        if (err == error.InvalidInput) return false;
+        return ctx.failFmt(mapProjectionError(err), store_path, "failed to read projection.v1: {s}", .{@errorName(err)});
+    };
+    defer recorded.deinit();
+    var derived = projection_index.deriveFromPayload(ctx.allocator, store_path) catch |err| {
+        return ctx.failFmt(mapProjectionError(err), store_path, "failed to list the payload's paths: {s}", .{@errorName(err)});
+    };
+    defer derived.deinit();
+    return recorded.eql(&derived);
+}
+
+fn projectionIndexIsFile(store_path: []const u8) !bool {
+    const io = path_mod.currentIo();
+    var meta = openMetaDir(store_path) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => return false,
+        else => return err,
+    };
+    defer meta.close(io);
+    const stat = meta.statFile(io, std.fs.path.basename(manifest.PROJECTION_FILENAME), .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return stat.kind == .file;
+}
+
+/// Open an object's `.mere` directory, following no symlink to it.
+fn openMetaDir(store_path: []const u8) !std.Io.Dir {
+    const io = path_mod.currentIo();
+    // Opened for iteration, which gives a descriptor that can change the
+    // directory's mode; the default open uses O_PATH.
+    const options: std.Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
+    var object = try std.Io.Dir.openDirAbsolute(io, store_path, options);
+    defer object.close(io);
+    return object.openDir(io, manifest.META_DIR, options);
+}
+
+/// Replace an object's `projection.v1` with one derived from its payload. The
+/// caller has verified the payload, and makes the object read-only afterwards.
+///
+/// The object may belong to another user while this runs as root, and the
+/// content hash does not cover the index or, for older packages, anything in
+/// `.mere`. So no symlink is followed: the old entry is unlinked and a new
+/// file created in its place. An interruption leaves the index missing or
+/// incomplete, which the next admission replaces.
+pub fn rewriteProjectionIndex(ctx: *Context, store_path: []const u8) ContentError!void {
+    var derived = projection_index.deriveFromPayload(ctx.allocator, store_path) catch |err| {
+        return ctx.failFmt(mapProjectionError(err), store_path, "failed to list the payload's paths: {s}", .{@errorName(err)});
+    };
+    defer derived.deinit();
+    const encoded = derived.encode(ctx.allocator) catch |err| {
+        return ctx.failFmt(mapProjectionError(err), store_path, "failed to encode projection.v1: {s}", .{@errorName(err)});
+    };
+    defer ctx.allocator.free(encoded);
+    replaceProjectionIndex(store_path, encoded) catch |err| {
+        return ctx.failFmt(mapIndexFsError(err), store_path, "failed to replace projection.v1: {s}", .{@errorName(err)});
+    };
+}
+
+fn replaceProjectionIndex(store_path: []const u8, encoded: []const u8) !void {
+    const io = path_mod.currentIo();
+    const name = std.fs.path.basename(manifest.PROJECTION_FILENAME);
+    var meta = try openMetaDir(store_path);
+    defer meta.close(io);
+    try addOwnerWrite(io, meta);
+    meta.deleteFile(io, name) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
+    var file = try meta.createFile(io, name, .{ .exclusive = true });
+    defer file.close(io);
+    // Whatever the umask, every user must be able to read the index.
+    try file.setPermissions(io, .fromMode(0o644));
+    try file.writeStreamingAll(io, encoded);
+}
+
+fn mapIndexFsError(err: anyerror) ContentError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+        // `.mere` is a symlink or a file, which no package has.
+        error.NotDir, error.SymLinkLoop => error.CorruptData,
+        else => error.FileSystem,
+    };
+}
+
+fn mapProjectionError(err: projection_index.ProjectionError) ContentError {
+    return switch (err) {
+        error.InvalidInput => error.CorruptData,
+        error.OutOfMemory => error.OutOfMemory,
+        error.PermissionDenied => error.PermissionDenied,
+        error.FileSystem => error.FileSystem,
+    };
 }
 
 /// Whether an existing object must be content-verified before admission.
@@ -1603,4 +1708,72 @@ fn addEntryOwnerWrite(io: std.Io, dir: std.Io.Dir, entry: std.Io.Dir.Walker.Entr
 fn addOwnerWrite(io: std.Io, handle: anytype) !void {
     const st = try handle.stat(io);
     try handle.setPermissions(io, .fromMode(st.permissions.toMode() | 0o200));
+}
+
+test "replacing a projection index follows no symlink out of its place" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+    var root = try path_mod.openExistingDir(test_env.path);
+    defer root.close(io);
+    try root.writeFile(io, .{ .sub_path = "outside", .data = "outside" });
+    try root.createDirPath(io, "outside-dir");
+    try root.writeFile(io, .{ .sub_path = "outside-dir/projection.v1", .data = "outside" });
+
+    // The index is a link out of the object, or to its own payload.
+    for ([_][]const u8{ "../../outside", "../tool", "../../missing" }, 0..) |target, i| {
+        const object = try ctx.allocator.print("{s}/object-{d}", .{ test_env.path, i });
+        defer ctx.allocator.free(object);
+        var dir = try path_mod.makePathAndOpenDir(object);
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "tool", .data = "payload" });
+        try dir.createDirPath(io, manifest.META_DIR);
+        try dir.symLink(io, target, manifest.PROJECTION_FILENAME, .{});
+
+        try std.testing.expect(!try projectionIndexMatches(ctx, object));
+        {
+            const umask = std.os.linux.syscall1(.umask, 0o077);
+            defer _ = std.os.linux.syscall1(.umask, umask);
+            try rewriteProjectionIndex(ctx, object);
+        }
+        try std.testing.expect(try projectionIndexMatches(ctx, object));
+        const stat = try dir.statFile(io, manifest.PROJECTION_FILENAME, .{ .follow_symlinks = false });
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o644), stat.permissions.toMode() & 0o777);
+
+        var buf: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("payload", try dir.readFile(io, "tool", &buf));
+        try std.testing.expectEqualStrings("outside", try root.readFile(io, "outside", &buf));
+        try std.testing.expectError(error.FileNotFound, root.statFile(io, "missing", .{}));
+    }
+
+    // The content hash skips a FIFO, so an index must not vouch for one.
+    {
+        const linux = std.os.linux;
+        const object = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "object-0" });
+        defer ctx.allocator.free(object);
+        var dir = try path_mod.openExistingDir(object);
+        defer dir.close(io);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(dir.handle, "fifo", linux.S.IFIFO | 0o600, 0)));
+        try std.testing.expectError(error.CorruptData, projectionIndexMatches(ctx, object));
+        try errors.expectExplained(ctx, error.CorruptData, .{ .subject = object });
+        ctx.resetDiagnostics();
+    }
+
+    // `.mere` itself is a link: nothing can be repaired in place.
+    const object = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "object-meta" });
+    defer ctx.allocator.free(object);
+    var dir = try path_mod.makePathAndOpenDir(object);
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = "tool", .data = "payload" });
+    try dir.symLink(io, "../outside-dir", manifest.META_DIR, .{});
+    try std.testing.expect(!try projectionIndexMatches(ctx, object));
+    try std.testing.expectError(error.CorruptData, rewriteProjectionIndex(ctx, object));
+    try errors.expectExplained(ctx, error.CorruptData, .{ .subject = object });
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("outside", try root.readFile(io, "outside-dir/projection.v1", &buf));
 }

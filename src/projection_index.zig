@@ -98,6 +98,10 @@ pub const Data = struct {
         const entry_count = std.mem.readInt(u32, input[offset..][0..4], .little);
         offset += 4;
 
+        // Each entry takes at least its length field. Check before reserving
+        // memory for a count the file cannot hold.
+        if (entry_count > (input.len - HEADER_SIZE) / 4) return ProjectionError.InvalidInput;
+
         var data = Data.init(allocator);
         errdefer data.deinit();
 
@@ -153,7 +157,12 @@ pub fn deriveFromPayload(allocator: std.mem.Allocator, dir_path: []const u8) Pro
         };
         if (maybe_entry == null) break;
         const entry = maybe_entry.?;
-        if (entry.kind == .directory) continue;
+        switch (entry.kind) {
+            .directory => continue,
+            .file, .sym_link => {},
+            // The content hash skips anything else, so nothing vouches for it.
+            else => return ProjectionError.InvalidInput,
+        }
         if (isExcludedProjectionPath(entry.path)) continue;
         try validateProjectionPath(entry.path);
         try data.addPath(entry.path);
@@ -339,6 +348,17 @@ test "deriveFromPayload rejects usr/local paths" {
     try local_file.writeStreamingAll(path_mod.currentIo(), "tool");
 
     try std.testing.expectError(ProjectionError.InvalidInput, deriveFromPayload(test_env.ctx.allocator, root));
+}
+
+test "decode rejects an entry count the file cannot hold without reserving memory for it" {
+    var data = Data.init(std.testing.allocator);
+    defer data.deinit();
+    try data.addPath("usr/bin/tool");
+    const encoded = try data.encode(std.testing.allocator);
+    defer std.testing.allocator.free(encoded);
+    std.mem.writeInt(u32, encoded[12..16], std.math.maxInt(u32), .little);
+    // Any allocation would fail with OutOfMemory instead.
+    try std.testing.expectError(ProjectionError.InvalidInput, Data.decode(std.testing.failing_allocator, encoded));
 }
 
 test "projection.v1 round-trips canonical path tables" {

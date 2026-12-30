@@ -3159,6 +3159,11 @@ fn stageAndValidatePayload(
     errdefer ctx.allocator.free(content_hash);
     ctx.debug("content hash from payload and metadata: {s}", .{content_hash});
 
+    // The hash does not cover the index, which decides what a profile gets.
+    if (!try store.projectionIndexMatches(ctx, staging_dir)) {
+        return ctx.fail(error.CorruptData, pkg.name.?, "projection.v1 is missing or does not match the package payload");
+    }
+
     const install_dir = store.constructStorePath(ctx, content_hash, pkg.name.?, pkg.version.?) catch |err| {
         ctx.setDiagnosticContext(staging_dir, "failed to construct store path");
         return switch (err) {
@@ -3185,7 +3190,8 @@ fn stageAndValidatePayload(
 /// Admit an object that is already present in the store. Presence is not
 /// identity: unless the object is already hardened (verified at first
 /// admission and changeable only by root), its content must match
-/// `expected_hash` before it is finalized and referenced by a profile.
+/// `expected_hash` before it is finalized and referenced by a profile. A
+/// projection index that does not match that content is replaced.
 fn admitExistingStoreObject(
     ctx: *Context,
     install_dir: []const u8,
@@ -3202,7 +3208,15 @@ fn admitExistingStoreObject(
 
     // Verify before touching the object. A tampered object is rejected here
     // and is never hardened, so it never acquires the trusted state.
-    if (must_verify) try verifyExistingObject(ctx, install_dir, expected_hash);
+    if (must_verify) {
+        try verifyExistingObject(ctx, install_dir, expected_hash);
+        // The index is derived from the payload, which is now known to be
+        // right. It is replaced only here, before the object is finalized.
+        if (!try store.projectionIndexMatches(ctx, install_dir)) {
+            ctx.debug("replacing the projection index of {s}: it did not match the payload", .{install_dir});
+            try store.rewriteProjectionIndex(ctx, install_dir);
+        }
+    }
 
     try finalizeAdmittedStoreObject(ctx, install_dir, true);
 
@@ -3245,6 +3259,9 @@ fn reverifyHardenedObject(ctx: *Context, install_dir: []const u8, expected_hash:
         return ctx.fail(error.FileSystem, install_dir, "injected read failure during verification after hardening");
     };
     try verifyExistingObject(ctx, install_dir, expected_hash);
+    if (!try store.projectionIndexMatches(ctx, install_dir)) {
+        return ctx.fail(error.CorruptData, install_dir, "projection.v1 changed while the object was being hardened");
+    }
 }
 
 fn verifyExistingObject(ctx: *Context, install_dir: []const u8, expected_hash: []const u8) !void {
@@ -5488,6 +5505,7 @@ test "store admission publication failures retain the boundary and retries verif
             var payload = try path.makePathAndOpenFile(payload_path);
             defer payload.close(path.currentIo());
             try payload.writeStreamingAll(path.currentIo(), body);
+            try writeProjectionForPackageDir(test_ctx.allocator, dir);
             return hash.calculateStoreContentHash(test_ctx.allocator, dir, null);
         }
     }.run;
@@ -5790,6 +5808,14 @@ fn writeProjectionForPackageDir(allocator: std.mem.Allocator, package_dir: []con
     try projection_index.writeFile(allocator, package_dir, &projection);
 }
 
+fn writeProjectionPaths(allocator: std.mem.Allocator, package_dir: []const u8, paths: []const []const u8) !void {
+    var projection = projection_index.Data.init(allocator);
+    defer projection.deinit();
+    for (paths) |index_path| try projection.addPath(index_path);
+    try projection.canonicalize();
+    try projection_index.writeFile(allocator, package_dir, &projection);
+}
+
 fn finalizeTestPackageArchive(
     ctx: *mere.Context,
     pkg: *package.Package,
@@ -5834,7 +5860,7 @@ fn createSignedTestPackage(
     deps: []const []const u8,
 ) !void {
     const th = @import("test_helpers.zig");
-    try createSignedTestPackageForArch(ctx, repo, staging_root, packages_dir, key_path, name, version, deps, th.host_arch);
+    try createSignedTestPackageForArch(ctx, repo, staging_root, packages_dir, key_path, name, version, deps, th.host_arch, null);
 }
 
 fn createSignedTestPackageForArch(
@@ -5847,6 +5873,8 @@ fn createSignedTestPackageForArch(
     version: []const u8,
     deps: []const []const u8,
     arch: []const u8,
+    /// Paths to record in the projection index instead of the payload's.
+    index_paths: ?[]const []const u8,
 ) !void {
     var pkg = package.Package.init(ctx);
     defer pkg.deinit();
@@ -5894,7 +5922,11 @@ fn createSignedTestPackageForArch(
 
     const secret_key = try sign.SecretKey.loadFromFile(key_path);
     try manifest.writeManifest(ctx, staging, &pkg_manifest, &secret_key.key);
-    try writeProjectionForPackageDir(ctx.allocator, staging);
+    if (index_paths) |paths| {
+        try writeProjectionPaths(ctx.allocator, staging, paths);
+    } else {
+        try writeProjectionForPackageDir(ctx.allocator, staging);
+    }
 
     pkg.content_hash = try ctx.allocator.dupe(u8, content_hash);
     const pkg_file = try finalizeTestPackageArchive(ctx, &pkg, staging, packages_dir);
@@ -6021,7 +6053,7 @@ pub const test_support = struct {
 
         /// Like addPackage, for an artifact built for `arch`, such as "any".
         pub fn addPackageForArch(self: *Repo, name: []const u8, version: []const u8, deps: []const []const u8, arch: []const u8) !void {
-            try createSignedTestPackageForArch(self.ctx, &self.repo, self.staging_root, self.packages_dir, self.key_path, name, version, deps, arch);
+            try createSignedTestPackageForArch(self.ctx, &self.repo, self.staging_root, self.packages_dir, self.key_path, name, version, deps, arch, null);
         }
 
         /// Sign the repository database in its current state.
@@ -6762,6 +6794,7 @@ test "admitExistingStoreObject verifies content before admitting an existing obj
             var payload = try path.makePathAndOpenFile(payload_path);
             defer payload.close(path.currentIo());
             try payload.writeStreamingAll(path.currentIo(), body);
+            try writeProjectionForPackageDir(test_ctx.allocator, dir_path);
             return hash.calculateStoreContentHash(test_ctx.allocator, dir_path, null);
         }
     }.run;
@@ -6828,6 +6861,7 @@ test "admitExistingStoreObject keeps an object whose verification after hardenin
         defer payload.close(io);
         try payload.writeStreamingAll(io, "original");
     }
+    try writeProjectionForPackageDir(ctx.allocator, object_dir);
     const object_hash = try hash.calculateStoreContentHash(ctx.allocator, object_dir, null);
     defer ctx.allocator.free(object_hash);
 
@@ -6870,6 +6904,7 @@ test "admitExistingStoreObject verifies an unprivileged existing object once" {
         defer payload.close(io);
         try payload.writeStreamingAll(io, "original");
     }
+    try writeProjectionForPackageDir(ctx.allocator, object_dir);
     const object_hash = try hash.calculateStoreContentHash(ctx.allocator, object_dir, null);
     defer ctx.allocator.free(object_hash);
 
@@ -6974,6 +7009,88 @@ const DryRunTestEnv = struct {
         return null;
     }
 };
+
+test "install refuses a package whose projection index differs from its payload" {
+    const env = try DryRunTestEnv.init();
+    defer env.deinit();
+    const ctx = env.context();
+
+    // The payload is `<name>.txt`. The index is not covered by the content
+    // hash or the signed manifest, so only this check can catch it.
+    const cases = [_]struct { name: []const u8, index: []const []const u8 }{
+        .{ .name = "missing-path", .index = &.{} },
+        .{ .name = "extra-path", .index = &.{ "extra-path.txt", "zzz" } },
+        .{ .name = "wrong-path", .index = &.{"other.txt"} },
+    };
+    for (cases) |case| {
+        try createSignedTestPackageForArch(
+            ctx,
+            &env.repo.repo,
+            env.repo.staging_root,
+            env.repo.packages_dir,
+            env.repo.key_path,
+            case.name,
+            "1.0.0",
+            &.{},
+            @import("test_helpers.zig").host_arch,
+            case.index,
+        );
+    }
+    try env.repo.publish();
+
+    for (cases) |case| {
+        try std.testing.expectError(error.CorruptData, installPackagesFromConfig(ctx, &.{case.name}, env.client(), "work", .{}));
+        try errors.expectExplained(ctx, error.CorruptData, .{ .details = "projection.v1 is missing or does not match the package payload" });
+        ctx.resetDiagnostics();
+        try std.testing.expect((try env.profileVersion("work", case.name)) == null);
+    }
+}
+
+test "install repairs the projection index of an existing object" {
+    // A privileged install hardens the object, which is then trusted as it is.
+    if (store.isPrivileged()) return error.SkipZigTest;
+    const env = try DryRunTestEnv.init();
+    defer env.deinit();
+    const ctx = env.context();
+    const allocator = ctx.allocator;
+    const verify = @import("verify.zig");
+    const full_store = verify.VerifyOptions{ .verify_store = true, .verify_profiles = false, .verify_gc_roots = false, .full_hash = true };
+
+    try env.repo.addPackage("A", "1.0.0", &.{});
+    try env.repo.publish();
+    _ = try installPackagesFromConfig(ctx, &.{"A"}, env.client(), "work", .{});
+    const content_hash = try profileHash(ctx, "work", "A");
+    defer allocator.free(content_hash);
+    const object_dir = try store.constructStorePath(ctx, content_hash, "A", "1.0.0");
+    defer allocator.free(object_dir);
+    const index_path = try std.fs.path.join(allocator, &.{ object_dir, manifest.PROJECTION_FILENAME });
+    defer allocator.free(index_path);
+
+    for ([_]enum { wrong, missing }{ .wrong, .missing }, [_][]const u8{ "second", "third" }) |damage, profile_name| {
+        store.makeTreeWritable(ctx, object_dir);
+        switch (damage) {
+            .wrong => try writeProjectionPaths(allocator, object_dir, &.{"other.txt"}),
+            .missing => try std.Io.Dir.deleteFileAbsolute(path.currentIo(), index_path),
+        }
+        try setDirectoryReadOnly(allocator, object_dir);
+
+        var damaged = try verify.verifyAll(ctx, full_store);
+        defer damaged.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), damaged.store_issues);
+
+        _ = try installPackagesFromConfig(ctx, &.{"A"}, env.client(), profile_name, .{});
+        const link = try std.fs.path.join(allocator, &.{ ctx.root_path, "mere", "profiles", profile_name, "current", "A.txt" });
+        defer allocator.free(link);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        _ = try std.Io.Dir.readLinkAbsolute(path.currentIo(), link, &buf);
+
+        var repaired = try verify.verifyAll(ctx, full_store);
+        defer repaired.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), repaired.store_issues);
+        const stat = try std.Io.Dir.cwd().statFile(path.currentIo(), index_path, .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0), stat.permissions.toMode() & 0o222);
+    }
+}
 
 test "applying profile specs records the requested packages and their constraints" {
     const env = try DryRunTestEnv.init();
