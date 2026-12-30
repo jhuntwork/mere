@@ -1615,7 +1615,6 @@ fn installDependenciesToBuildProfile(
         repocaches,
         parsed_recipe.depends.items,
         client,
-        false, // reinstall
         false, // verify_store
         false, // force_sync
         null, // profile_name (not creating a generation)

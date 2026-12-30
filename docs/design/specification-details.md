@@ -352,7 +352,7 @@ For unprivileged `mere install` or `mere dev build`:
 
 #### Existing Store Object Fast-Path
 
-If `/mere/store/<hash>-<name>-<version>/` already exists and `reinstall` is false:
+If `/mere/store/<hash>-<name>-<version>/` already exists:
 
 - The object is reusable only for the same complete content identity, including canonical `.mere/meta.kdl`
 - A package with changed metadata produces a different `content_hash` and therefore a different immutable store path
