@@ -2292,7 +2292,10 @@ fn symlinkPackagesToProfile(ctx: *Context, profile_path: []const u8, installed_p
 
     // Check for conflicts
     if (result.conflicts.hasConflicts()) {
-        return ctx.fail(error.ConflictingProvision, profile_path, "path conflicts");
+        const conflicts = result.conflicts.formatAllConflicts(ctx.allocator) catch
+            return ctx.fail(error.ConflictingProvision, profile_path, "path conflicts detected (details unavailable: out of memory)");
+        defer ctx.allocator.free(conflicts);
+        return ctx.fail(error.ConflictingProvision, profile_path, conflicts);
     }
 
     const details = ctx.allocator.print(
@@ -5732,6 +5735,53 @@ test "loadCurrentGenerationPreferences reports corrupt current manifest details"
     const diagnostic = ctx.getDiagnosticContext();
     try std.testing.expectEqualStrings(gen_path, diagnostic.subject.?);
     try std.testing.expect(std.mem.containsAtLeast(u8, diagnostic.details.?, 1, "InvalidManifest"));
+}
+
+test "a build profile conflict names the packages and paths" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const allocator = ctx.allocator;
+    const store_root = try std.fs.path.join(allocator, &.{ ctx.root_path, "mere", "store" });
+    defer allocator.free(store_root);
+
+    // Package `aaa` provides as a file the path `bbb` needs as a directory.
+    const names = [_][]const u8{ "aaa", "bbb" };
+    const files = [_][]const u8{ "share/data", "share/data/item" };
+    var packages: [names.len]generation.PackageEntry = undefined;
+    var created: usize = 0;
+    defer for (packages[0..created]) |entry| allocator.free(entry.store_path);
+    for (names, files, &packages) |name, file_path, *entry| {
+        const store_path = try std.fs.path.join(allocator, &.{ store_root, name });
+        entry.* = .{
+            .name = name,
+            .version = "1.0",
+            .release = 1,
+            .arch = "x86_64",
+            .store_path = store_path,
+            .content_hash = "",
+        };
+        created += 1;
+        const full_path = try std.fs.path.join(allocator, &.{ store_path, file_path });
+        defer allocator.free(full_path);
+        var file = try path.makePathAndOpenFile(full_path);
+        file.close(path.currentIo());
+        try writeProjectionForPackageDir(allocator, store_path);
+    }
+
+    const profile_path = try std.fs.path.join(allocator, &.{ test_env.path, "build-profile" });
+    defer allocator.free(profile_path);
+    try std.testing.expectError(
+        error.ConflictingProvision,
+        symlinkPackagesToProfile(ctx, profile_path, &packages, .install),
+    );
+    for ([_][]const u8{ "'aaa'", "'bbb'", "'share/data'", "'share/data/item'" }) |expected| {
+        try errors.expectExplained(ctx, error.ConflictingProvision, .{ .subject = profile_path, .details = expected });
+    }
 }
 
 fn writeProjectionForPackageDir(allocator: std.mem.Allocator, package_dir: []const u8) !void {

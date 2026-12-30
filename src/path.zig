@@ -136,6 +136,36 @@ pub fn ensureDirExists(target_path: []const u8) !void {
     dir.close(currentIo());
 }
 
+/// Open the directory at `rel_path` below `root` without following a symlink
+/// in any component, so the result cannot be outside `root`. An empty
+/// `rel_path` opens `root` itself. Missing components are created when
+/// `create_missing` is set. A component that is a symlink or a file fails with
+/// `NotDir` or `SymLinkLoop`. The handle serves operations on entries by name;
+/// it cannot be iterated or synced.
+pub fn openDirBeneath(root: std.Io.Dir, rel_path: []const u8, create_missing: bool) !std.Io.Dir {
+    const io = currentIo();
+    const options: std.Io.Dir.OpenOptions = .{ .follow_symlinks = false };
+    var current = try root.openDir(io, ".", options);
+    errdefer current.close(io);
+
+    var components = std.mem.tokenizeScalar(u8, rel_path, '/');
+    while (components.next()) |component| {
+        if (std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return error.BadPathName;
+        const next = current.openDir(io, component, options) catch |err| blk: {
+            if (!create_missing or err != error.FileNotFound) return err;
+            current.createDir(io, component, .default_dir) catch |create_err| {
+                // Something appeared here meanwhile; opening it below
+                // applies the same check to it.
+                if (create_err != error.PathAlreadyExists) return create_err;
+            };
+            break :blk try current.openDir(io, component, options);
+        };
+        current.close(io);
+        current = next;
+    }
+    return current;
+}
+
 pub fn openExistingDir(target_path: []const u8) !std.Io.Dir {
     const io = currentIo();
     if (std.fs.path.isAbsolute(target_path)) {
