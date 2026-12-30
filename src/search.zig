@@ -75,8 +75,9 @@ pub fn searchPackagesWithPolicy(
     }
     try repo_sources.requireRepositories(ctx, repocaches.items);
 
-    var loaded_keys = sign.loadAllKeys(ctx) catch {
-        return ctx.fail(SearchError.FileSystem, term, "failed to load trusted keys");
+    var loaded_keys = sign.loadAllKeys(ctx) catch |err| {
+        if (err == error.OutOfMemory) return SearchError.OutOfMemory;
+        return ctx.remapOrFail(err, SearchError.FileSystem, term, "failed to load trusted keys");
     };
     defer {
         for (loaded_keys.items) |*key| key.deinit(ctx.allocator);

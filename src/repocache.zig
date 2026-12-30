@@ -294,13 +294,11 @@ pub const RepoCache = struct {
             return self.verificationFailure(err);
     }
 
-    /// The error for a database whose signature did not verify. The record,
-    /// if any, is the one verification made: callers clear older ones first.
+    /// The error for a database whose signature did not verify, with the
+    /// reason verification gave.
     fn verificationFailure(self: *RepoCache, err: sign.SignError) RepoCacheError {
         if (err == error.OutOfMemory) return RepoCacheError.OutOfMemory;
-        const details = self.ctx.getDiagnosticContext().details orelse
-            return self.ctx.failFmt(RepoCacheError.SignatureInvalid, self.name, "failed to verify repository database signature: {s}", .{@errorName(err)});
-        return self.ctx.fail(RepoCacheError.SignatureInvalid, self.name, details);
+        return self.ctx.failFmt(RepoCacheError.SignatureInvalid, self.name, "failed to verify repository database signature: {s}", .{self.ctx.reasonFor(err)});
     }
 
     /// Why this repository failed with `failure`, naming what failed when

@@ -66,19 +66,13 @@ pub fn calculateFileHash(ctx: *mere.Context, file_path: []const u8) HashError![]
 
     if (std.fs.path.isAbsolute(file_path)) {
         archive_file = std.Io.Dir.openFileAbsolute(io, file_path, .{}) catch |err| {
-            ctx.setDiagnosticContext(file_path, @errorName(err));
-            return switch (err) {
-                error.FileNotFound => HashError.FileSystem,
-                else => mapHashFsError(err),
-            };
+            const failure: HashError = if (err == error.FileNotFound) error.FileSystem else mapHashFsError(err);
+            return ctx.fail(failure, file_path, @errorName(err));
         };
     } else {
         archive_file = std.Io.Dir.cwd().openFile(io, file_path, .{}) catch |err| {
-            ctx.setDiagnosticContext(file_path, @errorName(err));
-            return switch (err) {
-                error.FileNotFound => HashError.FileSystem,
-                else => mapHashFsError(err),
-            };
+            const failure: HashError = if (err == error.FileNotFound) error.FileSystem else mapHashFsError(err);
+            return ctx.fail(failure, file_path, @errorName(err));
         };
     }
     defer archive_file.close(io);
@@ -91,8 +85,7 @@ pub fn calculateFileHash(ctx: *mere.Context, file_path: []const u8) HashError![]
         var offset: u64 = 0;
         while (true) {
             const bytes_read = archive_file.readPositionalAll(io, &buf, offset) catch |err| {
-                ctx.setDiagnosticContext(file_path, @errorName(err));
-                return mapHashFsError(err);
+                return ctx.fail(mapHashFsError(err), file_path, @errorName(err));
             };
             if (bytes_read == 0) break;
             hasher.update(buf[0..bytes_read]);

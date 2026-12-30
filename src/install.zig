@@ -3420,7 +3420,7 @@ test "multi-repository install uses priority and resolves dependencies across re
         };
 
         // Use writeManifest to create both manifest.v1 and manifest.v1.sig
-        const secret_key_a = try sign.SecretKey.loadFromFile(key_path1);
+        const secret_key_a = try sign.SecretKey.loadFromFile(ctx, key_path1);
         try manifest.writeManifest(ctx, pkg_a_staging, &pkg_manifest_a, &secret_key_a.key);
         try writeProjectionForPackageDir(ctx.allocator, pkg_a_staging);
 
@@ -3494,7 +3494,7 @@ test "multi-repository install uses priority and resolves dependencies across re
         };
 
         // Use writeManifest to create both manifest.v1 and manifest.v1.sig
-        const secret_key_b = try sign.SecretKey.loadFromFile(key_path2);
+        const secret_key_b = try sign.SecretKey.loadFromFile(ctx, key_path2);
         try manifest.writeManifest(ctx, pkg_b_staging, &pkg_manifest_b, &secret_key_b.key);
         try writeProjectionForPackageDir(ctx.allocator, pkg_b_staging);
 
@@ -3977,7 +3977,7 @@ test "integration: full install pipeline publishes a named profile generation" {
     };
 
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
-    const secret_key_a = try sign.SecretKey.loadFromFile(key_path);
+    const secret_key_a = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_a_staging, &pkg_manifest_a, &secret_key_a.key);
     try writeProjectionForPackageDir(ctx.allocator, pkg_a_staging);
 
@@ -4044,7 +4044,7 @@ test "integration: full install pipeline publishes a named profile generation" {
     };
 
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
-    const secret_key_b = try sign.SecretKey.loadFromFile(key_path);
+    const secret_key_b = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_b_staging, &pkg_manifest_b, &secret_key_b.key);
     try writeProjectionForPackageDir(ctx.allocator, pkg_b_staging);
 
@@ -4276,7 +4276,7 @@ test "integration: named profile lifecycle adds generations additively" {
     };
 
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
-    const secret_key_a = try sign.SecretKey.loadFromFile(key_path);
+    const secret_key_a = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_a_staging, &pkg_manifest_a, &secret_key_a.key);
     try writeProjectionForPackageDir(ctx.allocator, pkg_a_staging);
 
@@ -4340,7 +4340,7 @@ test "integration: named profile lifecycle adds generations additively" {
     };
 
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
-    const secret_key_c = try sign.SecretKey.loadFromFile(key_path);
+    const secret_key_c = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_c_staging, &pkg_manifest_c, &secret_key_c.key);
     try writeProjectionForPackageDir(ctx.allocator, pkg_c_staging);
 
@@ -4553,7 +4553,7 @@ test "integration: symlink tree conflict detection" {
     };
 
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
-    const secret_key_x = try sign.SecretKey.loadFromFile(key_path);
+    const secret_key_x = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_x_staging, &pkg_manifest_x, &secret_key_x.key);
     try writeProjectionForPackageDir(ctx.allocator, pkg_x_staging);
 
@@ -4612,7 +4612,7 @@ test "integration: symlink tree conflict detection" {
     };
 
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
-    const secret_key_y = try sign.SecretKey.loadFromFile(key_path);
+    const secret_key_y = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_y_staging, &pkg_manifest_y, &secret_key_y.key);
     try writeProjectionForPackageDir(ctx.allocator, pkg_y_staging);
 
@@ -4661,7 +4661,7 @@ test "integration: symlink tree conflict detection" {
     };
 
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
-    const secret_key_main = try sign.SecretKey.loadFromFile(key_path);
+    const secret_key_main = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, pkg_main_staging, &pkg_manifest_main, &secret_key_main.key);
     try writeProjectionForPackageDir(ctx.allocator, pkg_main_staging);
 
@@ -4851,7 +4851,7 @@ test "integration: multi-repository priority selection" {
     };
 
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
-    const secret_key_high = try sign.SecretKey.loadFromFile(key_path_high);
+    const secret_key_high = try sign.SecretKey.loadFromFile(ctx, key_path_high);
     try manifest.writeManifest(ctx, pkg_high_staging, &pkg_manifest_high, &secret_key_high.key);
     try writeProjectionForPackageDir(ctx.allocator, pkg_high_staging);
 
@@ -4910,7 +4910,7 @@ test "integration: multi-repository priority selection" {
     };
 
     // Use writeManifest to create both manifest.v1 and manifest.v1.sig
-    const secret_key_low = try sign.SecretKey.loadFromFile(key_path_low);
+    const secret_key_low = try sign.SecretKey.loadFromFile(ctx, key_path_low);
     try manifest.writeManifest(ctx, pkg_low_staging, &pkg_manifest_low, &secret_key_low.key);
     try writeProjectionForPackageDir(ctx.allocator, pkg_low_staging);
 
@@ -5154,7 +5154,7 @@ test "integration: garbage collection removes unreferenced store paths" {
             };
 
             // Use writeManifest to create both manifest.v1 and manifest.v1.sig
-            const secret_key = try sign.SecretKey.loadFromFile(signing_key_path);
+            const secret_key = try sign.SecretKey.loadFromFile(context, signing_key_path);
             try manifest.writeManifest(context, pkg_staging, &pkg_manifest, &secret_key.key);
             try writeProjectionForPackageDir(context.allocator, pkg_staging);
 
@@ -5905,7 +5905,7 @@ fn createSignedTestPackageForArch(
         .content_hash = content_hash_bytes,
     };
 
-    const secret_key = try sign.SecretKey.loadFromFile(key_path);
+    const secret_key = try sign.SecretKey.loadFromFile(ctx, key_path);
     try manifest.writeManifest(ctx, staging, &pkg_manifest, &secret_key.key);
     if (index_paths) |paths| {
         try writeProjectionPaths(ctx.allocator, staging, paths);

@@ -195,7 +195,7 @@ fn verifyStore(
     }
 
     var loaded_keys = sign.loadAllKeys(ctx) catch |err| {
-        return ctx.fail(switch (err) {
+        return ctx.remapOrFail(err, switch (err) {
             error.OutOfMemory => VerifyError.OutOfMemory,
             error.PermissionDenied => VerifyError.PermissionDenied,
             error.InvalidKey => VerifyError.InvalidInput,
@@ -304,9 +304,14 @@ fn verifyStore(
         }
 
         if (trusted_fingerprints.len > 0) {
-            var verify_result = sign.verifyManifestWithTrustedFingerprints(ctx, manifest_path, sig_path, format.signatureFormat(), trusted_fingerprints, loaded_keys.items) catch {
+            var verify_result = sign.verifyManifestWithTrustedFingerprints(ctx, manifest_path, sig_path, format.signatureFormat(), trusted_fingerprints, loaded_keys.items) catch |err| {
+                if (err == error.OutOfMemory) return VerifyError.OutOfMemory;
+                const why = try ctx.allocator.print("manifest signature verification failed: {s}", .{ctx.reasonFor(err)});
+                defer ctx.allocator.free(why);
+                // The issue carries the reason; nothing has failed here.
+                ctx.diagnostic_context = null;
                 result.store_issues += 1;
-                try addIssue(ctx, result, .store, entry_path, "manifest signature verification failed");
+                try addIssue(ctx, result, .store, entry_path, why);
                 continue;
             };
             verify_result.deinit(ctx.allocator);
@@ -1028,4 +1033,35 @@ test "verify profiles reports profile manifest hash mismatch without full hash" 
         }
     }
     try std.testing.expect(found);
+}
+
+test "verify store says why a manifest signature does not verify" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const entry = "mere/store/" ++ comptime repeat("ab", 32) ++ "-signed-1.0.0";
+    try test_env.tmp.dir.createDirPath(path_mod.currentIo(), entry);
+    const entry_path = try std.fs.path.join(ctx.allocator, &.{ test_env.path, entry });
+    defer ctx.allocator.free(entry_path);
+    const key_pair = try sign.generateKeyPair();
+    const pkg_manifest = manifest.PackageManifestV1{
+        .schema_version = 1,
+        .created_at = 1706745600,
+        .name = "signed",
+        .version = "1.0.0",
+        .release = 1,
+        .arch = "x86_64",
+        .content_hash = @as([32]u8, @splat(0xAB)),
+    };
+    try manifest.writeManifest(ctx, entry_path, &pkg_manifest, &key_pair.secret_key.key);
+
+    var result = VerifyResult{};
+    defer result.deinit(ctx.allocator);
+    try verifyStore(ctx, false, &[_][]const u8{repeat("a", 64)}, &result);
+    try std.testing.expectEqual(@as(usize, 1), result.issues.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, result.issues.items[0].message, "manifest signature verification failed: no local public key matches") != null);
 }

@@ -65,6 +65,8 @@ pub const Context = struct {
     configuration: ?config.Config,
     signing_key_path: ?[]const u8 = null,
     diagnostic_context: ?DiagnosticContext = null,
+    /// Whether `sign.loadAllKeys` has warned about keys that cannot be used.
+    unusable_keys_reported: bool = false,
     diag_arena: ?std.heap.ArenaAllocator = null,
     ui_emitter: ui.NoopEmitter,
     custom_emitter: ?*ui.Emitter = null,

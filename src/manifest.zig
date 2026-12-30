@@ -309,16 +309,31 @@ pub fn writeManifestV5(ctx: *Context, dir_path: []const u8, manifest: *const Pac
     return writeManifestForFormat(ctx, dir_path, manifest, secret_key, .v5);
 }
 
+fn writeFailure(ctx: *Context, err: anyerror, file_path: []const u8, comptime step: []const u8) ManifestError {
+    const failure: ManifestError = switch (err) {
+        error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+        else => error.FileSystem,
+    };
+    return ctx.failFmt(failure, file_path, "failed to " ++ step ++ " ({s})", .{@errorName(err)});
+}
+
+fn writeMetadataFile(ctx: *Context, file_path: []const u8, bytes: []const u8, comptime what: []const u8) ManifestError!void {
+    const io = path.currentIo();
+    var file = std.Io.Dir.createFileAbsolute(io, file_path, .{}) catch |err| return writeFailure(ctx, err, file_path, "create the " ++ what);
+    defer file.close(io);
+    file.writeStreamingAll(io, bytes) catch |err| return writeFailure(ctx, err, file_path, "write the " ++ what);
+}
+
 fn writeManifestForFormat(ctx: *Context, dir_path: []const u8, input: *const PackageManifestV1, secret_key: []const u8, format: Format) ManifestError!void {
     var manifest_copy = input.*;
     manifest_copy.schema_version = format.schemaVersion();
     const manifest = &manifest_copy;
-    const io = path.currentIo();
     const manifest_bytes = try manifest.encode(ctx.allocator);
     defer ctx.allocator.free(manifest_bytes);
 
-    const signature = sign.signManifestBytes(ctx.allocator, secret_key, manifest_bytes, format.signatureFormat()) catch {
-        return ManifestError.SigningFailed;
+    const signature = sign.signManifestBytes(ctx.allocator, secret_key, manifest_bytes, format.signatureFormat()) catch |err| {
+        if (err == error.OutOfMemory) return ManifestError.OutOfMemory;
+        return ctx.failFmt(ManifestError.SigningFailed, dir_path, "failed to sign the package manifest ({s})", .{@errorName(err)});
     };
     defer ctx.allocator.free(signature);
 
@@ -326,54 +341,21 @@ fn writeManifestForFormat(ctx: *Context, dir_path: []const u8, input: *const Pac
         return ManifestError.OutOfMemory;
     };
     defer ctx.allocator.free(meta_dir_path);
-    path.ensureDirExists(meta_dir_path) catch |err| {
-        return switch (err) {
-            error.AccessDenied => ManifestError.PermissionDenied,
-            else => ManifestError.FileSystem,
-        };
-    };
+    path.ensureDirExists(meta_dir_path) catch |err| return writeFailure(ctx, err, meta_dir_path, "create the package metadata directory");
 
     const manifest_path = std.fs.path.join(ctx.allocator, &.{ dir_path, format.manifestFilename() }) catch {
         return ManifestError.OutOfMemory;
     };
     defer ctx.allocator.free(manifest_path);
 
-    {
-        var file = std.Io.Dir.createFileAbsolute(io, manifest_path, .{}) catch |err| {
-            return switch (err) {
-                error.AccessDenied => ManifestError.PermissionDenied,
-                else => ManifestError.FileSystem,
-            };
-        };
-        defer file.close(io);
-        file.writeStreamingAll(io, manifest_bytes) catch |err| {
-            return switch (err) {
-                error.AccessDenied => ManifestError.PermissionDenied,
-                else => ManifestError.FileSystem,
-            };
-        };
-    }
+    try writeMetadataFile(ctx, manifest_path, manifest_bytes, "package manifest");
 
     const sig_path = std.fs.path.join(ctx.allocator, &.{ dir_path, format.signatureFilename() }) catch {
         return ManifestError.OutOfMemory;
     };
     defer ctx.allocator.free(sig_path);
 
-    {
-        var file = std.Io.Dir.createFileAbsolute(io, sig_path, .{}) catch |err| {
-            return switch (err) {
-                error.AccessDenied => ManifestError.PermissionDenied,
-                else => ManifestError.FileSystem,
-            };
-        };
-        defer file.close(io);
-        file.writeStreamingAll(io, signature) catch |err| {
-            return switch (err) {
-                error.AccessDenied => ManifestError.PermissionDenied,
-                else => ManifestError.FileSystem,
-            };
-        };
-    }
+    try writeMetadataFile(ctx, sig_path, signature, "package manifest signature");
 }
 
 // Tests
@@ -601,4 +583,27 @@ test "detectFormat selects the newest manifest without fallback" {
     var v5_file = try std.Io.Dir.createFileAbsolute(path.currentIo(), v5_path, .{});
     v5_file.close(path.currentIo());
     try std.testing.expectEqual(Format.v5, try detectFormat(test_env.ctx.allocator, package_dir));
+}
+
+test "a manifest signature that cannot be written names the file" {
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    try test_env.tmp.dir.createDirPath(path.currentIo(), MANIFEST_SIG_FILENAME);
+    const key_pair = try sign.generateKeyPair();
+    const pkg_manifest = PackageManifestV1{
+        .schema_version = 1,
+        .created_at = 1706745600,
+        .name = "signed",
+        .version = "1.0.0",
+        .release = 1,
+        .arch = "x86_64",
+        .content_hash = @as([32]u8, @splat(0xAB)),
+    };
+    try std.testing.expectError(ManifestError.FileSystem, writeManifest(ctx, test_env.path, &pkg_manifest, &key_pair.secret_key.key));
+    try @import("errors.zig").expectExplained(ctx, error.FileSystem, .{ .subject = MANIFEST_SIG_FILENAME, .details = "failed to create the package manifest signature (IsDir)" });
 }

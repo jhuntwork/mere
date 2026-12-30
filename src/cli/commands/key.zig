@@ -81,16 +81,6 @@ fn handleGenerate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     defer ctx.allocator.free(key_dir);
 
     const result = sign.generateAndSaveKeyPair(ctx, key_dir) catch |err| {
-        ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(key_dir));
-        if (err == sign.SignError.FileSystem) {
-            const pub_path = std.fs.path.join(ctx.allocator, &.{ key_dir, "mere.pub" }) catch return MereError.OutOfMemory;
-            defer ctx.allocator.free(pub_path);
-            const key_path = std.fs.path.join(ctx.allocator, &.{ key_dir, "mere.key" }) catch return MereError.OutOfMemory;
-            defer ctx.allocator.free(key_path);
-            if (path.fileExists(pub_path) or path.fileExists(key_path)) {
-                return try command.errorResult(ctx, err, "key pair already exists");
-            }
-        }
         return try command.errorResult(ctx, err, "failed to generate key pair");
     };
     defer ctx.allocator.free(result.public_key_path);
@@ -116,7 +106,7 @@ fn handleGenerate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     };
     emit.resultSegments(ctx, .key, &public_segments);
 
-    const pub_key = sign.PublicKey.loadFromFile(result.public_key_path) catch |err| {
+    const pub_key = sign.PublicKey.loadFromFile(ctx, result.public_key_path) catch |err| {
         return try command.errorResult(ctx, err, "key pair generated, but failed to load public key");
     };
 
@@ -165,15 +155,13 @@ fn handleFingerprint(ctx: *mere.Context, args: *const types.ParsedArgs) MereErro
     }
 
     const pub_key: sign.PublicKey = if (is_secret_key) blk: {
-        var secret_key = sign.SecretKey.loadFromFile(key_path) catch |err| {
-            ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(key_path));
+        var secret_key = sign.SecretKey.loadFromFile(ctx, key_path) catch |err| {
             return try command.errorResult(ctx, err, "failed to load secret key");
         };
         defer secret_key.deinit();
         break :blk secret_key.derivePublicKey();
     } else blk: {
-        break :blk sign.PublicKey.loadFromFile(key_path) catch |err| {
-            ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(key_path));
+        break :blk sign.PublicKey.loadFromFile(ctx, key_path) catch |err| {
             return try command.errorResult(ctx, err, "failed to load public key");
         };
     };

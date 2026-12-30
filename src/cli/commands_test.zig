@@ -2288,7 +2288,7 @@ test "key list and key fingerprint return keys as payloads and render them" {
         const made = try mere.sign.generateAndSaveKeyPair(&ctx, dir);
         defer testing.allocator.free(made.public_key_path);
         defer testing.allocator.free(made.secret_key_path);
-        const public_key = try mere.sign.PublicKey.loadFromFile(made.public_key_path);
+        const public_key = try mere.sign.PublicKey.loadFromFile(&ctx, made.public_key_path);
         fp.* = try public_key.fingerprint(testing.allocator);
     }
     defer for (fingerprints) |fp| testing.allocator.free(fp);
@@ -4425,4 +4425,28 @@ test "--sync with --no-sync is refused by name in every command that takes both"
         try testing.expect(h.capture.contains("it cannot be combined with --sync"));
         h.ctx.resetDiagnostics();
     }
+}
+
+test "key fingerprint says what is wrong with a key file" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var ctx = mere.Context.init(testing.allocator, root);
+    defer ctx.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "raw.pub", .data = &@as([32]u8, @splat(7)) });
+    const key_path = try std.fs.path.join(testing.allocator, &.{ root, "raw.pub" });
+    defer testing.allocator.free(key_path);
+
+    const key_command = try key_cmd.createCommand(testing.allocator);
+    defer destroyCommandTree(key_command);
+    var args = try makeArgs(&.{key_path});
+    defer args.deinit();
+    const result = try key_command.findSubcommand("fingerprint").?.handler(&ctx, &args);
+    defer if (result.message) |message| testing.allocator.free(message);
+    try testing.expect(!result.success);
+    try testing.expect(std.mem.indexOf(u8, result.message.?, "raw.pub") != null);
+    try testing.expect(std.mem.indexOf(u8, result.message.?, "not a Mere public key file") != null);
 }

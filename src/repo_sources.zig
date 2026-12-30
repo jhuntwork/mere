@@ -133,21 +133,18 @@ pub fn loadTrustedFingerprints(ctx: *Context) !std.ArrayList([]const u8) {
     }
 
     if (ctx.home_dir) |home| {
-        const default_pub_path = std.fs.path.join(ctx.allocator, &.{ home, ".mere", "keys", "mere.pub" }) catch |err| {
-            ctx.debug("failed to construct public key path: {}", .{err});
-            return fingerprints;
-        };
+        const default_pub_path = try std.fs.path.join(ctx.allocator, &.{ home, ".mere", "keys", "mere.pub" });
         defer ctx.allocator.free(default_pub_path);
 
-        if (sign.PublicKey.loadFromFile(default_pub_path)) |pub_key| {
-            if (pub_key.fingerprint(ctx.allocator)) |fp| {
-                errdefer ctx.allocator.free(fp);
-                try fingerprints.append(ctx.allocator, fp);
-            } else |fp_err| {
-                ctx.debug("failed to get fingerprint: {}", .{fp_err});
-            }
-        } else |load_err| {
-            ctx.debug("~/.mere/keys/mere.pub not found or invalid: {}", .{load_err});
+        const prior_record = ctx.diagnostic_context;
+        if (sign.PublicKey.loadFromFile(ctx, default_pub_path)) |pub_key| {
+            const fp = try pub_key.fingerprint(ctx.allocator);
+            errdefer ctx.allocator.free(fp);
+            try fingerprints.append(ctx.allocator, fp);
+        } else |err| {
+            // Having no key of one's own is not a failure.
+            ctx.debug("~/.mere/keys/mere.pub is not trusted: {s}", .{ctx.reasonFor(err)});
+            ctx.diagnostic_context = prior_record;
         }
     }
 
@@ -291,8 +288,11 @@ fn appendDiscoveredLocalRepoCaches(ctx: *Context, repocaches: *std.ArrayList(*Re
             continue;
         }
 
-        var verify_result = sign.verifyWithTrustedFingerprints(ctx, active_db_path, active_sig_path, trusted_fps.items, loaded_keys.items) catch {
-            ctx.debug("skipping local repo {s}: signature verification failed", .{repo_name});
+        const prior_record = ctx.diagnostic_context;
+        var verify_result = sign.verifyWithTrustedFingerprints(ctx, active_db_path, active_sig_path, trusted_fps.items, loaded_keys.items) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            ctx.debug("skipping local repo {s}: signature verification failed: {s}", .{ repo_name, ctx.reasonFor(err) });
+            ctx.diagnostic_context = prior_record;
             continue;
         };
         verify_result.deinit(ctx.allocator);
@@ -565,4 +565,37 @@ test "appendDiscoveredLocalRepoCaches skips directories without db" {
 
     try appendDiscoveredLocalRepoCaches(&test_env.ctx, &repocaches);
     try std.testing.expectEqual(@as(usize, 0), repocaches.items.len);
+}
+
+test "a local repository that cannot be checked is skipped without explaining a later failure" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+    try test_env.tmp.dir.createDirPath(io, "mere/dev/repo/foo");
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "mere/dev/repo/foo/repo.db", .data = "db" });
+    const file = try test_env.tmp.dir.createFile(io, "mere/dev/repo/foo/repo.db.sig", .{ .permissions = .fromMode(0) });
+    file.close(io);
+    try test_env.tmp.dir.createDirPath(io, "mere/keys");
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "mere/keys/cut.pub", .data = "MEREKEY" });
+
+    var probe = th.LogProbe{ .needle = "cut.pub cannot be used" };
+    ctx.setEmitter(&probe.emitter);
+    var repocaches: std.ArrayList(*RepoCache) = .empty;
+    defer repocaches.deinit(ctx.allocator);
+    try appendDiscoveredLocalRepoCaches(ctx, &repocaches);
+    try std.testing.expectEqual(@as(usize, 0), repocaches.items.len);
+    try std.testing.expect(ctx.diagnostic_context == null);
+    // The command goes on to load the keys itself, without warning again.
+    var keys = try sign.loadAllKeys(ctx);
+    defer {
+        for (keys.items) |*key| key.deinit(ctx.allocator);
+        keys.deinit(ctx.allocator);
+    }
+    try std.testing.expectEqual(@as(usize, 1), probe.seen);
 }

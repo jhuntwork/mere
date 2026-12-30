@@ -231,9 +231,9 @@ pub const Packager = struct {
         const owns_key_path = self.ctx.signing_key_path == null;
         defer if (owns_key_path) self.ctx.allocator.free(secret_key_path);
 
-        const secret_key = sign.SecretKey.loadFromFile(secret_key_path) catch {
+        const secret_key = sign.SecretKey.loadFromFile(self.ctx, secret_key_path) catch |err| {
             self.ctx.allocator.free(content_hash);
-            return self.fail(secret_key_path, "failed to load secret key", PackagingError.SigningFailed);
+            return self.ctx.remapOrFail(err, PackagingError.SigningFailed, secret_key_path, "failed to load secret key");
         };
 
         const signature = sign.signBytes(secret_key.key[0..], manifest_data) catch {
@@ -247,14 +247,14 @@ pub const Packager = struct {
         };
         defer self.ctx.allocator.free(manifest_sig_path);
 
-        var sig_file = std.Io.Dir.createFileAbsolute(io, manifest_sig_path, .{}) catch {
+        var sig_file = std.Io.Dir.createFileAbsolute(io, manifest_sig_path, .{}) catch |err| {
             self.ctx.allocator.free(content_hash);
-            return self.fail(manifest_sig_path, "failed to create manifest sig file", PackagingError.FileSystem);
+            return self.ctx.failFmt(PackagingError.FileSystem, manifest_sig_path, "failed to create the manifest signature ({s})", .{@errorName(err)});
         };
         defer sig_file.close(io);
-        sig_file.writeStreamingAll(io, &signature) catch {
+        sig_file.writeStreamingAll(io, &signature) catch |err| {
             self.ctx.allocator.free(content_hash);
-            return self.fail(manifest_sig_path, "failed to write manifest signature", PackagingError.FileSystem);
+            return self.ctx.failFmt(PackagingError.FileSystem, manifest_sig_path, "failed to write the manifest signature ({s})", .{@errorName(err)});
         };
 
         var pkg_meta = meta.Data.init(self.ctx.allocator);
@@ -345,9 +345,13 @@ pub const Packager = struct {
             return self.fail(content_hash, "invalid content hash hex", PackagingError.InvalidInput);
         };
         pkg_manifest.content_hash = final_content_hash_bytes;
-        manifest.writeManifestV5(self.ctx, config.staging_dir, &pkg_manifest, &secret_key.key) catch {
+        manifest.writeManifestV5(self.ctx, config.staging_dir, &pkg_manifest, &secret_key.key) catch |err| {
             self.ctx.allocator.free(content_hash);
-            return self.fail(config.staging_dir, "failed to write final manifest", PackagingError.FileSystem);
+            return self.ctx.remapOrFail(err, switch (err) {
+                error.OutOfMemory => PackagingError.OutOfMemory,
+                error.SigningFailed => PackagingError.SigningFailed,
+                else => PackagingError.FileSystem,
+            }, config.staging_dir, "failed to write final manifest");
         };
 
         var projection = projection_index.deriveFromPayload(self.ctx.allocator, config.staging_dir) catch |err| {
@@ -968,4 +972,40 @@ test "a package that cannot be scanned names the file at fault" {
         .output_dir = test_env.path,
     }));
     try errors.expectExplained(ctx, PackagingError.CreationFailed, .{ .subject = "libcut.so" });
+}
+
+test "a package that cannot be signed says what is wrong with the key" {
+    var test_env = try test_helpers.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+    try test_env.tmp.dir.createDirPath(io, "staging");
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "staging/file", .data = "content" });
+    try test_env.tmp.dir.writeFile(io, .{ .sub_path = "own.key", .data = "MEREKEY" });
+    const staging_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "staging" });
+    defer ctx.allocator.free(staging_dir);
+    const key = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "own.key" });
+    defer ctx.allocator.free(key);
+    ctx.signing_key_path = key;
+
+    var test_recipe = try recipe.Recipe.init(ctx.allocator, ctx);
+    defer test_recipe.deinit();
+    test_recipe.name = try ctx.allocator.dupe(u8, "unsigned");
+    test_recipe.version = try ctx.allocator.dupe(u8, "1.0.0");
+    test_recipe.release = 1;
+    var test_artifact = try recipe.BuildArtifact.init(ctx.allocator);
+    defer test_artifact.deinit(ctx.allocator);
+    test_artifact.name = try ctx.allocator.dupe(u8, "unsigned");
+
+    var packager = Packager{ .ctx = ctx };
+    try std.testing.expectError(PackagingError.SigningFailed, packager.createPackageArtifact(.{
+        .staging_dir = staging_dir,
+        .recipe = &test_recipe,
+        .artifact = &test_artifact,
+        .output_dir = test_env.path,
+    }));
+    try errors.expectExplained(ctx, error.SigningFailed, .{ .subject = "own.key", .details = "not a Mere secret key file" });
 }
