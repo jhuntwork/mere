@@ -259,7 +259,7 @@ pub fn exitCodeForError(err: anyerror) u8 {
 /// a CommandResult the handler should return immediately.
 pub fn acquireStoreLockOrResult(ctx: *mere.Context) !?types.CommandResult {
     ctx.acquireStoreLock() catch |err| {
-        ctx.setDiagnosticContext(ctx.root_path, "failed to acquire store lock");
+        ctx.recordStoreLockFailure(err, err);
         return try errorResult(ctx, err, null);
     };
     return null;

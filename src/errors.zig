@@ -362,6 +362,11 @@ pub fn getUserFriendlyMessage(err: anyerror) []const u8 {
         error.SystemResources => "insufficient system resources",
         error.WouldBlock => "operation would block",
         error.Locked => "resource is locked",
+        error.FileLocksUnsupported => "the filesystem does not support file locks",
+        error.NoLocksAvailable => "no file locks are available",
+        error.BadFileDescriptor => "the file cannot be used this way",
+        error.InputOutput => "input/output error",
+        error.StaleFileHandle => "the file is no longer there on the network filesystem",
 
         // Input/validation errors
         error.InvalidConfig => "invalid configuration",
