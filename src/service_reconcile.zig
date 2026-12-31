@@ -10,6 +10,7 @@ const generation = @import("generation.zig");
 const meta = @import("meta.zig");
 const mere = @import("mere.zig");
 const path = @import("path.zig");
+const fault_injection = @import("fault_injection.zig");
 
 pub const ReconcileError = error{
     OutOfMemory,
@@ -71,14 +72,13 @@ pub const StagedDinit = struct {
 
         std.Io.Dir.renameAbsolute(self.stage_root, self.service_root, io) catch |err| {
             if (old_exists) {
-                if (std.Io.Dir.renameAbsolute(backup_root, self.service_root, io)) |_| {
-                    self.allocator.free(backup_root);
-                    self.backup_root = null;
-                    self.had_old_tree = false;
-                } else |_| {
-                    // Keep backup_root owned by this object. The caller's
-                    // cleanup path will preserve it if restoration failed.
-                }
+                // When this fails, backup_root stays owned by this object, so
+                // the caller's cleanup leaves the tree there on disk.
+                restoreTree(backup_root, self.service_root) catch |restore_err|
+                    return ctx.failFmt(fsError(err), self.service_root, "failed to publish the service tree ({s}), and to put the earlier one back from {s} ({s})", .{ @errorName(err), backup_root, @errorName(restore_err) });
+                self.allocator.free(backup_root);
+                self.backup_root = null;
+                self.had_old_tree = false;
             }
             return fsFailure(ctx, err, self.service_root, "publish the service tree");
         };
@@ -446,15 +446,25 @@ fn freeNames(allocator: std.mem.Allocator, names: *std.StringHashMap(void)) void
     names.deinit();
 }
 
-/// The ReconcileError for a failed file operation on `subject`, recording
-/// what was being done and why it failed.
-fn fsFailure(ctx: *mere.Context, err: anyerror, subject: []const u8, comptime doing: []const u8) ReconcileError {
-    const failure: ReconcileError = switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
+/// Put a service tree that was set aside back in place.
+fn restoreTree(backup_root: []const u8, service_root: []const u8) !void {
+    try fault_injection.hit(.service_tree_before_restore);
+    try std.Io.Dir.renameAbsolute(backup_root, service_root, path.currentIo());
+}
+
+fn fsError(err: anyerror) ReconcileError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
         error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
         else => error.FileSystem,
     };
-    return ctx.failFmt(failure, subject, "failed to " ++ doing ++ " ({s})", .{@errorName(err)});
+}
+
+/// The ReconcileError for a failed file operation on `subject`, recording
+/// what was being done and why it failed.
+fn fsFailure(ctx: *mere.Context, err: anyerror, subject: []const u8, comptime doing: []const u8) ReconcileError {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    return ctx.failFmt(fsError(err), subject, "failed to " ++ doing ++ " ({s})", .{@errorName(err)});
 }
 
 /// The ReconcileError for package metadata that could not be read, keeping
@@ -828,4 +838,35 @@ test "a service tree that cannot be prepared or published says why" {
     try env.tmp.dir.writeFile(io, .{ .sub_path = "usr", .data = "" });
     try std.testing.expectError(error.FileSystem, reconcileDinit(ctx, &.{again}, &.{}));
     try mere.errors.expectExplained(ctx, error.FileSystem, .{ .subject = "dinit.d.mere-new", .details = "(NotDir)" });
+}
+
+test "a service tree that is neither published nor put back says both" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const ctx = &env.ctx;
+    const io = path.currentIo();
+    try env.tmp.dir.createDirPath(io, "dinit.d");
+    const service_root = try std.fs.path.join(ctx.allocator, &.{ env.path, "dinit.d" });
+    // There is no new tree to publish.
+    var staged: StagedDinit = .{
+        .allocator = ctx.allocator,
+        .service_root = service_root,
+        .stage_root = try ctx.allocator.print("{s}.mere-new", .{service_root}),
+    };
+    defer staged.discard(ctx);
+
+    fault_injection.setForTest(.service_tree_before_restore, .fail);
+    defer fault_injection.clearForTest();
+    try std.testing.expectError(error.FileSystem, staged.commit(ctx));
+    try mere.errors.expectExplained(ctx, error.FileSystem, .{ .subject = "/dinit.d", .details = "(FileNotFound)" });
+    try mere.errors.expectExplained(ctx, error.FileSystem, .{ .details = "dinit.d.mere-old" });
+    try mere.errors.expectExplained(ctx, error.FileSystem, .{ .details = "(InjectedFailure)" });
+
+    // The copy is kept, so a rollback can still put it back.
+    try staged.rollback(ctx);
+    try env.tmp.dir.access(io, "dinit.d", .{});
 }

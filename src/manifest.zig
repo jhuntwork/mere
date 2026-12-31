@@ -226,15 +226,20 @@ pub const PackageManifestV1 = struct {
     }
 };
 
-pub fn detectFormat(allocator: std.mem.Allocator, dir_path: []const u8) ManifestError!Format {
+/// The format of the newest manifest in `dir_path`, or the oldest format when
+/// it has none.
+pub fn detectFormat(ctx: *Context, dir_path: []const u8) ManifestError!Format {
     for (formats_newest_first) |format| {
-        const manifest_path = std.fs.path.join(allocator, &.{ dir_path, format.manifestFilename() }) catch {
-            return ManifestError.OutOfMemory;
+        const manifest_path = try std.fs.path.join(ctx.allocator, &.{ dir_path, format.manifestFilename() });
+        defer ctx.allocator.free(manifest_path);
+        std.Io.Dir.accessAbsolute(path.currentIo(), manifest_path, .{}) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return ctx.failFmt(switch (err) {
+                error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
+                else => error.FileSystem,
+            }, manifest_path, "failed to look for the package manifest ({s})", .{@errorName(err)}),
         };
-        defer allocator.free(manifest_path);
-        if (std.Io.Dir.accessAbsolute(path.currentIo(), manifest_path, .{})) |_| {
-            return format;
-        } else |_| {}
+        return format;
     }
     return .v1;
 }
@@ -570,13 +575,21 @@ test "detectFormat selects the newest manifest without fallback" {
     defer test_env.ctx.allocator.free(v4_path);
     var v4_file = try std.Io.Dir.createFileAbsolute(path.currentIo(), v4_path, .{});
     v4_file.close(path.currentIo());
-    try std.testing.expectEqual(Format.v4, try detectFormat(test_env.ctx.allocator, package_dir));
+    try std.testing.expectEqual(Format.v4, try detectFormat(&test_env.ctx, package_dir));
 
     const v5_path = try std.fs.path.join(test_env.ctx.allocator, &.{ package_dir, MANIFEST_V5_FILENAME });
     defer test_env.ctx.allocator.free(v5_path);
     var v5_file = try std.Io.Dir.createFileAbsolute(path.currentIo(), v5_path, .{});
     v5_file.close(path.currentIo());
-    try std.testing.expectEqual(Format.v5, try detectFormat(test_env.ctx.allocator, package_dir));
+    try std.testing.expectEqual(Format.v5, try detectFormat(&test_env.ctx, package_dir));
+
+    // One that cannot be looked for is not taken for an older format.
+    try test_env.tmp.dir.createDirPath(path.currentIo(), "loop");
+    try test_env.tmp.dir.symLink(path.currentIo(), ".mere", "loop/.mere", .{});
+    const loop_dir = try std.fs.path.join(test_env.ctx.allocator, &.{ test_env.path, "loop" });
+    defer test_env.ctx.allocator.free(loop_dir);
+    try std.testing.expectError(error.FileSystem, detectFormat(&test_env.ctx, loop_dir));
+    try @import("errors.zig").expectExplained(&test_env.ctx, error.FileSystem, .{ .subject = "loop/.mere/manifest.v5", .details = "SymLinkLoop" });
 }
 
 test "a manifest signature that cannot be written names the file" {

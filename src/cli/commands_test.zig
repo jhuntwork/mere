@@ -4562,3 +4562,24 @@ fn expectStatusKept(handler: command.CommandHandler, argv: []const []const u8) !
     try testing.expect(expected != command.exitCodeForError(error.FileSystem));
     try testing.expectEqual(expected, cli.execute(argv, &ctx));
 }
+
+test "profile create stops when it cannot tell whether the profile exists" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = mere.path.currentIo();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(root);
+    try tmp.dir.createDirPath(io, "mere/profiles");
+    try tmp.dir.writeFile(io, .{ .sub_path = "mere/profiles/work", .data = "" });
+    var ctx = mere.Context.init(testing.allocator, root);
+    defer ctx.deinit();
+
+    var args = try makeArgs(&.{"work"});
+    defer args.deinit();
+    const result = try profile_cmd.handleCreate(&ctx, &args);
+    defer freeResult(result);
+    try testing.expect(!result.success);
+    try testing.expect(std.mem.indexOf(u8, result.message.?, "failed to check whether the profile exists") != null);
+    try testing.expect(std.mem.endsWith(u8, result.failure.?.subject.?, "/mere/profiles/work"));
+}

@@ -62,7 +62,7 @@ pub fn checkTransition(ctx: *mere.Context, previous: []const generation.PackageE
 pub fn checkTransitionWith(ctx: *mere.Context, previous: []const generation.PackageEntry, target: []const generation.PackageEntry, probe: Probe) !void {
     // An image/alternate root must never query the host service manager.
     ctx.debug("service policy root: '{s}'", .{ctx.root_path});
-    if (!(probe.is_host_root(ctx.root_path) catch return ctx.fail(error.InvalidInput, ctx.root_path, "cannot resolve activation root; generation not activated"))) return;
+    if (!(probe.is_host_root(ctx.root_path) catch |err| return ctx.failFmt(error.InvalidInput, ctx.root_path, "cannot resolve activation root ({s}); generation not activated", .{@errorName(err)}))) return;
     const provider = if (ctx.configuration) |*cfg| cfg.effectiveInitProvider() else .s6rc;
     if (provider != .dinit) return;
     var old_names = try serviceNames(ctx, previous);
@@ -78,13 +78,13 @@ pub fn checkTransitionWith(ctx: *mere.Context, previous: []const generation.Pack
     // Nothing is removed, so no live service can be affected. Do not require
     // a readable init identity for a transition that cannot touch one.
     if (removed.items.len == 0) return;
-    const live = probe.is_live_dinit(ctx.allocator) catch
-        return ctx.fail(error.InvalidInput, "dinit", "cannot determine the active init system; generation not activated");
+    const live = probe.is_live_dinit(ctx.allocator) catch |err|
+        return ctx.failFmt(error.InvalidInput, "dinit", "cannot determine the active init system ({s}); generation not activated", .{@errorName(err)});
     ctx.debug("service policy live={}", .{live});
     if (!live) return;
     // A successful list distinguishes an unloaded service from a lost socket.
-    const loaded = probe.list_services(ctx.allocator) catch
-        return ctx.fail(error.InvalidInput, "dinit", "cannot inspect live services; generation not activated");
+    const loaded = probe.list_services(ctx.allocator) catch |err|
+        return ctx.failFmt(error.InvalidInput, "dinit", "cannot inspect live services ({s}); generation not activated", .{@errorName(err)});
     defer ctx.allocator.free(loaded);
     var lines = std.mem.splitScalar(u8, loaded, '\n');
     while (lines.next()) |line| {
@@ -95,8 +95,8 @@ pub fn checkTransitionWith(ctx: *mere.Context, previous: []const generation.Pack
             if (dinit.ownsLoadedService(definition, name)) owned = true;
         }
         if (!owned) continue;
-        const status = probe.service_status(ctx.allocator, name) catch
-            return ctx.fail(error.InvalidInput, name, "cannot inspect service state; generation not activated");
+        const status = probe.service_status(ctx.allocator, name) catch |err|
+            return ctx.failFmt(error.InvalidInput, name, "cannot inspect service state ({s}); generation not activated", .{@errorName(err)});
         defer ctx.allocator.free(status);
         const active = dinit.statusIsActive(status) catch
             return ctx.fail(error.InvalidInput, name, "unrecognized service state; generation not activated");
@@ -111,7 +111,7 @@ fn isHostRoot(root: []const u8) !bool {
 }
 
 fn isLiveDinit(allocator: std.mem.Allocator) !bool {
-    if (std.Io.Dir.accessAbsolute(path.currentIo(), "/run/dinitctl", .{})) |_| return true else |_| {}
+    if (std.Io.Dir.accessAbsolute(path.currentIo(), "/run/dinitctl", .{})) |_| return true else |err| if (err != error.FileNotFound) return err;
     const comm = try readInitComm(allocator);
     defer allocator.free(comm);
     return std.mem.eql(u8, std.mem.trim(u8, comm, " \r\n"), "dinit");
@@ -332,6 +332,7 @@ test "service policy still fails closed on an unreadable init identity when a se
     const before = try fx.package("daemon-pkg", &.{"worker"});
     fake_live_error = error.FileNotFound;
     try std.testing.expectError(error.InvalidInput, checkTransitionWith(&fx.env.ctx, &.{before}, &.{}, fake_probe));
+    try mere.errors.expectExplained(&fx.env.ctx, error.InvalidInput, .{ .details = @errorName(fake_live_error.?) });
 }
 
 // A template ("name@") owns its instances ("name@arg"); a plain service owns none.

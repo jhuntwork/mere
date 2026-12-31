@@ -207,7 +207,15 @@ fn bootFileEnables(allocator: std.mem.Allocator, source: []const u8, name: []con
 fn findSourcePath(allocator: std.mem.Allocator, name: []const u8) !?[]const u8 {
     for ([_][]const u8{ adminSources(), pkgSources() }) |base| {
         const candidate = try std.fs.path.join(allocator, &.{ base, name });
-        if (std.Io.Dir.accessAbsolute(io(), candidate, .{})) |_| return candidate else |_| allocator.free(candidate);
+        errdefer allocator.free(candidate);
+        std.Io.Dir.accessAbsolute(io(), candidate, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                allocator.free(candidate);
+                continue;
+            },
+            else => return err,
+        };
+        return candidate;
     }
     return null;
 }
@@ -664,4 +672,31 @@ test "boot intent scanning service names releases its allocations on every failu
     file.close(io());
 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, sweepScan, .{ pkg, admin });
+}
+
+test "an administrator's service file that cannot be read does not give way to the package's" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const allocator = env.ctx.allocator;
+    const pkg = try std.fs.path.join(allocator, &.{ env.path, "pkg" });
+    defer allocator.free(pkg);
+    const admin = try std.fs.path.join(allocator, &.{ env.path, "admin" });
+    defer allocator.free(admin);
+    try env.tmp.dir.createDirPath(io(), "admin");
+    try env.tmp.dir.createDirPath(io(), "pkg");
+    try env.tmp.dir.writeFile(io(), .{ .sub_path = "pkg/worker", .data = "" });
+    source_dirs_override = .{ .pkg = pkg, .admin = admin };
+    defer source_dirs_override = null;
+
+    const found = (try findSourcePath(allocator, "worker")).?;
+    defer allocator.free(found);
+    try std.testing.expect(std.mem.endsWith(u8, found, "/pkg/worker"));
+    try std.testing.expectEqual(null, try findSourcePath(allocator, "other"));
+
+    try env.tmp.dir.symLink(io(), "worker", "admin/worker", .{});
+    try std.testing.expectError(error.SymLinkLoop, findSourcePath(allocator, "worker"));
 }

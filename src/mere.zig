@@ -514,7 +514,14 @@ pub const Context = struct {
     /// does not matter; the drop is logged under --verbose. This is the
     /// approved form of `catch {}`: see src/tools/error_drops.zig.
     pub fn ignore(self: *Context, result: anytype, comptime why: []const u8) void {
-        if (result) |_| {} else |failure| self.debug("ignored {s} while " ++ why, .{@errorName(failure)});
+        _ = self.valueOrIgnore(result, why);
+    }
+
+    /// The value in `result`, or null when there is an error, which is dropped
+    /// as `ignore` does it.
+    pub fn valueOrIgnore(self: *Context, result: anytype, comptime why: []const u8) ?@typeInfo(@TypeOf(result)).error_union.payload {
+        if (result) |value| return value else |failure| self.debug("ignored {s} while " ++ why, .{@errorName(failure)});
+        return null;
     }
 
     /// Return `to` in place of `from`, keeping the record that explains
@@ -1081,6 +1088,22 @@ test "remap keeps the record for the new error; ignore drops an error quietly" {
     const failing: anyerror!void = error.FileNotFound;
     ctx.ignore(failing, "testing ignore");
     ctx.ignore(@as(anyerror!u8, 1), "testing ignore");
+}
+
+test "Context.valueOrIgnore gives the value, or null and says why under --verbose" {
+    const th = @import("test_helpers.zig");
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    ctx.verbose = true;
+    var probe = th.LogProbe{ .needle = "ignored FileNotFound while testing" };
+    ctx.setEmitter(&probe.emitter);
+
+    const present: error{FileNotFound}!u8 = 3;
+    try std.testing.expectEqual(@as(?u8, 3), ctx.valueOrIgnore(present, "testing"));
+    try std.testing.expectEqual(@as(usize, 0), probe.seen);
+    const missing: error{FileNotFound}!u8 = error.FileNotFound;
+    try std.testing.expectEqual(@as(?u8, null), ctx.valueOrIgnore(missing, "testing"));
+    try std.testing.expectEqual(@as(usize, 1), probe.seen);
 }
 
 test "Context diagnostic context to ErrorContext conversion" {

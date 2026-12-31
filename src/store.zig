@@ -27,8 +27,8 @@ pub fn verifyObjectContent(
         return ctx.fail(error.CorruptData, store_path, "invalid expected content hash length");
     }
 
-    const format = manifest.detectFormat(ctx.allocator, store_path) catch |err| {
-        return ctx.fail(switch (err) {
+    const format = manifest.detectFormat(ctx, store_path) catch |err| {
+        return ctx.remapOrFail(err, switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.PermissionDenied => error.PermissionDenied,
             error.InvalidInput => error.CorruptData,

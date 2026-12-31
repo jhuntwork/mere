@@ -477,20 +477,24 @@ fn emitFinalBuildArtifactPaths(
     workspace: *const workspace_manager.Workspace,
 ) error{OutOfMemory}!void {
     const allocator = ctx.allocator;
-    const io = path_mod.currentIo();
     emitBuildResultDetail(ctx, "workspace", workspace.recipe_root);
 
     const log_path = try buildLogPath(allocator, workspace.recipe_root);
     defer allocator.free(log_path);
-    if (std.Io.Dir.accessAbsolute(io, log_path, .{})) |_| {
-        emitBuildResultDetail(ctx, "build log", log_path);
-    } else |_| {}
+    emitBuildResultFile(ctx, "build log", log_path);
 
     const report_path = try buildReportPath(allocator, workspace.recipe_root);
     defer allocator.free(report_path);
-    if (std.Io.Dir.accessAbsolute(io, report_path, .{})) |_| {
-        emitBuildResultDetail(ctx, "build report", report_path);
-    } else |_| {}
+    emitBuildResultFile(ctx, "build report", report_path);
+}
+
+/// Name a file the build may have written, if it is there.
+fn emitBuildResultFile(ctx: *mere.Context, label: []const u8, file_path: []const u8) void {
+    std.Io.Dir.accessAbsolute(path_mod.currentIo(), file_path, .{}) catch |err| {
+        if (err != error.FileNotFound) ctx.debug("cannot look for the {s} {s}: {s}", .{ label, file_path, @errorName(err) });
+        return;
+    };
+    emitBuildResultDetail(ctx, label, file_path);
 }
 
 /// BuildExecutionState centralizes the mutable context required to execute a build.
@@ -2010,15 +2014,11 @@ const ScriptOutputCapture = struct {
     log_file: ?std.Io.File = null,
 
     fn init(ctx: *mere.Context, log_path: []const u8) ScriptOutputCapture {
-        var self = ScriptOutputCapture{
-            .ctx = ctx,
-            .log_file = null,
-        };
-
         const created = std.Io.Dir.createFileAbsolute(path_mod.currentIo(), log_path, .{ .truncate = true });
-        ctx.ignore(created, "creating the build log, which then is not written");
-        if (created) |file| self.log_file = file else |_| {}
-        return self;
+        return .{
+            .ctx = ctx,
+            .log_file = ctx.valueOrIgnore(created, "creating the build log, which then is not written"),
+        };
     }
 
     fn deinit(self: *ScriptOutputCapture) void {
@@ -2036,11 +2036,9 @@ const ScriptOutputCapture = struct {
     fn onChunk(self: *ScriptOutputCapture, bytes: []const u8, is_stderr: bool) void {
         const io = path_mod.currentIo();
         if (self.log_file) |file| {
-            const written = file.writeStreamingAll(io, bytes);
-            if (written) |_| {} else |_| {
+            if (self.ctx.valueOrIgnore(file.writeStreamingAll(io, bytes), "writing the build log, which stops here") == null) {
                 // Stop at the first failure, so the log ends where it went
                 // wrong and --verbose names the failure once.
-                self.ctx.ignore(written, "writing the build log, which stops here");
                 file.close(io);
                 self.log_file = null;
             }

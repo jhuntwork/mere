@@ -219,7 +219,7 @@ pub const EnvError = Std.OutOfMemory || Std.FileSystem || Std.PermissionDenied |
 
 pub fn enterEnv(ctx: *Context, mode: EnvMode, opts: EnvOptions) EnvError!void {
     try validateInputs(ctx, opts, mode);
-    try checkCapabilities(mode, opts.no_etc_overlay);
+    try checkCapabilities(ctx, mode, opts.no_etc_overlay);
 
     const original_uid = linux.getuid();
     const original_gid = linux.getgid();
@@ -558,8 +558,8 @@ fn validateInputs(ctx: *Context, opts: EnvOptions, mode: EnvMode) EnvError!void 
     }
 }
 
-fn checkCapabilities(mode: EnvMode, no_etc_overlay: bool) EnvError!void {
-    const found = probeCapabilities();
+fn checkCapabilities(ctx: *Context, mode: EnvMode, no_etc_overlay: bool) EnvError!void {
+    const found = probeCapabilities(ctx);
     if (found.user_namespaces == false) return EnvError.UserNamespacesDisabled;
     if (mode == .shell and !no_etc_overlay and found.overlayfs == false) return EnvError.OverlayFsUnavailable;
 }
@@ -574,26 +574,25 @@ pub const Capabilities = struct {
     overlayfs: ?bool,
 };
 
-pub fn probeCapabilities() Capabilities {
-    const io = path_mod.currentIo();
+pub fn probeCapabilities(ctx: *Context) Capabilities {
     var found: Capabilities = .{ .user_namespaces = null, .overlayfs = null };
-    if (std.Io.Dir.openFileAbsolute(io, "/proc/sys/user/max_user_namespaces", .{})) |file| {
-        defer file.close(io);
-        var buf: [32]u8 = undefined;
-        if (file.readPositionalAll(io, &buf, 0)) |bytes_read| {
-            const content = std.mem.trim(u8, buf[0..bytes_read], " \n\t");
-            found.user_namespaces = !std.mem.eql(u8, content, "0");
-        } else |_| {}
-    } else |_| {}
-
-    if (std.Io.Dir.openFileAbsolute(io, "/proc/filesystems", .{})) |file| {
-        defer file.close(io);
-        var buf: [4096]u8 = undefined;
-        if (file.readPositionalAll(io, &buf, 0)) |bytes_read| {
-            found.overlayfs = std.mem.indexOf(u8, buf[0..bytes_read], "overlay") != null;
-        } else |_| {}
-    } else |_| {}
+    var buf: [4096]u8 = undefined;
+    if (readKernelFile(ctx, "/proc/sys/user/max_user_namespaces", &buf)) |content| {
+        found.user_namespaces = !std.mem.eql(u8, std.mem.trim(u8, content, " \n\t"), "0");
+    }
+    if (readKernelFile(ctx, "/proc/filesystems", &buf)) |content| {
+        found.overlayfs = std.mem.indexOf(u8, content, "overlay") != null;
+    }
     return found;
+}
+
+fn readKernelFile(ctx: *Context, comptime file_path: []const u8, buf: []u8) ?[]const u8 {
+    const io = path_mod.currentIo();
+    const why = "reading " ++ file_path ++ ", which then tells nothing";
+    const file = ctx.valueOrIgnore(std.Io.Dir.openFileAbsolute(io, file_path, .{}), why) orelse return null;
+    defer file.close(io);
+    const len = ctx.valueOrIgnore(file.readPositionalAll(io, buf, 0), why) orelse return null;
+    return buf[0..len];
 }
 
 /// Hint appended when the kernel refuses a namespace operation for permission
@@ -665,13 +664,14 @@ fn isPermissionError(e: anyerror) bool {
 
 fn writeIdMappings(ctx: *Context, uid: linux.uid_t, gid: linux.gid_t, identity: NamespaceIdentity) EnvError!void {
     const io = path_mod.currentIo();
-    // Disable setgroups before writing gid_map
-    if (std.Io.Dir.openFileAbsolute(io, "/proc/self/setgroups", .{ .mode = .write_only })) |file| {
+    // Disable setgroups before writing gid_map.
+    // If this does not take effect, the gid_map write below fails and is
+    // reported.
+    const why = "denying setgroups before writing gid_map";
+    if (ctx.valueOrIgnore(std.Io.Dir.openFileAbsolute(io, "/proc/self/setgroups", .{ .mode = .write_only }), why)) |file| {
         defer file.close(io);
-        // If this does not take effect, the gid_map write below fails and is
-        // reported.
-        ctx.ignore(file.writeStreamingAll(io, "deny"), "denying setgroups before writing gid_map");
-    } else |_| {}
+        ctx.ignore(file.writeStreamingAll(io, "deny"), why);
+    }
 
     {
         var buf: [64]u8 = undefined;

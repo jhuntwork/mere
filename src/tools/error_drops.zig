@@ -11,14 +11,18 @@
 //!   without a value (`catch break :blk false` is a value, like `catch false`)
 //! - `catch return error.X` (or `SomeError.X`), except `OutOfMemory`
 //!
+//! The same after the `else |err|` of an `if` or a `while`, which is another
+//! way to write a `catch`.
+//!
 //! The payload (`catch |err|`) does not matter, and neither do braces around
 //! a single statement: what counts is what the handler does. Code inside
-//! `test` blocks and in `*_test.zig` and `test_helpers.zig` files is not
-//! looked at.
+//! `test` blocks, in `*_test.zig` and `test_helpers.zig` files and in the
+//! `test` directory is not looked at.
 //!
 //! The approved replacements are `Context.ignore`, which says why an error
-//! does not matter and shows it under `--verbose`, and `Context.remap`, which
-//! keeps the lower layer's record for the new error.
+//! does not matter and shows it under `--verbose`, `Context.valueOrIgnore`,
+//! which does the same and gives the value if there is one, and
+//! `Context.remap`, which keeps the lower layer's record for the new error.
 //!
 //! Where there is no Context to use, because the code is what reports errors,
 //! a comment directly above the line says why the error may be dropped:
@@ -44,12 +48,12 @@ pub const Kind = enum {
 
     pub fn describe(kind: Kind) []const u8 {
         return switch (kind) {
-            .empty_block => "catch {}",
-            .null_value => "catch null",
-            .bare_return => "catch return;",
-            .@"continue" => "catch continue",
-            .@"break" => "catch break",
-            .replaced_error => "catch return <another error>",
+            .empty_block => "{}",
+            .null_value => "null",
+            .bare_return => "return;",
+            .@"continue" => "continue",
+            .@"break" => "break",
+            .replaced_error => "return <another error>",
             .unused_reason => "an error-drop reason that is empty or excuses nothing",
         };
     }
@@ -58,6 +62,29 @@ pub const Kind = enum {
 pub const Site = struct {
     line: usize,
     kind: Kind,
+    /// What comes before the handler, for the message.
+    clause: []const u8 = "",
+};
+
+/// The code that runs when an expression gives an error.
+const Handler = struct {
+    clause: []const u8,
+    token: Ast.TokenIndex,
+    body: Ast.Node.Index,
+
+    /// The handler `node` has, if it is one of the expressions with one.
+    fn of(tree: *const Ast, node: Ast.Node.Index) ?Handler {
+        if (tree.nodeTag(node) == .@"catch") {
+            return .{ .clause = "catch ", .token = tree.nodeMainToken(node), .body = tree.nodeData(node).node_and_node[1] };
+        }
+        const error_token, const body = if (tree.fullIf(node)) |full|
+            .{ full.error_token, full.ast.else_expr }
+        else if (tree.fullWhile(node)) |full|
+            .{ full.error_token, full.ast.else_expr }
+        else
+            return null;
+        return .{ .clause = "else |err| ", .token = error_token orelse return null, .body = body.unwrap() orelse return null };
+    }
 };
 
 /// The error-dropping sites in `source`, outside `test` blocks, that no reason
@@ -92,14 +119,14 @@ pub fn findSites(gpa: std.mem.Allocator, source: [:0]const u8) ![]Site {
     errdefer sites.deinit(gpa);
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
-        if (tree.nodeTag(node) != .@"catch") continue;
-        const line = tree.tokenLocation(0, tree.nodeMainToken(node)).line;
+        const handler = Handler.of(&tree, node) orelse continue;
+        const line = tree.tokenLocation(0, handler.token).line;
         if (in_test[line]) continue;
-        const kind = classify(&tree, tree.nodeData(node).node_and_node[1]) orelse continue;
+        const kind = classify(&tree, handler.body) orelse continue;
         if (reasonAbove(lines.items, line)) |reason| {
             used[reason] = true;
         } else {
-            try sites.append(gpa, .{ .line = line + 1, .kind = kind });
+            try sites.append(gpa, .{ .line = line + 1, .kind = kind, .clause = handler.clause });
         }
     }
     for (lines.items, in_test, used, 1..) |line, tested, excuses, number| {
@@ -169,6 +196,7 @@ fn errorName(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
 /// Files whose every line is test support.
 fn isTestFile(path: []const u8) bool {
     const name = std.fs.path.basename(path);
+    if (std.mem.startsWith(u8, path, "test/")) return true;
     return std.mem.endsWith(u8, name, "_test.zig") or std.mem.eql(u8, name, "test_helpers.zig");
 }
 
@@ -191,7 +219,7 @@ fn reportTree(gpa: std.mem.Allocator, io: std.Io, src_path: []const u8) !usize {
             return err;
         };
         defer gpa.free(sites);
-        for (sites) |site| std.debug.print("error: {s}/{s}:{d}: {s}\n", .{ src_path, entry.path, site.line, site.kind.describe() });
+        for (sites) |site| std.debug.print("error: {s}/{s}:{d}: {s}{s}\n", .{ src_path, entry.path, site.line, site.clause, site.kind.describe() });
         total += sites.len;
     }
     return total;
@@ -206,8 +234,9 @@ pub fn main(init: std.process.Init) !void {
     if (try reportTree(init.gpa, init.io, args[1]) == 0) return;
     std.debug.print(
         \\
-        \\A dropped error needs Context.ignore (it does not matter, and why) or
-        \\Context.remap (a deliberate change of error that keeps the record).
+        \\A dropped error needs Context.ignore (it does not matter, and why),
+        \\Context.valueOrIgnore (the same, to go on with a value if there is one)
+        \\or Context.remap (a deliberate change of error that keeps the record).
         \\See src/tools/error_drops.zig for code that has no Context.
         \\
     , .{});
@@ -312,4 +341,37 @@ test "findSites refuses a reason that is empty, or that excuses nothing" {
         \\    a();
         \\}
     , &.{ .unused_reason, .empty_block, .unused_reason, .empty_block, .unused_reason });
+}
+
+test "findSites looks at the else of an if and a while that take an error" {
+    try expectKinds(
+        \\fn f() !void {
+        \\    if (a()) |x| { use(x); } else |_| {}
+        \\    const y = if (b()) |x| x else |_| null;
+        \\    if (c()) |_| return else |_| {
+        \\        // Not there.
+        \\    }
+        \\    if (d()) |_| {} else |err| return error.FileSystem;
+        \\    while (e()) |x| { use(x); } else |_| {}
+        \\    // error-drop: a reason works here too.
+        \\    if (g()) |x| { use(x); } else |_| {}
+        \\}
+    , &.{ .empty_block, .null_value, .empty_block, .replaced_error, .empty_block });
+}
+
+test "findSites leaves an else that handles its error, or takes none, alone" {
+    try expectKinds(
+        \\fn f() !void {
+        \\    if (a()) |x| { use(x); } else |err| return err;
+        \\    if (b()) |_| return true else |err| if (err != error.FileNotFound) return err;
+        \\    if (c()) |_| {} else |err| switch (err) { error.FileNotFound => {}, else => return err }
+        \\    if (d) |x| { use(x); } else {}
+        \\    while (e()) |x| { use(x); } else return;
+        \\}
+    , &.{});
+}
+
+test "isTestFile knows files whose every line is test support" {
+    for ([_][]const u8{ "cli/commands_test.zig", "test_helpers.zig", "test/namespace_test_shell.zig" }) |path| try std.testing.expect(isTestFile(path));
+    for ([_][]const u8{ "store.zig", "latest/store.zig", "contest/a.zig" }) |path| try std.testing.expect(!isTestFile(path));
 }

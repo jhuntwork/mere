@@ -842,7 +842,9 @@ fn appendRecipeCompanionInputs(
         if (std.Io.Dir.readLinkAbsolute(io, abs_path, &target_buf)) |target_len| {
             writer.print("companion.symlink.{s}={s}\n", .{ name, target_buf[0..target_len] }) catch return error.OutOfMemory;
             continue;
-        } else |_| {}
+        } else |err| if (err != error.NotLink) {
+            return ctx.failFmt(mapFsError(err), abs_path, "failed to look at a file beside the recipe ({s})", .{@errorName(err)});
+        }
 
         const file_hash = hash.calculateFileHash(ctx, abs_path) catch |err| {
             return mapHashError(err);
@@ -1370,16 +1372,7 @@ fn replaceTreeFromCache(
         return ctx.failFmt(error.OutOfMemory, dest_dir, "failed to allocate temporary cache restore dir path ({s})", .{@errorName(err)});
     };
     defer allocator.free(tmp_dir);
-    errdefer {
-        if (std.fs.path.dirname(tmp_dir)) |tmp_parent| {
-            const tmp_base = std.fs.path.basename(tmp_dir);
-            if (path_mod.openExistingDir(tmp_parent)) |parent| {
-                var owned = parent;
-                defer owned.close(io);
-                ctx.ignore(owned.deleteTree(io, tmp_base), "removing a partial cache restore");
-            } else |_| {}
-        }
-    }
+    errdefer ctx.ignore(path_mod.deleteTreeAbsolute(tmp_dir), "removing a partial cache restore");
 
     if (dirExists(tmp_dir)) {
         const tmp_parent = std.fs.path.dirname(tmp_dir) orelse return error.InvalidInput;
@@ -1432,16 +1425,7 @@ fn copyTreeAtomic(
         return ctx.failFmt(error.OutOfMemory, dest_dir, "failed to allocate temporary cache dir path ({s})", .{@errorName(err)});
     };
     defer allocator.free(tmp_dir);
-    errdefer {
-        if (std.fs.path.dirname(tmp_dir)) |tmp_parent| {
-            const tmp_base = std.fs.path.basename(tmp_dir);
-            if (path_mod.openExistingDir(tmp_parent)) |parent| {
-                var owned = parent;
-                defer owned.close(io);
-                ctx.ignore(owned.deleteTree(io, tmp_base), "removing a partial cache copy");
-            } else |_| {}
-        }
-    }
+    errdefer ctx.ignore(path_mod.deleteTreeAbsolute(tmp_dir), "removing a partial cache copy");
 
     if (dirExists(tmp_dir)) {
         const tmp_parent = std.fs.path.dirname(tmp_dir) orelse return error.InvalidInput;
