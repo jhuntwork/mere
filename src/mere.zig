@@ -326,7 +326,7 @@ pub const Context = struct {
     }
 
     /// Acquire a blocking exclusive flock on `<cache_root>/.lock`, serializing
-    /// mutating build-cache operations (gc, storeDirectoryForKey, etc.) across
+    /// mutating build-cache operations (clear, storeDirectoryForKey, etc.) across
     /// concurrent `mere` invocations - separate from the package store's own
     /// lock since the build cache lives at a different root. Reentrant within
     /// a single Context, same as acquireStoreLock, since some cache-writing
@@ -928,7 +928,7 @@ test "Context.acquireBuildCacheLock actually excludes a second independent lock 
 
     // A second, independent file description should fail to take the lock
     // non-blocking while the Context still holds it - the actual protection
-    // against gc() racing storeDirectoryForKey(), or two concurrent builds
+    // against clear() racing storeDirectoryForKey(), or two concurrent builds
     // racing on the same content digest.
     try std.testing.expect(std.posix.errno(std.c.flock(rival.handle, std.c.LOCK.EX | std.c.LOCK.NB)) != .SUCCESS);
 
