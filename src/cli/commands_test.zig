@@ -1711,6 +1711,18 @@ test "profile list reports a named profile it cannot read" {
     try testing.expectEqual(@as(?u32, 1), profiles[0].state.published.current);
     try testing.expectEqualStrings("private", profiles[1].name);
     try testing.expectEqualStrings("permission denied", profiles[1].state.unreadable);
+    // It is told in the list, and is no failure of the command.
+    try testing.expect(ctx.diagnostic_context == null);
+
+    // A command about that one profile fails, saying why.
+    try args.flags.put("profile", .{ .string = "private" });
+    for ([_]*const fn (*mere.Context, *const types.ParsedArgs) mere.errors.MereError!types.CommandResult{ history_cmd.handleHistory, rollback_cmd.handleRollback, generation_cmd.handleList }) |handle| {
+        ctx.resetDiagnostics();
+        const refused = try handle(&ctx, &args);
+        defer freeResult(refused);
+        try testing.expect(!refused.success);
+        try mere.errors.expectExplained(&ctx, error.PermissionDenied, .{ .subject = "/profiles/private", .details = "failed to open the profile (AccessDenied)" });
+    }
 
     var view = try viewOf(&data);
     defer view.deinit();
@@ -2974,6 +2986,42 @@ fn writeHistoryGeneration(ctx: *mere.Context, profile_dir: []const u8, number: u
     try mere.generation.writeManifest(ctx, gen_path, &manifest);
 }
 
+test "store clean names the manifest that keeps it from a named profile" {
+    const testing = std.testing;
+    const io = mere.path.currentIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    var ctx = mere.Context.init(testing.allocator, path_buf[0..root_len]);
+    defer ctx.deinit();
+    var capture = CaptureEmitter.init(testing.allocator);
+    defer capture.deinit();
+    ctx.setEmitter(&capture.emitter);
+    try tmp.dir.createDirPath(io, "mere/store");
+
+    // One to keep something, one with a link for a manifest and one with a
+    // manifest that is not valid.
+    for ([_][]const u8{ "good", "linked", "invalid" }) |name| {
+        const profile_dir = try std.fs.path.join(testing.allocator, &.{ ctx.root_path, "mere", "profiles", name });
+        defer testing.allocator.free(profile_dir);
+        for ([_]u32{ 1, 2 }) |number| try writeHistoryGeneration(&ctx, profile_dir, number, 1700000000, null, &.{.{ .name = "curl", .version = "8.0", .release = 1, .hash = 'a' }});
+        var dir = try std.Io.Dir.openDirAbsolute(io, profile_dir, .{});
+        defer dir.close(io);
+        try dir.symLink(io, "gen-2", "current", .{});
+    }
+    const manifest = mere.generation.MANIFEST_FILENAME;
+    try tmp.dir.deleteFile(io, "mere/profiles/linked/gen-1/" ++ manifest);
+    try tmp.dir.symLink(io, "../gen-2/" ++ manifest, "mere/profiles/linked/gen-1/" ++ manifest, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "mere/profiles/invalid/gen-1/" ++ manifest, .data = "" });
+
+    var result = try mere.gc.collectGarbage(&ctx, .{ .dry_run = true });
+    defer result.deinit();
+    try testing.expect(capture.contains("/profiles/linked cannot be read safely (gen-1/" ++ manifest ++ ": the generation manifest is not a regular file"));
+    try testing.expect(capture.contains("/profiles/invalid: a manifest cannot be read (gen-1/" ++ manifest ++ ": the generation manifest is empty)"));
+    try testing.expect(ctx.diagnostic_context == null);
+}
+
 test "history shows each generation's date and changes against the one it was made from" {
     const testing = std.testing;
     const io = mere.path.currentIo();
@@ -3203,6 +3251,8 @@ test "history lists an unreadable highest manifest with its reason when there is
     try testing.expectEqualStrings("its manifest could not be read: permission denied", history.entries[1].problem.?);
     // Read as the rules read it: two generations and no `current` is broken.
     try testing.expectEqualStrings("it has generations but no 'current'", history.problem.?);
+    // It is told in the history, and is no failure of the command.
+    try testing.expect(ctx.diagnostic_context == null);
 }
 
 test "history -p reads a named profile, in either layout" {

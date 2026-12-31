@@ -800,34 +800,19 @@ fn validateRealizationPath(path: []const u8) GenerationError!void {
     if (count == 0) return GenerationError.InvalidManifest;
 }
 
-pub fn getNextGenerationNumber(profile_dir: []const u8) GenerationError!u32 {
-    var dir = std.Io.Dir.openDirAbsolute(path_mod.currentIo(), profile_dir, .{ .iterate = true }) catch |err| {
-        return switch (err) {
-            error.FileNotFound => GenerationError.ProfilesNotFound,
-            error.AccessDenied => GenerationError.PermissionDenied,
-            else => GenerationError.FileSystem,
-        };
+pub fn getNextGenerationNumber(ctx: *mere.Context, profile_dir: []const u8) GenerationError!u32 {
+    var dir = std.Io.Dir.openDirAbsolute(path_mod.currentIo(), profile_dir, .{ .iterate = true }) catch |err| return switch (err) {
+        error.FileNotFound => ctx.fail(GenerationError.ProfilesNotFound, profile_dir, "the profile does not exist"),
+        else => readFailure(ctx, err, profile_dir, "open the profile"),
     };
     defer dir.close(path_mod.currentIo());
 
     var max_gen: u32 = 0;
 
     var iter = dir.iterate();
-    while (true) {
-        const entry = iter.next(path_mod.currentIo()) catch |err| {
-            return switch (err) {
-                error.AccessDenied => GenerationError.PermissionDenied,
-                else => GenerationError.FileSystem,
-            };
-        };
-        if (entry == null) break;
-        const e = entry.?;
-
-        if (e.kind != .directory) continue;
-
-        if (parseGenerationNumber(e.name)) |num| {
-            max_gen = @max(max_gen, num);
-        }
+    while (iter.next(path_mod.currentIo()) catch |err| return readFailure(ctx, err, profile_dir, "list the generations")) |entry| {
+        if (entry.kind != .directory) continue;
+        if (parseGenerationNumber(entry.name)) |num| max_gen = @max(max_gen, num);
     }
     return max_gen + 1;
 }
@@ -842,15 +827,25 @@ pub fn getProfilePath(allocator: std.mem.Allocator, profiles_dir: []const u8, pr
     };
 }
 
-pub fn parseGenerationNumber(dir_name: []const u8) ?u32 {
-    if (!std.mem.startsWith(u8, dir_name, GENERATION_PREFIX)) {
-        return null;
+/// The number of the generation directory `name`: exactly `gen-` followed by
+/// decimal digits that fit a u32, written as mere writes them, without
+/// leading zeros, so the path rebuilt from the number is the entry parsed.
+/// `gen-3.staging`, `gen-+3`, `gen-03` and `gen-` are not generations.
+pub fn parseGenerationNumber(name: []const u8) ?u32 {
+    if (!std.mem.startsWith(u8, name, GENERATION_PREFIX)) return null;
+    const digits = name[GENERATION_PREFIX.len..];
+    if (digits.len == 0) return null;
+    if (digits.len > 1 and digits[0] == '0') return null;
+    var value: u32 = 0;
+    for (digits) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+        const times_ten = @mulWithOverflow(value, 10);
+        if (times_ten[1] != 0) return null;
+        const sum = @addWithOverflow(times_ten[0], c - '0');
+        if (sum[1] != 0) return null;
+        value = sum[0];
     }
-    const num_str = dir_name[GENERATION_PREFIX.len..];
-    return std.fmt.parseInt(u32, num_str, 10) catch |err| switch (err) {
-        // Not the name of a generation.
-        error.InvalidCharacter, error.Overflow => null,
-    };
+    return value;
 }
 
 /// The GenerationError for a failed file operation on `subject`, recording
@@ -1185,38 +1180,35 @@ pub fn readManifest(ctx: *mere.Context, store_root: []const u8, generation_dir: 
         else => readFailure(ctx, err, manifest_path, "open the generation manifest"),
     };
     defer file.close(path_mod.currentIo());
-    var cause: ?anyerror = null;
-    return readManifestFile(allocator, store_root, file, &cause) catch |err| {
-        if (cause) |why| return readFailure(ctx, why, manifest_path, "read the generation manifest");
-        return switch (err) {
-            error.OutOfMemory => err,
-            error.UnsafeManifest => ctx.failFmt(err, manifest_path, "the generation manifest is not a regular file of a safe size, or changed while it was read ({s})", .{@errorName(err)}),
-            else => ctx.failFmt(err, manifest_path, "the generation manifest is not valid ({s})", .{@errorName(err)}),
-        };
-    };
+    return readManifestFile(ctx, store_root, file, manifest_path);
 }
 
 /// Read the manifest of the generation open as `generation_dir`, relative to
 /// it: a link named `profile.kdl` is not followed, and anything but a
 /// regular file of at most 16 MiB is refused as UnsafeManifest before it is
-/// opened for reading, so nothing can block or have side effects. For a directory that another user may write (§15.3.1).
-pub fn readManifestAt(allocator: std.mem.Allocator, store_root: []const u8, generation_dir: std.Io.Dir) GenerationError!GenerationManifest {
+/// opened for reading, so nothing can block or have side effects. For a
+/// directory that another user may write (§15.3.1). `generation_path` only
+/// names it in records.
+pub fn readManifestAt(ctx: *mere.Context, store_root: []const u8, generation_dir: std.Io.Dir, generation_path: []const u8) GenerationError!GenerationManifest {
     const linux = std.os.linux;
+    const manifest_path = std.fs.path.join(ctx.allocator, &.{ generation_path, MANIFEST_FILENAME }) catch {
+        return GenerationError.OutOfMemory;
+    };
+    defer ctx.allocator.free(manifest_path);
+
     // An O_PATH open has no effect on what it opens, whatever its type: a
     // FIFO, socket or device is refused by type before it is opened for
     // reading.
     const path_rc = linux.openat(generation_dir.handle, MANIFEST_FILENAME, .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
     switch (linux.errno(path_rc)) {
         .SUCCESS => {},
-        .NOENT => return GenerationError.GenerationNotFound,
-        .ACCES, .PERM => return GenerationError.PermissionDenied,
-        .NOMEM => return GenerationError.OutOfMemory,
-        else => return GenerationError.FileSystem,
+        .NOENT => return ctx.fail(GenerationError.GenerationNotFound, manifest_path, "there is no generation manifest"),
+        else => |errno| return errnoFailure(ctx, errno, manifest_path, "open the generation manifest"),
     }
     const path_fd: linux.fd_t = @intCast(path_rc);
     defer _ = linux.close(path_fd);
-    const expected = try statFd(path_fd);
-    if (expected.mode & linux.S.IFMT != linux.S.IFREG) return GenerationError.UnsafeManifest;
+    const expected = try statFd(ctx, path_fd, manifest_path);
+    if (expected.mode & linux.S.IFMT != linux.S.IFREG) return unsafeManifest(ctx, manifest_path);
 
     const rc = linux.openat(generation_dir.handle, MANIFEST_FILENAME, .{
         .ACCMODE = .RDONLY,
@@ -1228,76 +1220,71 @@ pub fn readManifestAt(allocator: std.mem.Allocator, store_root: []const u8, gene
     switch (linux.errno(rc)) {
         .SUCCESS => {},
         // Replaced since the first open.
-        .NOENT, .LOOP, .NXIO => return GenerationError.UnsafeManifest,
-        .ACCES, .PERM => return GenerationError.PermissionDenied,
-        .NOMEM => return GenerationError.OutOfMemory,
-        else => return GenerationError.FileSystem,
+        .NOENT, .LOOP, .NXIO => return unsafeManifest(ctx, manifest_path),
+        else => |errno| return errnoFailure(ctx, errno, manifest_path, "open the generation manifest"),
     }
     const io = path_mod.currentIo();
     var file: std.Io.File = .{ .handle = @intCast(rc), .flags = .{ .nonblocking = true } };
     defer file.close(io);
-    const opened = try statFd(file.handle);
+    const opened = try statFd(ctx, file.handle, manifest_path);
     if (opened.dev_major != expected.dev_major or opened.dev_minor != expected.dev_minor or opened.ino != expected.ino) {
-        return GenerationError.UnsafeManifest;
+        return unsafeManifest(ctx, manifest_path);
     }
-    var cause: ?anyerror = null;
-    return readManifestFile(allocator, store_root, file, &cause);
+    return readManifestFile(ctx, store_root, file, manifest_path);
 }
 
-fn statFd(fd: std.os.linux.fd_t) GenerationError!std.os.linux.Statx {
+/// `readFailure` for a failed system call.
+fn errnoFailure(ctx: *mere.Context, errno: std.os.linux.E, subject: []const u8, comptime doing: []const u8) GenerationError {
+    return switch (errno) {
+        .NOMEM => GenerationError.OutOfMemory,
+        .ACCES => readFailure(ctx, error.AccessDenied, subject, doing),
+        .PERM => readFailure(ctx, error.PermissionDenied, subject, doing),
+        else => ctx.failFmt(GenerationError.FileSystem, subject, "failed to " ++ doing ++ " ({s})", .{errors.errnoName(errno)}),
+    };
+}
+
+fn unsafeManifest(ctx: *mere.Context, manifest_path: []const u8) GenerationError {
+    return ctx.fail(GenerationError.UnsafeManifest, manifest_path, "the generation manifest is not a regular file of a safe size, or changed while it was read");
+}
+
+fn statFd(ctx: *mere.Context, fd: std.os.linux.fd_t, manifest_path: []const u8) GenerationError!std.os.linux.Statx {
     const linux = std.os.linux;
     var stx: linux.Statx = undefined;
     const flags: u32 = linux.AT.EMPTY_PATH | linux.AT.SYMLINK_NOFOLLOW;
     switch (linux.errno(linux.statx(fd, "", @bitCast(flags), .{ .TYPE = true, .INO = true }, &stx))) {
         .SUCCESS => {},
-        .NOMEM => return GenerationError.OutOfMemory,
-        else => return GenerationError.FileSystem,
+        else => |errno| return errnoFailure(ctx, errno, manifest_path, "inspect the generation manifest"),
     }
-    if (!stx.mask.TYPE or !stx.mask.INO) return GenerationError.FileSystem;
+    if (!stx.mask.TYPE or !stx.mask.INO) return ctx.fail(GenerationError.FileSystem, manifest_path, "the file system does not say what kind of file the generation manifest is");
     return stx;
 }
 
 const max_manifest_bytes = 16 * 1024 * 1024;
 
-/// Read and parse the manifest open as `file`. When the file system is at
-/// fault, `cause` is set to its error.
-fn readManifestFile(allocator: std.mem.Allocator, store_root: []const u8, file: std.Io.File, cause: *?anyerror) GenerationError!GenerationManifest {
+/// Read and parse the manifest open as `file`; `manifest_path` only names it
+/// in records.
+fn readManifestFile(ctx: *mere.Context, store_root: []const u8, file: std.Io.File, manifest_path: []const u8) GenerationError!GenerationManifest {
+    const allocator = ctx.allocator;
     const io = path_mod.currentIo();
-    const stat = file.stat(io) catch |err| {
-        cause.* = err;
-        return switch (err) {
-            error.AccessDenied => GenerationError.PermissionDenied,
-            else => GenerationError.FileSystem,
-        };
-    };
-    if (stat.kind != .file) return GenerationError.UnsafeManifest;
+    const stat = file.stat(io) catch |err| return readFailure(ctx, err, manifest_path, "inspect the generation manifest");
     // A manifest lists packages; anything this large is not one, and
     // reading it whole would let whoever wrote it exhaust memory.
-    if (stat.size > max_manifest_bytes) return GenerationError.UnsafeManifest;
-
-    if (stat.size == 0) {
-        return GenerationError.InvalidManifest;
-    }
+    if (stat.kind != .file or stat.size > max_manifest_bytes) return unsafeManifest(ctx, manifest_path);
+    if (stat.size == 0) return ctx.fail(GenerationError.InvalidManifest, manifest_path, "the generation manifest is empty");
 
     const buffer = allocator.alloc(u8, @intCast(stat.size)) catch {
         return GenerationError.OutOfMemory;
     };
     defer allocator.free(buffer);
 
-    const bytes_read = file.readPositionalAll(io, buffer, 0) catch |err| {
-        cause.* = err;
-        return switch (err) {
-            error.AccessDenied => GenerationError.PermissionDenied,
-            else => GenerationError.FileSystem,
-        };
-    };
-
+    const bytes_read = file.readPositionalAll(io, buffer, 0) catch |err| return readFailure(ctx, err, manifest_path, "read the generation manifest");
     // The file changed size while it was read.
-    if (bytes_read != stat.size) {
-        return GenerationError.UnsafeManifest;
-    }
+    if (bytes_read != stat.size) return unsafeManifest(ctx, manifest_path);
 
-    return GenerationManifest.parse(allocator, store_root, buffer);
+    return GenerationManifest.parse(allocator, store_root, buffer) catch |err| switch (err) {
+        error.OutOfMemory => err,
+        else => ctx.failFmt(err, manifest_path, "the generation manifest is not valid ({s})", .{@errorName(err)}),
+    };
 }
 
 fn mapPublicationError(err: publish.Error) GenerationError {
@@ -1315,6 +1302,8 @@ fn writeMetadataFileAtomically(ctx: *mere.Context, destination: []const u8, cont
 }
 
 test "readManifestAt refuses a link, FIFO, socket or oversized file without following or blocking" {
+    var ctx = mere.Context.init(std.testing.allocator, "/");
+    defer ctx.deinit();
     const linux = std.os.linux;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1329,15 +1318,15 @@ test "readManifestAt refuses a link, FIFO, socket or oversized file without foll
     var link_dir = try tmp.dir.openDir(io, "link", .{});
     defer link_dir.close(io);
 
-    try std.testing.expectError(GenerationError.UnsafeManifest, readManifestAt(std.testing.allocator, "/mere/store", link_dir));
-    try std.testing.expectError(GenerationError.UnsafeManifest, readManifestAt(std.testing.allocator, "/mere/store", fifo_dir));
+    try std.testing.expectError(GenerationError.UnsafeManifest, readManifestAt(&ctx, "/mere/store", link_dir, "/link"));
+    try std.testing.expectError(GenerationError.UnsafeManifest, readManifestAt(&ctx, "/mere/store", fifo_dir, "/fifo"));
 
     // A socket fails an O_RDONLY open with ENXIO; it is refused by type.
     try tmp.dir.createDirPath(io, "socket");
     var socket_dir = try tmp.dir.openDir(io, "socket", .{});
     defer socket_dir.close(io);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mknodat(socket_dir.handle, MANIFEST_FILENAME, linux.S.IFSOCK | 0o600, 0)));
-    try std.testing.expectError(GenerationError.UnsafeManifest, readManifestAt(std.testing.allocator, "/mere/store", socket_dir));
+    try std.testing.expectError(GenerationError.UnsafeManifest, readManifestAt(&ctx, "/mere/store", socket_dir, "/socket"));
 
     // An oversized regular file is refused before anything is allocated.
     try tmp.dir.createDirPath(io, "big");
@@ -1346,7 +1335,7 @@ test "readManifestAt refuses a link, FIFO, socket or oversized file without foll
     var big = try big_dir.createFile(io, MANIFEST_FILENAME, .{});
     defer big.close(io);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.ftruncate(big.handle, max_manifest_bytes + 1)));
-    try std.testing.expectError(GenerationError.UnsafeManifest, readManifestAt(std.testing.allocator, "/mere/store", big_dir));
+    try std.testing.expectError(GenerationError.UnsafeManifest, readManifestAt(&ctx, "/mere/store", big_dir, "/big"));
 }
 
 test "generation metadata publication failures preserve visibility and map sync errors" {
@@ -1381,18 +1370,10 @@ test "generation metadata publication failures preserve visibility and map sync 
     try std.testing.expectEqualStrings("synced-file", visible);
 }
 
-fn mapStoreLockError(err: anyerror) GenerationError {
-    return switch (err) {
-        error.OutOfMemory => GenerationError.OutOfMemory,
-        error.PermissionDenied => GenerationError.PermissionDenied,
-        else => GenerationError.FileSystem,
-    };
-}
-
 /// Write a generation manifest atomically. The public operation acquires the
 /// process-wide store lock before publishing generation metadata.
 pub fn writeManifest(ctx: *mere.Context, generation_dir: []const u8, manifest: *const GenerationManifest) GenerationError!void {
-    ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
+    try ctx.acquireStoreLockForMutation();
     defer ctx.releaseStoreLock();
     return writeManifestLocked(ctx, generation_dir, manifest);
 }
@@ -1458,7 +1439,7 @@ pub fn writeRealization(
     generation_dir: []const u8,
     realization: *const RealizationData,
 ) GenerationError!void {
-    ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
+    try ctx.acquireStoreLockForMutation();
     defer ctx.releaseStoreLock();
     return writeRealizationLocked(ctx, generation_dir, realization);
 }
@@ -1702,7 +1683,7 @@ test "getNextGenerationNumber with existing generations" {
     var other_dir = try path_mod.makePathAndOpenDir(other);
     other_dir.close(path_mod.currentIo());
 
-    const next = try getNextGenerationNumber(profile_dir);
+    const next = try getNextGenerationNumber(&test_env.ctx, profile_dir);
     try std.testing.expectEqual(@as(u32, 6), next);
 }
 
@@ -1722,12 +1703,14 @@ test "getNextGenerationNumber with no generations" {
     var profile_dir_handle = try path_mod.makePathAndOpenDir(profile_dir);
     profile_dir_handle.close(path_mod.currentIo());
 
-    const next = try getNextGenerationNumber(profile_dir);
+    const next = try getNextGenerationNumber(&test_env.ctx, profile_dir);
     try std.testing.expectEqual(@as(u32, 1), next);
 }
 
 test "getNextGenerationNumber with nonexistent profile dir" {
-    const result = getNextGenerationNumber("/nonexistent/profiles/system");
+    var ctx = mere.Context.init(std.testing.allocator, "/");
+    defer ctx.deinit();
+    const result = getNextGenerationNumber(&ctx, "/nonexistent/profiles/system");
     try std.testing.expectError(GenerationError.ProfilesNotFound, result);
 }
 
@@ -1838,6 +1821,11 @@ test "parseGenerationNumber" {
     try std.testing.expectEqual(@as(?u32, null), parseGenerationNumber("gen-abc"));
     try std.testing.expectEqual(@as(?u32, null), parseGenerationNumber("gen-4294967296"));
     try std.testing.expectEqual(@as(?u32, null), parseGenerationNumber("other"));
+    // Only the name mere gives a generation is one.
+    try std.testing.expectEqual(@as(?u32, 0), parseGenerationNumber("gen-0"));
+    for ([_][]const u8{ "gen-01", "gen-00", "gen-+1", "gen-1_0", "gen-3.staging" }) |name| {
+        try std.testing.expectEqual(@as(?u32, null), parseGenerationNumber(name));
+    }
 }
 
 test "formatGenerationName" {
@@ -1881,7 +1869,7 @@ test "getNextGenerationNumber handles gaps in sequence" {
     gen5_dir.close(path_mod.currentIo());
 
     // Next should be 6 (max(1,5) + 1), not 2 (gap-filling)
-    const next = try getNextGenerationNumber(profile_dir);
+    const next = try getNextGenerationNumber(&test_env.ctx, profile_dir);
     try std.testing.expectEqual(@as(u32, 6), next);
 }
 

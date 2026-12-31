@@ -123,34 +123,16 @@ fn planFor(ctx: *mere.Context, store_root: []const u8, profile_dir: []const u8, 
                 ctx.fail(error.NoActiveGeneration, profile_dir, "the system profile has no generations yet")
             else
                 ctx.fail(error.ProfileNotFound, profile_dir, null),
-            error.AccessDenied, error.PermissionDenied => ctx.fail(error.PermissionDenied, profile_dir, "failed to open profile directory"),
-            else => ctx.failFmt(error.FileSystem, profile_dir, "failed to open profile directory: {s}", .{@errorName(err)}),
+            else => mere.profile_layout.openFailure(ctx, err, profile_dir),
         };
         return .{ .failed = try command.errorResult(ctx, failure, null) };
     };
     defer dir.close(io);
 
     const kind: mere.history.ProfileKind = if (system) .system else .named;
-    const outcome = rollback.planIn(ctx.allocator, store_root, dir, kind, requested) catch |err|
-        return .{ .failed = try command.errorResult(ctx, ctx.fail(err, profile_dir, "failed to read the profile's generations"), null) };
-    return switch (outcome) {
-        .plan => |plan| .{ .plan = plan },
-        .refused => |refusal| .{ .failed = try command.errorResult(ctx, refuse(ctx, profile_dir, refusal), null) },
-    };
-}
-
-fn refuse(ctx: *mere.Context, profile_dir: []const u8, refusal: rollback.Refusal) anyerror {
-    return switch (refusal.reason) {
-        .no_active => if (refusal.detail) |detail|
-            ctx.failFmt(error.NoActiveGeneration, profile_dir, "no generation is active: {s}", .{detail})
-        else
-            ctx.fail(error.NoActiveGeneration, profile_dir, "no generation is active"),
-        .no_earlier => ctx.fail(error.NoEarlierGeneration, profile_dir, refusal.detail),
-        .not_found => if (refusal.detail) |detail|
-            ctx.failFmt(error.GenerationNotFound, profile_dir, "gen-{d} cannot be used: {s}", .{ refusal.generation, detail })
-        else
-            ctx.failFmt(error.GenerationNotFound, profile_dir, "gen-{d} does not exist", .{refusal.generation}),
-    };
+    const plan = rollback.planIn(ctx, store_root, dir, profile_dir, kind, requested) catch |err|
+        return .{ .failed = try command.errorResult(ctx, err, null) };
+    return .{ .plan = plan };
 }
 
 pub fn createCommand(allocator: std.mem.Allocator) !*command.Command {

@@ -29,6 +29,7 @@ pub const Checkpoint = enum {
     store_reverify_after_harden,
     gc_before_collection,
     gc_after_collection,
+    gc_root_link_read,
     install_before_activation,
     install_after_activation,
     publish_file_before_rename,

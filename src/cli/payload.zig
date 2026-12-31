@@ -11,6 +11,7 @@ const topics_mod = @import("topics.zig");
 pub const SearchHit = mere.search.SearchResult;
 
 pub const ProfileSummary = struct {
+    /// Owned.
     name: []const u8,
     state: State,
 
@@ -24,8 +25,15 @@ pub const ProfileSummary = struct {
         /// (§15.3.1). The reason is static text.
         broken: struct { reason: []const u8, generations: usize, awaiting_adoption: bool },
         /// A named profile that could not be read, such as another user's
-        /// private one. The reason is static text.
+        /// private one. The reason is owned.
         unreadable: []const u8,
+
+        pub fn deinit(self: State, allocator: std.mem.Allocator) void {
+            switch (self) {
+                .unreadable => |reason| allocator.free(reason),
+                else => {},
+            }
+        }
     };
 
     pub const Named = struct {
@@ -266,7 +274,10 @@ pub const Payload = union(enum) {
                 allocator.free(hits);
             },
             .profiles => |maybe| if (maybe) |profiles| {
-                for (profiles) |profile| allocator.free(profile.name);
+                for (profiles) |profile| {
+                    allocator.free(profile.name);
+                    profile.state.deinit(allocator);
+                }
                 allocator.free(profiles);
             },
             .generations => |generations| {

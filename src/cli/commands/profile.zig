@@ -194,7 +194,10 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
         names.deinit(ctx.allocator);
     }
     var profiles: std.ArrayList(payload.ProfileSummary) = .empty;
-    defer profiles.deinit(ctx.allocator);
+    defer {
+        for (profiles.items) |profile| profile.state.deinit(ctx.allocator);
+        profiles.deinit(ctx.allocator);
+    }
 
     var iter = dir.iterate();
     while (iter.next(path.currentIo()) catch |err| {
@@ -215,6 +218,7 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
         };
         defer ctx.allocator.free(profile_path);
 
+        try profiles.ensureUnusedCapacity(ctx.allocator, 1);
         const state: payload.ProfileSummary.State = if (std.mem.eql(u8, profile_name, "system")) blk: {
             const current_gen = generation_mod.getCurrentGeneration(ctx, profile_path) catch |err| {
                 return try command.errorResult(ctx, err, "failed to read current generation");
@@ -230,7 +234,7 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
             break :blk .{ .system = .{ .current = current_gen, .generations = generations.len } };
         } else try namedProfileState(ctx, profile_name, profile_path);
 
-        try profiles.append(ctx.allocator, .{ .name = profile_name, .state = state });
+        profiles.appendAssumeCapacity(.{ .name = profile_name, .state = state });
     }
 
     const listed = try profiles.toOwnedSlice(ctx.allocator);
@@ -247,10 +251,14 @@ fn namedProfileState(ctx: *mere.Context, profile_name: []const u8, profile_path:
         return MereError.OutOfMemory;
     };
     defer ctx.allocator.free(store_root);
-    const summary = mere.profile_layout.summarize(ctx, store_root, profile_path) catch |err| return switch (err) {
-        error.OutOfMemory => MereError.OutOfMemory,
-        error.PermissionDenied => .{ .unreadable = "permission denied" },
-        error.FileSystem => .{ .unreadable = "it could not be read" },
+    const prior_record = ctx.diagnostic_context;
+    const summary = mere.profile_layout.summarize(ctx, store_root, profile_path) catch |err| {
+        defer ctx.diagnostic_context = prior_record;
+        return .{ .unreadable = switch (err) {
+            error.OutOfMemory => return MereError.OutOfMemory,
+            error.PermissionDenied => try ctx.allocator.dupe(u8, "permission denied"),
+            error.FileSystem => try ctx.allocator.print("it could not be read: {s}", .{ctx.reasonFor(err)}),
+        } };
     };
     if (summary.awaiting_adoption) warnAwaitingAdoption(ctx, profile_name);
     return switch (summary.active) {

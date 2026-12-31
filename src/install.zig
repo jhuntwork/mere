@@ -5763,7 +5763,7 @@ test "loadCurrentGenerationPreferences reports corrupt current manifest details"
     try profile_handle.symLink(path.currentIo(), "gen-1", generation.CURRENT_SYMLINK, .{});
 
     try std.testing.expectError(error.InvalidInput, loadCurrentGenerationPreferences(ctx, "system"));
-    try errors.expectExplained(ctx, error.InvalidInput, .{ .subject = "gen-1/profile.kdl", .details = "InvalidManifest" });
+    try errors.expectExplained(ctx, error.InvalidInput, .{ .subject = "gen-1/profile.kdl", .details = "the generation manifest is empty" });
 }
 
 test "a build profile conflict names the packages and paths" {

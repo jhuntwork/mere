@@ -87,47 +87,24 @@ pub const Realization = struct {
     }
 };
 
-/// Parse a generation directory name: exactly `gen-` followed by decimal
-/// digits that fit a u32, written as `gen-N` writes them, without leading
-/// zeros, so the name parsed is the name `dirPath` rebuilds.
-/// `gen-3.staging`, `gen-+3`, `gen-03` and `gen-` do not match.
-pub fn parseGenerationName(name: []const u8) ?u32 {
-    if (!std.mem.startsWith(u8, name, generation.GENERATION_PREFIX)) return null;
-    const digits = name[generation.GENERATION_PREFIX.len..];
-    if (digits.len == 0) return null;
-    if (digits.len > 1 and digits[0] == '0') return null;
-    var value: u32 = 0;
-    for (digits) |c| {
-        if (!std.ascii.isDigit(c)) return null;
-        const times_ten = @mulWithOverflow(value, 10);
-        if (times_ten[1] != 0) return null;
-        const sum = @addWithOverflow(times_ten[0], c - '0');
-        if (sum[1] != 0) return null;
-        value = sum[0];
-    }
-    return value;
-}
-
 /// Find the active realization of the named profile at `profile_dir`.
 ///
 /// A broken result read without the store lock may be a conversion or a
 /// change observed midway, so it is read again under the lock when the
 /// lock can be taken (§15.3.1).
 pub fn resolve(ctx: *Context, store_root: []const u8, profile_dir: []const u8) Error!Active {
-    const first = try resolveUnlocked(ctx.allocator, store_root, profile_dir);
+    const first = try resolveUnlocked(ctx, store_root, profile_dir);
     if (first != .broken or ctx.store_lock_depth > 0) return first;
     ctx.acquireStoreLock() catch return first;
     defer ctx.releaseStoreLock();
-    return resolveUnlocked(ctx.allocator, store_root, profile_dir);
+    return resolveUnlocked(ctx, store_root, profile_dir);
 }
 
 /// The active realization of a named profile, or null when nothing is
 /// installed. A broken profile fails with InvalidInput and a record that
 /// names the profile and why it cannot be read.
 pub fn activeRealization(ctx: *Context, store_root: []const u8, profile_dir: []const u8) (Error || error{InvalidInput})!?Realization {
-    const active = resolve(ctx, store_root, profile_dir) catch |err|
-        return ctx.fail(err, profile_dir, "failed to read profile layout");
-    switch (active) {
+    switch (try resolve(ctx, store_root, profile_dir)) {
         .none => return null,
         .realization => |r| return r,
         .broken => |why| return ctx.failFmt(error.InvalidInput, profile_dir, "profile is broken: {s}", .{why.describe()}),
@@ -155,40 +132,38 @@ pub const Summary = struct {
 /// Summarize the named profile at `profile_dir`. A broken result is read
 /// again under the store lock when the lock can be taken, as in resolve.
 pub fn summarize(ctx: *Context, store_root: []const u8, profile_dir: []const u8) Error!Summary {
-    const first = try summarizeUnlocked(ctx.allocator, store_root, profile_dir);
+    const first = try summarizeUnlocked(ctx, store_root, profile_dir);
     if (first.active != .broken or ctx.store_lock_depth > 0) return first;
     ctx.acquireStoreLock() catch return first;
     defer ctx.releaseStoreLock();
-    return summarizeUnlocked(ctx.allocator, store_root, profile_dir);
+    return summarizeUnlocked(ctx, store_root, profile_dir);
 }
 
 /// `summarize` without the store lock, for a reader that must not wait:
 /// a profile caught in the middle of a change may read as broken.
-pub fn summarizeUnlocked(allocator: std.mem.Allocator, store_root: []const u8, profile_dir: []const u8) Error!Summary {
+pub fn summarizeUnlocked(ctx: *Context, store_root: []const u8, profile_dir: []const u8) Error!Summary {
     const io = path.currentIo();
     var dir = openProfile(profile_dir) catch |err| return switch (err) {
         error.FileNotFound => .{ .active = .none, .generations = 0, .awaiting_adoption = false },
-        error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
-        else => error.FileSystem,
+        else => openFailure(ctx, err, profile_dir),
     };
     defer dir.close(io);
-    const active = try resolveIn(allocator, store_root, dir);
-    const all = try listGenerationsIn(allocator, dir);
-    defer allocator.free(all);
-    return .{ .active = active, .generations = all.len, .awaiting_adoption = try awaitingAdoptionIn(dir) };
+    const active = try resolveIn(ctx, store_root, dir, profile_dir);
+    const all = try listGenerationsIn(ctx, dir, profile_dir);
+    defer ctx.allocator.free(all);
+    return .{ .active = active, .generations = all.len, .awaiting_adoption = try awaitingAdoptionIn(ctx, dir, profile_dir) };
 }
 
 /// Whether the named profile at `profile_dir` holds a change from an older
 /// release awaiting adoption; false when it does not exist.
-pub fn awaitingAdoption(profile_dir: []const u8) Error!bool {
+pub fn awaitingAdoption(ctx: *Context, profile_dir: []const u8) Error!bool {
     const io = path.currentIo();
     var dir = openProfile(profile_dir) catch |err| return switch (err) {
         error.FileNotFound => false,
-        error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
-        else => error.FileSystem,
+        else => openFailure(ctx, err, profile_dir),
     };
     defer dir.close(io);
-    return awaitingAdoptionIn(dir);
+    return awaitingAdoptionIn(ctx, dir, profile_dir);
 }
 
 /// Whether the profile open as `dir` holds a change from an older release
@@ -197,14 +172,14 @@ pub fn awaitingAdoption(profile_dir: []const u8) Error!bool {
 /// `current` does not name yet. Adoption happens only beside `current`:
 /// without one, readers select `root/` or a generation by the other rules,
 /// so nothing is held back from them.
-pub fn awaitingAdoptionIn(dir: std.Io.Dir) Error!bool {
-    if (try entryKind(dir, generation.CURRENT_SYMLINK) == null) return false;
-    if (try entryKind(dir, ROOT_NAME) == .directory) return true;
-    if (try entryKind(dir, ADOPTING_NAME) != .sym_link) return false;
+pub fn awaitingAdoptionIn(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) Error!bool {
+    if (try entryKind(ctx, dir, profile_dir, generation.CURRENT_SYMLINK) == null) return false;
+    if (try entryKind(ctx, dir, profile_dir, ROOT_NAME) == .directory) return true;
+    if (try entryKind(ctx, dir, profile_dir, ADOPTING_NAME) != .sym_link) return false;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const len = dir.readLink(path.currentIo(), ADOPTING_NAME, &buf) catch |err| return mapFsError(err);
-    const number = parseGenerationName(buf[0..len]) orelse return false;
-    return try entryKind(dir, buf[0..len]) == .directory and !currentNames(dir, number);
+    const len = dir.readLink(path.currentIo(), ADOPTING_NAME, &buf) catch |err| return fsFailure(ctx, err, profile_dir, "read the adoption record", .{});
+    const number = generation.parseGenerationNumber(buf[0..len]) orelse return false;
+    return try entryKind(ctx, dir, profile_dir, buf[0..len]) == .directory and !currentNames(dir, number);
 }
 
 /// Open a named profile directory for reading and changing it: a link
@@ -213,36 +188,40 @@ pub fn openProfile(profile_dir: []const u8) std.Io.Dir.OpenError!std.Io.Dir {
     return std.Io.Dir.openDirAbsolute(path.currentIo(), profile_dir, .{ .iterate = true, .follow_symlinks = false });
 }
 
+/// The Error for a profile directory that could not be opened, recording why.
+pub fn openFailure(ctx: *Context, err: std.Io.Dir.OpenError, profile_dir: []const u8) Error {
+    return fsFailure(ctx, err, profile_dir, "open the profile", .{});
+}
+
 /// The rules of §15.3.1, applied once with no lock taken.
-pub fn resolveUnlocked(allocator: std.mem.Allocator, store_root: []const u8, profile_dir: []const u8) Error!Active {
+pub fn resolveUnlocked(ctx: *Context, store_root: []const u8, profile_dir: []const u8) Error!Active {
     const io = path.currentIo();
     var dir = openProfile(profile_dir) catch |err| return switch (err) {
         error.FileNotFound => .none,
-        error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
-        else => error.FileSystem,
+        else => openFailure(ctx, err, profile_dir),
     };
     defer dir.close(io);
-    return resolveIn(allocator, store_root, dir);
+    return resolveIn(ctx, store_root, dir, profile_dir);
 }
 
 /// The rules of §15.3.1 for the profile open as `dir`, as openProfile opens
-/// it.
-pub fn resolveIn(allocator: std.mem.Allocator, store_root: []const u8, dir: std.Io.Dir) Error!Active {
+/// it; `profile_dir` only names it in records.
+pub fn resolveIn(ctx: *Context, store_root: []const u8, dir: std.Io.Dir, profile_dir: []const u8) Error!Active {
     const io = path.currentIo();
 
     // Rule 1: `current`.
-    if (try entryKind(dir, generation.CURRENT_SYMLINK)) |kind| {
+    if (try entryKind(ctx, dir, profile_dir, generation.CURRENT_SYMLINK)) |kind| {
         if (kind != .sym_link) return .{ .broken = .invalid_current };
         var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const len = dir.readLink(io, generation.CURRENT_SYMLINK, &buf) catch |err| return mapFsError(err);
-        const number = parseGenerationName(buf[0..len]) orelse return .{ .broken = .invalid_current };
-        if (try entryKind(dir, buf[0..len]) != .directory) return .{ .broken = .invalid_current };
+        const len = dir.readLink(io, generation.CURRENT_SYMLINK, &buf) catch |err| return fsFailure(ctx, err, profile_dir, "read current", .{});
+        const number = generation.parseGenerationNumber(buf[0..len]) orelse return .{ .broken = .invalid_current };
+        if (try entryKind(ctx, dir, profile_dir, buf[0..len]) != .directory) return .{ .broken = .invalid_current };
         return .{ .realization = .{ .rule = .current, .generation = number } };
     }
 
     // Rule 2: a real `root/` directory. A `root` symlink is the
     // compatibility link for older releases, never a realization.
-    if (try entryKind(dir, ROOT_NAME) == .directory) {
+    if (try entryKind(ctx, dir, profile_dir, ROOT_NAME) == .directory) {
         return .{ .realization = .{ .rule = .single_root, .generation = null } };
     }
 
@@ -250,16 +229,17 @@ pub fn resolveIn(allocator: std.mem.Allocator, store_root: []const u8, dir: std.
     var count: usize = 0;
     var highest: u32 = 0;
     var iter = dir.iterate();
-    while (iter.next(io) catch |err| return mapFsError(err)) |entry| {
+    while (iter.next(io) catch |err| return fsFailure(ctx, err, profile_dir, "list the profile", .{})) |entry| {
         if (entry.kind != .directory) continue;
-        const number = parseGenerationName(entry.name) orelse continue;
+        const number = generation.parseGenerationNumber(entry.name) orelse continue;
         count += 1;
         highest = @max(highest, number);
     }
     if (count == 0) return .none;
 
     // Rule 3: the highest-numbered generation has no `generation` property.
-    if (readGenerationManifest(allocator, store_root, dir, highest)) |manifest| {
+    const prior_record = ctx.diagnostic_context;
+    if (readGenerationManifest(ctx, store_root, dir, profile_dir, highest)) |manifest| {
         var owned = manifest;
         defer owned.deinit();
         if (owned.generation == null) {
@@ -270,7 +250,7 @@ pub fn resolveIn(allocator: std.mem.Allocator, store_root: []const u8, dir: std.
         error.PermissionDenied => return error.PermissionDenied,
         // An unreadable manifest selects nothing by rule 3; rule 4 does
         // not depend on it, and readers report the manifest themselves.
-        else => {},
+        else => ctx.diagnostic_context = prior_record,
     }
 
     // Rule 4: the only generation.
@@ -311,9 +291,9 @@ pub fn prepareForChange(ctx: *Context, store_root: []const u8, profile_dir: []co
 fn prepareForChangeAs(ctx: *Context, store_root: []const u8, profile_dir: []const u8, euid: std.os.linux.uid_t) PrepareError!Prepared {
     const io = path.currentIo();
     path.ensureDirExists(profile_dir) catch |err|
-        return ctx.fail(mapFsError(err), profile_dir, "failed to create profile directory");
+        return fsFailure(ctx, err, profile_dir, "create the profile directory", .{});
     var dir = openProfile(profile_dir) catch |err|
-        return ctx.fail(mapFsError(err), profile_dir, "failed to open profile directory");
+        return openFailure(ctx, err, profile_dir);
     defer dir.close(io);
     try checkOwner(ctx, dir, profile_dir, euid);
     return prepareIn(ctx, store_root, dir, profile_dir);
@@ -322,8 +302,7 @@ fn prepareForChangeAs(ctx: *Context, store_root: []const u8, profile_dir: []cons
 /// Refuse a change to the profile open as `dir` unless `euid` owns the
 /// directory (§15.3.1).
 fn checkOwner(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8, euid: std.os.linux.uid_t) PrepareError!void {
-    const owner = ownerOf(dir) catch |err|
-        return ctx.fail(err, profile_dir, "failed to read the profile directory's owner");
+    const owner = try ownerOf(ctx, dir, profile_dir);
     try requireOwner(ctx, profile_dir, owner.uid, euid);
 }
 
@@ -363,7 +342,7 @@ fn openForManagementAs(ctx: *Context, store_root: []const u8, profile_dir: []con
     const io = path.currentIo();
     var dir = openProfile(profile_dir) catch |err| return switch (err) {
         error.FileNotFound => ctx.fail(error.ProfileNotFound, profile_dir, null),
-        else => ctx.fail(mapFsError(err), profile_dir, "failed to open profile directory"),
+        else => openFailure(ctx, err, profile_dir),
     };
     errdefer dir.close(io);
     try checkOwner(ctx, dir, profile_dir, euid);
@@ -389,7 +368,7 @@ pub fn unkeepGeneration(ctx: *Context, managed: Managed, profile_dir: []const u8
     for ([_][]const u8{ KEEP_MARKER, KEEP_NOTE }) |name| {
         gen_dir.deleteFile(io, name) catch |err| switch (err) {
             error.FileNotFound => {},
-            else => return ctx.failFmt(mapFsError(err), profile_dir, "failed to remove gen-{d}/{s}", .{ number, name }),
+            else => return fsFailure(ctx, err, profile_dir, "remove gen-{d}/{s}", .{ number, name }),
         };
     }
 }
@@ -401,8 +380,7 @@ pub fn deleteGeneration(ctx: *Context, managed: Managed, profile_dir: []const u8
     }
     var gen_dir = try openManagedGeneration(ctx, managed, profile_dir, number);
     gen_dir.close(path.currentIo());
-    removeGeneration(managed.dir, number) catch |err|
-        return ctx.failFmt(err, profile_dir, "failed to delete gen-{d}", .{number});
+    try removeGeneration(ctx, managed.dir, profile_dir, number);
 }
 
 pub const ActivateError = ManageError || error{CorruptData};
@@ -434,12 +412,14 @@ pub fn activateGeneration(
     defer gen_dir.close(io);
     if (managed.current == number) return false;
 
-    var manifest = generation.readManifestAt(ctx.allocator, store_root, gen_dir) catch |err| return switch (err) {
+    const gen_path = try generation.getGenerationPath(ctx.allocator, profile_dir, number);
+    defer ctx.allocator.free(gen_path);
+    var manifest = generation.readManifestAt(ctx, store_root, gen_dir, gen_path) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.PermissionDenied => ctx.failFmt(error.PermissionDenied, profile_dir, "failed to read gen-{d}/{s}", .{ number, generation.MANIFEST_FILENAME }),
+        error.PermissionDenied => error.PermissionDenied,
+        error.FileSystem => error.FileSystem,
         error.GenerationNotFound => ctx.failFmt(error.InvalidInput, profile_dir, "gen-{d} has no {s}", .{ number, generation.MANIFEST_FILENAME }),
-        error.FileSystem => ctx.failFmt(error.FileSystem, profile_dir, "failed to read gen-{d}/{s}", .{ number, generation.MANIFEST_FILENAME }),
-        else => ctx.failFmt(error.InvalidInput, profile_dir, "gen-{d}/{s} is not a valid manifest", .{ number, generation.MANIFEST_FILENAME }),
+        else => ctx.remap(err, error.InvalidInput),
     };
     defer manifest.deinit();
     try requireObjects(ctx, &manifest, store_root, profile_dir, number, check);
@@ -462,7 +442,7 @@ fn requireObjects(
 ) ActivateError!void {
     const io = path.currentIo();
     var store_dir = std.Io.Dir.openDirAbsolute(io, store_root, .{}) catch |err|
-        return ctx.fail(mapFsError(err), store_root, "failed to open the store");
+        return fsFailure(ctx, err, store_root, "open the store", .{});
     defer store_dir.close(io);
 
     for (manifest.packages.items) |pkg| {
@@ -474,7 +454,7 @@ fn requireObjects(
                 .hint = "activate a generation whose packages are still in the store",
             }, "gen-{d} needs {s}, which is no longer in the store", .{ number, pkg.name }),
             error.NotDir, error.SymLinkLoop => ctx.failFmt(error.FileSystem, pkg.store_path, "gen-{d} needs {s}, but the store holds something other than its object directory", .{ number, pkg.name }),
-            else => ctx.fail(mapFsError(err), pkg.store_path, "failed to open store object"),
+            else => fsFailure(ctx, err, pkg.store_path, "open the store object", .{}),
         };
         object.close(io);
         if (check == .content) {
@@ -507,17 +487,17 @@ fn openManagedGeneration(ctx: *Context, managed: Managed, profile_dir: []const u
     return openGeneration(managed.dir, number) catch |err| return switch (err) {
         error.FileNotFound => ctx.failFmt(error.GenerationNotFound, profile_dir, "the profile has no gen-{d}", .{number}),
         error.NotDir, error.SymLinkLoop => ctx.failFmt(error.InvalidInput, profile_dir, "gen-{d} is not a generation directory", .{number}),
-        else => ctx.failFmt(mapFsError(err), profile_dir, "failed to open gen-{d}", .{number}),
+        else => fsFailure(ctx, err, profile_dir, "open gen-{d}", .{number}),
     };
 }
 
 fn writeMarker(ctx: *Context, gen_dir: std.Io.Dir, profile_dir: []const u8, name: []const u8, text: []const u8) ManageError!void {
     const io = path.currentIo();
     var file = gen_dir.createFile(io, name, .{}) catch |err|
-        return ctx.failFmt(mapFsError(err), profile_dir, "failed to write {s}", .{name});
+        return fsFailure(ctx, err, profile_dir, "write {s}", .{name});
     defer file.close(io);
     file.writeStreamingAll(io, text) catch |err|
-        return ctx.failFmt(mapFsError(err), profile_dir, "failed to write {s}", .{name});
+        return fsFailure(ctx, err, profile_dir, "write {s}", .{name});
 }
 
 /// One generation as `mere store generation list` reports it.
@@ -534,10 +514,11 @@ pub const GenerationState = struct {
 /// The generations of the profile open as `dir`, ascending. A broken
 /// profile lists its generations with none active, so they can still be
 /// seen. Caller frees.
-pub fn generationStates(allocator: std.mem.Allocator, store_root: []const u8, dir: std.Io.Dir) Error![]GenerationState {
-    var kept = try retention(allocator, store_root, dir, @import("gcroots.zig").DEFAULT_RETENTION_COUNT);
+pub fn generationStates(ctx: *Context, store_root: []const u8, dir: std.Io.Dir, profile_dir: []const u8) Error![]GenerationState {
+    const allocator = ctx.allocator;
+    var kept = try retention(ctx, store_root, dir, profile_dir, @import("gcroots.zig").DEFAULT_RETENTION_COUNT);
     defer kept.deinit(allocator);
-    const active: ?u32 = switch (try resolveIn(allocator, store_root, dir)) {
+    const active: ?u32 = switch (try resolveIn(ctx, store_root, dir, profile_dir)) {
         .realization => |r| r.generation,
         else => null,
     };
@@ -547,7 +528,7 @@ pub fn generationStates(allocator: std.mem.Allocator, store_root: []const u8, di
         .number = number,
         .active = active == number,
         .rooted = kept.keeps(number),
-        .kept = try hasKeepMarker(dir, number),
+        .kept = try hasKeepMarker(ctx, dir, profile_dir, number),
     };
     return states;
 }
@@ -557,8 +538,7 @@ pub fn generationStates(allocator: std.mem.Allocator, store_root: []const u8, di
 pub fn prepareIn(ctx: *Context, store_root: []const u8, dir: std.Io.Dir, profile_dir: []const u8) PrepareError!Prepared {
     const adopted = try finishAdoption(ctx, dir, profile_dir);
 
-    const active = resolveIn(ctx.allocator, store_root, dir) catch |err|
-        return ctx.fail(err, profile_dir, "failed to read profile layout");
+    const active = try resolveIn(ctx, store_root, dir, profile_dir);
     const current: u32 = switch (active) {
         .none => return .{ .current = null, .adopted = adopted },
         .broken => |why| return ctx.failFmt(error.InvalidInput, profile_dir, "profile is broken: {s}", .{why.describe()}),
@@ -570,7 +550,7 @@ pub fn prepareIn(ctx: *Context, store_root: []const u8, dir: std.Io.Dir, profile
     };
     if (active.realization.rule != .current) try publishCurrent(ctx, dir, profile_dir, current);
 
-    if (try entryKind(dir, ROOT_NAME) == .directory) {
+    if (try entryKind(ctx, dir, profile_dir, ROOT_NAME) == .directory) {
         // Only an older release changing a converted profile leaves a
         // real root/ beside `current`: adopt it as the newest generation.
         return .{ .current = try adopt(ctx, dir, profile_dir), .adopted = true };
@@ -595,7 +575,7 @@ pub fn publishCurrent(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8, n
 fn currentNames(dir: std.Io.Dir, number: u32) bool {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = dir.readLink(path.currentIo(), generation.CURRENT_SYMLINK, &buf) catch return false;
-    return parseGenerationName(buf[0..len]) == number;
+    return generation.parseGenerationNumber(buf[0..len]) == number;
 }
 
 /// Whether `current` may name `gen-<number>`: true when it does, and when
@@ -604,7 +584,7 @@ fn currentNames(dir: std.Io.Dir, number: u32) bool {
 pub fn currentMayName(dir: std.Io.Dir, number: u32) bool {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = dir.readLink(path.currentIo(), generation.CURRENT_SYMLINK, &buf) catch |err| return err != error.FileNotFound;
-    return parseGenerationName(buf[0..len]) == number;
+    return generation.parseGenerationNumber(buf[0..len]) == number;
 }
 
 /// Create `root -> current` unless it is already there. A real `root/`
@@ -612,12 +592,12 @@ pub fn currentMayName(dir: std.Io.Dir, number: u32) bool {
 /// replaced.
 pub fn ensureCompatLink(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) PrepareError!void {
     const io = path.currentIo();
-    if (try entryKind(dir, ROOT_NAME)) |kind| switch (kind) {
+    if (try entryKind(ctx, dir, profile_dir, ROOT_NAME)) |kind| switch (kind) {
         .directory => return,
         .sym_link => {
             var buf: [std.fs.max_path_bytes]u8 = undefined;
             const len = dir.readLink(io, ROOT_NAME, &buf) catch |err|
-                return ctx.fail(mapFsError(err), profile_dir, "failed to read the root compatibility link");
+                return fsFailure(ctx, err, profile_dir, "read the root compatibility link", .{});
             if (std.mem.eql(u8, buf[0..len], COMPAT_TARGET)) return;
         },
         else => {},
@@ -629,40 +609,38 @@ pub fn ensureCompatLink(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8)
 /// Options giving a link created in the profile the directory's owner,
 /// when that is not this process's user (§15.3.1).
 fn linkOptions(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) PrepareError!publish.SymlinkOptions {
-    const owner = foreignOwner(dir) catch |err|
-        return ctx.fail(err, profile_dir, "failed to read the profile directory's owner");
-    return .{ .owner = owner };
+    return .{ .owner = try foreignOwner(ctx, dir, profile_dir) };
 }
 
 /// The owner of `dir` when this process runs as root and the directory
 /// belongs to another user. Only root can give an entry away; another
 /// user able to write the directory creates entries as before.
-pub fn foreignOwner(dir: std.Io.Dir) Error!?publish.Owner {
+pub fn foreignOwner(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) Error!?publish.Owner {
     if (std.os.linux.geteuid() != 0) return null;
-    const owner = try ownerOf(dir);
+    const owner = try ownerOf(ctx, dir, profile_dir);
     if (owner.uid == 0) return null;
     return owner;
 }
 
 /// The user and group that own `dir`.
-fn ownerOf(dir: std.Io.Dir) Error!publish.Owner {
+fn ownerOf(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) Error!publish.Owner {
     const linux = std.os.linux;
     var stx: linux.Statx = undefined;
     const rc = linux.statx(dir.handle, "", @bitCast(@as(u32, linux.AT.EMPTY_PATH)), .{ .UID = true, .GID = true }, &stx);
     switch (linux.errno(rc)) {
         .SUCCESS => {},
-        .ACCES, .PERM => return error.PermissionDenied,
         .NOMEM => return error.OutOfMemory,
-        else => return error.FileSystem,
+        .ACCES => return fsFailure(ctx, error.AccessDenied, profile_dir, "read the profile directory's owner", .{}),
+        .PERM => return fsFailure(ctx, error.PermissionDenied, profile_dir, "read the profile directory's owner", .{}),
+        else => |errno| return ctx.failFmt(error.FileSystem, profile_dir, "failed to read the profile directory's owner ({s})", .{errors.errnoName(errno)}),
     }
-    if (!stx.mask.UID or !stx.mask.GID) return error.FileSystem;
+    if (!stx.mask.UID or !stx.mask.GID) return ctx.fail(error.FileSystem, profile_dir, "the file system does not say who owns the profile directory");
     return .{ .uid = stx.uid, .gid = stx.gid };
 }
 
 /// The number after the highest generation in the profile.
 fn nextGeneration(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) PrepareError!u32 {
-    const all = listGenerationsIn(ctx.allocator, dir) catch |err|
-        return ctx.fail(err, profile_dir, "failed to scan profile directory for generations");
+    const all = try listGenerationsIn(ctx, dir, profile_dir);
     defer ctx.allocator.free(all);
     const highest = if (all.len == 0) 0 else all[all.len - 1];
     if (highest == std.math.maxInt(u32)) return ctx.fail(error.FileSystem, profile_dir, "no generation number is left");
@@ -710,23 +688,23 @@ fn adopt(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) PrepareError!u
 /// Returns whether `current` was moved.
 fn finishAdoption(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) PrepareError!bool {
     const io = path.currentIo();
-    const kind = try entryKind(dir, ADOPTING_NAME) orelse return false;
+    const kind = try entryKind(ctx, dir, profile_dir, ADOPTING_NAME) orelse return false;
     if (kind != .sym_link) return ctx.fail(error.InvalidInput, profile_dir, "profile is broken: its '.adopting' is not a link to a generation");
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const len = dir.readLink(io, ADOPTING_NAME, &buf) catch |err|
-        return ctx.fail(mapFsError(err), profile_dir, "failed to read the adoption record");
-    const number = parseGenerationName(buf[0..len]) orelse
+        return fsFailure(ctx, err, profile_dir, "read the adoption record", .{});
+    const number = generation.parseGenerationNumber(buf[0..len]) orelse
         return ctx.fail(error.InvalidInput, profile_dir, "profile is broken: its '.adopting' is not a link to a generation");
 
     var moved = false;
-    if (try entryKind(dir, buf[0..len]) == .directory) {
+    if (try entryKind(ctx, dir, profile_dir, buf[0..len]) == .directory) {
         // An earlier attempt may have switched `current` already and only
         // failed to remove the record.
         if (!currentNames(dir, number)) {
             try publishCurrent(ctx, dir, profile_dir, number);
             moved = true;
         }
-    } else if (try entryKind(dir, ROOT_NAME) == .directory) {
+    } else if (try entryKind(ctx, dir, profile_dir, ROOT_NAME) == .directory) {
         try renameRootTo(ctx, dir, profile_dir, number);
         try publishCurrent(ctx, dir, profile_dir, number);
         moved = true;
@@ -738,7 +716,7 @@ fn finishAdoption(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) Prepa
 fn removeAdoptionRecord(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) PrepareError!void {
     dir.deleteFile(path.currentIo(), ADOPTING_NAME) catch |err| switch (err) {
         error.FileNotFound => {},
-        else => return ctx.fail(mapFsError(err), profile_dir, "failed to remove the adoption record"),
+        else => return fsFailure(ctx, err, profile_dir, "remove the adoption record", .{}),
     };
     // A record that reappeared after power loss would move `current` back.
     publish.syncDir(dir) catch |err|
@@ -761,14 +739,15 @@ fn generationName(buf: *[generation_name_max]u8, number: u32) []const u8 {
 
 /// The profile's generations, ascending: real directories named exactly
 /// `gen-<N>`. Caller frees.
-pub fn listGenerationsIn(allocator: std.mem.Allocator, dir: std.Io.Dir) Error![]u32 {
+pub fn listGenerationsIn(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) Error![]u32 {
+    const allocator = ctx.allocator;
     const io = path.currentIo();
     var numbers: std.ArrayList(u32) = .empty;
     errdefer numbers.deinit(allocator);
     var iter = dir.iterate();
-    while (iter.next(io) catch |err| return mapFsError(err)) |entry| {
+    while (iter.next(io) catch |err| return fsFailure(ctx, err, profile_dir, "list the profile", .{})) |entry| {
         if (entry.kind != .directory) continue;
-        const number = parseGenerationName(entry.name) orelse continue;
+        const number = generation.parseGenerationNumber(entry.name) orelse continue;
         numbers.append(allocator, number) catch return error.OutOfMemory;
     }
     std.mem.sort(u32, numbers.items, {}, std.sort.asc(u32));
@@ -782,39 +761,46 @@ pub fn openGeneration(dir: std.Io.Dir, number: u32) std.Io.Dir.OpenError!std.Io.
     return dir.openDir(path.currentIo(), generationName(&buf, number), .{ .follow_symlinks = false });
 }
 
-/// Read `gen-<number>`'s manifest relative to the profile, following no
-/// link (generation.readManifestAt).
+/// Read `gen-<number>`'s manifest relative to the profile open as `dir`,
+/// following no link (generation.readManifestAt); `profile_dir` only names
+/// it in records.
 pub fn readGenerationManifest(
-    allocator: std.mem.Allocator,
+    ctx: *Context,
     store_root: []const u8,
     dir: std.Io.Dir,
+    profile_dir: []const u8,
     number: u32,
 ) generation.GenerationError!generation.GenerationManifest {
-    var gen_dir = openGeneration(dir, number) catch |err| return switch (err) {
-        error.FileNotFound => error.GenerationNotFound,
-        error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
-        error.NotDir, error.SymLinkLoop => error.UnsafeManifest,
-        else => error.FileSystem,
-    };
-    defer gen_dir.close(path.currentIo());
-    return generation.readManifestAt(allocator, store_root, gen_dir);
+    var buf: [generation_name_max]u8 = undefined;
+    return readRealizationManifest(ctx, store_root, dir, profile_dir, generationName(&buf, number));
 }
 
-/// Read the manifest of a real `root/` directory relative to the profile,
-/// following no link.
+/// Read the manifest of a real `root/` directory, as readGenerationManifest.
 pub fn readRootManifest(
-    allocator: std.mem.Allocator,
+    ctx: *Context,
     store_root: []const u8,
     dir: std.Io.Dir,
+    profile_dir: []const u8,
 ) generation.GenerationError!generation.GenerationManifest {
-    var root_dir = dir.openDir(path.currentIo(), ROOT_NAME, .{ .follow_symlinks = false }) catch |err| return switch (err) {
-        error.FileNotFound => error.GenerationNotFound,
-        error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
-        error.NotDir, error.SymLinkLoop => error.UnsafeManifest,
-        else => error.FileSystem,
+    return readRealizationManifest(ctx, store_root, dir, profile_dir, ROOT_NAME);
+}
+
+fn readRealizationManifest(
+    ctx: *Context,
+    store_root: []const u8,
+    dir: std.Io.Dir,
+    profile_dir: []const u8,
+    name: []const u8,
+) generation.GenerationError!generation.GenerationManifest {
+    var realization = dir.openDir(path.currentIo(), name, .{ .follow_symlinks = false }) catch |err| return switch (err) {
+        error.FileNotFound => ctx.failFmt(error.GenerationNotFound, profile_dir, "it has no {s}", .{name}),
+        error.NotDir, error.SymLinkLoop => ctx.failFmt(error.UnsafeManifest, profile_dir, "{s} is not a directory", .{name}),
+        else => fsFailure(ctx, err, profile_dir, "open {s}", .{name}),
     };
-    defer root_dir.close(path.currentIo());
-    return generation.readManifestAt(allocator, store_root, root_dir);
+    defer realization.close(path.currentIo());
+    const realization_dir = try std.fs.path.join(ctx.allocator, &.{ profile_dir, name });
+    defer ctx.allocator.free(realization_dir);
+    return generation.readManifestAt(ctx, store_root, realization, realization_dir);
 }
 
 /// How the retention policy (§12) applies to one named profile.
@@ -853,12 +839,13 @@ pub const Retention = struct {
 /// Apply the retention policy to the profile open as `dir`: its active
 /// generation, its last `keep_count` generations, and those with a `.keep`
 /// marker are kept (§12).
-pub fn retention(allocator: std.mem.Allocator, store_root: []const u8, dir: std.Io.Dir, keep_count: u32) Error!Retention {
-    const all = try listGenerationsIn(allocator, dir);
+pub fn retention(ctx: *Context, store_root: []const u8, dir: std.Io.Dir, profile_dir: []const u8, keep_count: u32) Error!Retention {
+    const allocator = ctx.allocator;
+    const all = try listGenerationsIn(ctx, dir, profile_dir);
     errdefer allocator.free(all);
-    const root_dir = try entryKind(dir, ROOT_NAME) == .directory;
-    const adopting = try entryKind(dir, ADOPTING_NAME) != null;
-    const active = try resolveIn(allocator, store_root, dir);
+    const root_dir = try entryKind(ctx, dir, profile_dir, ROOT_NAME) == .directory;
+    const adopting = try entryKind(ctx, dir, profile_dir, ADOPTING_NAME) != null;
+    const active = try resolveIn(ctx, store_root, dir, profile_dir);
 
     const current: ?u32 = switch (active) {
         .realization => |r| if (r.rule == .current and !root_dir and !adopting) r.generation.? else null,
@@ -885,7 +872,7 @@ pub fn retention(allocator: std.mem.Allocator, store_root: []const u8, dir: std.
     errdefer kept.deinit(allocator);
     const window_start = all.len -| @as(usize, keep_count);
     for (all, 0..) |number, i| {
-        if (number == cur or i >= window_start or try hasKeepMarker(dir, number)) {
+        if (number == cur or i >= window_start or try hasKeepMarker(ctx, dir, profile_dir, number)) {
             kept.append(allocator, number) catch return error.OutOfMemory;
         }
     }
@@ -896,37 +883,41 @@ pub fn retention(allocator: std.mem.Allocator, store_root: []const u8, dir: std.
         .root_dir = false,
         .prunable = true,
         .needs_conversion = false,
-        .needs_link = !try compatLinkPresent(dir),
+        .needs_link = !try compatLinkPresent(ctx, dir, profile_dir),
         .broken = null,
     };
 }
 
-fn compatLinkPresent(dir: std.Io.Dir) Error!bool {
-    if (try entryKind(dir, ROOT_NAME) != .sym_link) return false;
+fn compatLinkPresent(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) Error!bool {
+    if (try entryKind(ctx, dir, profile_dir, ROOT_NAME) != .sym_link) return false;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const len = dir.readLink(path.currentIo(), ROOT_NAME, &buf) catch |err| return mapFsError(err);
+    const len = dir.readLink(path.currentIo(), ROOT_NAME, &buf) catch |err| return fsFailure(ctx, err, profile_dir, "read the root compatibility link", .{});
     return std.mem.eql(u8, buf[0..len], COMPAT_TARGET);
 }
 
 /// Whether `gen-<number>` holds a `.keep` marker, of any kind: keeping a
 /// generation too many is safe. An entry that is no longer a real
 /// directory holds none; removing it only unlinks it.
-fn hasKeepMarker(dir: std.Io.Dir, number: u32) Error!bool {
+fn hasKeepMarker(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8, number: u32) Error!bool {
     var gen_dir = openGeneration(dir, number) catch |err| return switch (err) {
         error.FileNotFound, error.NotDir, error.SymLinkLoop => false,
-        else => mapFsError(err),
+        else => fsFailure(ctx, err, profile_dir, "open gen-{d}", .{number}),
     };
     defer gen_dir.close(path.currentIo());
-    return try entryKind(gen_dir, KEEP_MARKER) != null;
+    _ = gen_dir.statFile(path.currentIo(), KEEP_MARKER, .{ .follow_symlinks = false }) catch |err| return switch (err) {
+        error.FileNotFound => false,
+        else => fsFailure(ctx, err, profile_dir, "inspect gen-{d}/{s}", .{ number, KEEP_MARKER }),
+    };
+    return true;
 }
 
 const KEEP_MARKER = @import("gcroots.zig").KEEP_MARKER;
 const KEEP_NOTE = @import("gcroots.zig").KEEP_NOTE;
 
 /// Remove `gen-<number>` from the profile, following no link.
-pub fn removeGeneration(dir: std.Io.Dir, number: u32) Error!void {
+pub fn removeGeneration(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8, number: u32) Error!void {
     var buf: [generation_name_max]u8 = undefined;
-    dir.deleteTree(path.currentIo(), generationName(&buf, number)) catch |err| return mapFsError(err);
+    dir.deleteTree(path.currentIo(), generationName(&buf, number)) catch |err| return fsFailure(ctx, err, profile_dir, "delete gen-{d}", .{number});
 }
 
 /// Remove what interrupted work left in the profile: a generation's
@@ -934,7 +925,8 @@ pub fn removeGeneration(dir: std.Io.Dir, number: u32) Error!void {
 /// interrupted publication, and an older release's `.root-new-<nonce>`
 /// staging directory. Only called with the store lock held, so nothing is
 /// still being written. Returns how many entries were removed.
-pub fn removeLeftovers(allocator: std.mem.Allocator, dir: std.Io.Dir) Error!usize {
+pub fn removeLeftovers(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8) Error!usize {
+    const allocator = ctx.allocator;
     const io = path.currentIo();
     var names: std.ArrayList([]u8) = .empty;
     defer {
@@ -942,7 +934,7 @@ pub fn removeLeftovers(allocator: std.mem.Allocator, dir: std.Io.Dir) Error!usiz
         names.deinit(allocator);
     }
     var iter = dir.iterate();
-    while (iter.next(io) catch |err| return mapFsError(err)) |entry| {
+    while (iter.next(io) catch |err| return fsFailure(ctx, err, profile_dir, "list the profile", .{})) |entry| {
         if (!isLeftover(entry.name)) continue;
         const name = allocator.dupe(u8, entry.name) catch return error.OutOfMemory;
         names.append(allocator, name) catch {
@@ -950,7 +942,7 @@ pub fn removeLeftovers(allocator: std.mem.Allocator, dir: std.Io.Dir) Error!usiz
             return error.OutOfMemory;
         };
     }
-    for (names.items) |name| dir.deleteTree(io, name) catch |err| return mapFsError(err);
+    for (names.items) |name| dir.deleteTree(io, name) catch |err| return fsFailure(ctx, err, profile_dir, "remove {s}", .{name});
     return names.items.len;
 }
 
@@ -960,19 +952,27 @@ fn isLeftover(name: []const u8) bool {
     if (std.mem.eql(u8, name, ".current-new")) return true;
     const staging = ".staging";
     if (std.mem.endsWith(u8, name, staging)) {
-        return parseGenerationName(name[0 .. name.len - staging.len]) != null;
+        return generation.parseGenerationNumber(name[0 .. name.len - staging.len]) != null;
     }
     return false;
 }
 
 /// The kind of the entry `name` in `dir`, not following a symlink, or null
 /// when there is none.
-fn entryKind(dir: std.Io.Dir, name: []const u8) Error!?std.Io.File.Kind {
+fn entryKind(ctx: *Context, dir: std.Io.Dir, profile_dir: []const u8, name: []const u8) Error!?std.Io.File.Kind {
     const stat = dir.statFile(path.currentIo(), name, .{ .follow_symlinks = false }) catch |err| return switch (err) {
         error.FileNotFound, error.NotDir => null,
-        else => mapFsError(err),
+        else => fsFailure(ctx, err, profile_dir, "inspect {s}", .{name}),
     };
     return stat.kind;
+}
+
+/// The Error for a failed operation on `subject`, recording what was being
+/// done and why it failed.
+fn fsFailure(ctx: *Context, err: anyerror, subject: []const u8, comptime doing: []const u8, args: anytype) Error {
+    const failure = mapFsError(err);
+    if (failure == error.OutOfMemory) return failure;
+    return ctx.failFmt(failure, subject, "failed to " ++ doing ++ " ({s})", args ++ .{@errorName(err)});
 }
 
 fn mapFsError(err: anyerror) Error {
@@ -1036,7 +1036,7 @@ const Fixture = struct {
     }
 
     fn resolve(self: *Fixture) !Active {
-        return resolveUnlocked(self.env.ctx.allocator, self.store_root, self.profile_dir);
+        return resolveUnlocked(&self.env.ctx, self.store_root, self.profile_dir);
     }
 };
 
@@ -1046,20 +1046,6 @@ fn expectRealization(active: Active, rule: Rule, number: ?u32) !void {
     try testing.expectEqual(number, active.realization.generation);
 }
 
-test "parseGenerationName accepts only gen-<digits>" {
-    try testing.expectEqual(@as(?u32, 3), parseGenerationName("gen-3"));
-    try testing.expectEqual(@as(?u32, 12), parseGenerationName("gen-12"));
-    try testing.expectEqual(@as(?u32, null), parseGenerationName("gen-3.staging"));
-    try testing.expectEqual(@as(?u32, null), parseGenerationName("gen-+3"));
-    try testing.expectEqual(@as(?u32, null), parseGenerationName("gen-1_0"));
-    try testing.expectEqual(@as(?u32, null), parseGenerationName("gen-01"));
-    try testing.expectEqual(@as(?u32, null), parseGenerationName("gen-00"));
-    try testing.expectEqual(@as(?u32, 0), parseGenerationName("gen-0"));
-    try testing.expectEqual(@as(?u32, null), parseGenerationName("gen-"));
-    try testing.expectEqual(@as(?u32, null), parseGenerationName("root"));
-    try testing.expectEqual(@as(?u32, null), parseGenerationName("gen-99999999999"));
-}
-
 test "a missing or empty profile has nothing installed" {
     var f = try Fixture.init();
     defer f.deinit();
@@ -1067,7 +1053,7 @@ test "a missing or empty profile has nothing installed" {
     const a = f.env.ctx.allocator;
     const missing = try std.fs.path.join(a, &.{ f.env.path, "mere", "profiles", "absent" });
     defer a.free(missing);
-    try testing.expect((try resolveUnlocked(a, f.store_root, missing)) == .none);
+    try testing.expect((try resolveUnlocked(&f.env.ctx, f.store_root, missing)) == .none);
 }
 
 test "rule 1: current names the realization, and root beside it is ignored" {
@@ -1183,7 +1169,7 @@ test "a change is refused unless its user owns the profile directory" {
     try f.realization("root", null);
     var dir = try openProfile(f.profile_dir);
     defer dir.close(io);
-    const owner = (try ownerOf(dir)).uid;
+    const owner = (try ownerOf(ctx, dir, f.profile_dir)).uid;
     // Root is refused a user's profile like anyone else.
     const other: std.os.linux.uid_t = if (owner == 0) 1000 else 0;
 
@@ -1221,7 +1207,7 @@ test "prepareForChange creates a missing profile directory as its owner" {
     const io = path.currentIo();
     var dir = try openProfile(fresh);
     defer dir.close(io);
-    try testing.expectEqual(std.os.linux.geteuid(), (try ownerOf(dir)).uid);
+    try testing.expectEqual(std.os.linux.geteuid(), (try ownerOf(ctx, dir, fresh)).uid);
 }
 
 test "prepareForChange checks the owner of a profile directory it had to create" {
@@ -1257,7 +1243,7 @@ test "prepareForChange refuses a profile directory that is a link" {
     defer a.free(linked);
 
     try testing.expectError(error.FileSystem, prepareForChange(ctx, f.store_root, linked));
-    try testing.expectEqualStrings("failed to open profile directory", ctx.getDiagnosticContext().details.?);
+    try testing.expectEqualStrings("failed to open the profile (NotDir)", ctx.getDiagnosticContext().details.?);
     // Nothing was made in the directory the link names.
     var target = try openProfile(f.profile_dir);
     defer target.close(io);
@@ -1331,7 +1317,7 @@ test "keep and unkeep a named profile's generation" {
     try testing.expectEqualStrings("known good", note);
 
     {
-        const states = try generationStates(a, f.store_root, managed.dir);
+        const states = try generationStates(ctx, f.store_root, managed.dir, f.profile_dir);
         defer a.free(states);
         try testing.expectEqualSlices(GenerationState, &.{
             .{ .number = 1, .active = false, .rooted = true, .kept = true },
@@ -1597,7 +1583,7 @@ test "a broken profile lists its generations with none active" {
     try f.realization("gen-2", 2);
     var dir = try openProfile(f.profile_dir);
     defer dir.close(path.currentIo());
-    const states = try generationStates(a, f.store_root, dir);
+    const states = try generationStates(&f.env.ctx, f.store_root, dir, f.profile_dir);
     defer a.free(states);
     try testing.expectEqualSlices(GenerationState, &.{
         .{ .number = 1, .active = false, .rooted = true, .kept = false },
@@ -1618,11 +1604,11 @@ test "a root/ is awaiting adoption only beside current" {
     defer f.deinit();
     // The single-root layout: root/ is the realization.
     try f.realization(ROOT_NAME, null);
-    try testing.expect(!try awaitingAdoption(f.profile_dir));
+    try testing.expect(!try awaitingAdoption(&f.env.ctx, f.profile_dir));
 
     try f.realization("gen-1", 1);
     try f.link(generation.CURRENT_SYMLINK, "gen-1");
-    try testing.expect(try awaitingAdoption(f.profile_dir));
+    try testing.expect(try awaitingAdoption(&f.env.ctx, f.profile_dir));
 }
 
 test "the compatibility link is not awaiting adoption" {
@@ -1631,11 +1617,11 @@ test "the compatibility link is not awaiting adoption" {
     try f.realization("gen-1", 1);
     try f.link(generation.CURRENT_SYMLINK, "gen-1");
     try f.link(ROOT_NAME, COMPAT_TARGET);
-    try testing.expect(!try awaitingAdoption(f.profile_dir));
+    try testing.expect(!try awaitingAdoption(&f.env.ctx, f.profile_dir));
     // A profile that does not exist holds nothing.
     const missing = try std.fs.path.join(testing.allocator, &.{ f.profile_dir, "missing" });
     defer testing.allocator.free(missing);
-    try testing.expect(!try awaitingAdoption(missing));
+    try testing.expect(!try awaitingAdoption(&f.env.ctx, missing));
 }
 
 test "an interrupted adoption awaits until current names its generation" {
@@ -1645,19 +1631,19 @@ test "an interrupted adoption awaits until current names its generation" {
     try f.realization("gen-2", null);
     try f.link(generation.CURRENT_SYMLINK, "gen-1");
     try f.link(ADOPTING_NAME, "gen-2");
-    try testing.expect(try awaitingAdoption(f.profile_dir));
+    try testing.expect(try awaitingAdoption(&f.env.ctx, f.profile_dir));
 
     // Switched, and only the record is left.
     var dir = try openProfile(f.profile_dir);
     defer dir.close(path.currentIo());
     try dir.deleteFile(path.currentIo(), generation.CURRENT_SYMLINK);
     try f.link(generation.CURRENT_SYMLINK, "gen-2");
-    try testing.expect(!try awaitingAdoptionIn(dir));
+    try testing.expect(!try awaitingAdoptionIn(&f.env.ctx, dir, f.profile_dir));
 
     // A record naming a generation that is not there, with no root/ left.
     try dir.deleteFile(path.currentIo(), ADOPTING_NAME);
     try f.link(ADOPTING_NAME, "gen-3");
-    try testing.expect(!try awaitingAdoptionIn(dir));
+    try testing.expect(!try awaitingAdoptionIn(&f.env.ctx, dir, f.profile_dir));
 }
 
 test "an adoption record without current holds nothing back" {
@@ -1666,7 +1652,7 @@ test "an adoption record without current holds nothing back" {
     // Readers already use gen-1, the only generation (rule 4).
     try f.realization("gen-1", null);
     try f.link(ADOPTING_NAME, "gen-1");
-    try testing.expect(!try awaitingAdoption(f.profile_dir));
+    try testing.expect(!try awaitingAdoption(&f.env.ctx, f.profile_dir));
 }
 
 test "summarize fails as PermissionDenied on a profile it can open but not search" {
@@ -1681,6 +1667,50 @@ test "summarize fails as PermissionDenied on a profile it can open but not searc
     try dir.setPermissions(io, .fromMode(0o444));
     defer dir.setPermissions(io, .fromMode(0o755)) catch {};
     try testing.expectError(error.PermissionDenied, summarize(&f.env.ctx, f.store_root, f.profile_dir));
+    try errors.expectExplained(&f.env.ctx, error.PermissionDenied, .{ .subject = f.profile_dir, .details = "failed to inspect current (AccessDenied)" });
+}
+
+test "a manifest that may not be read is named by whatever needs it" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    const io = path.currentIo();
+    try f.realization("gen-1", 1);
+    try f.realization("gen-2", 2);
+    var dir = try openProfile(f.profile_dir);
+    defer dir.close(io);
+    var manifest = try dir.openFile(io, "gen-2/" ++ generation.MANIFEST_FILENAME, .{});
+    defer manifest.close(io);
+    try manifest.setPermissions(io, .fromMode(0));
+    const expected: errors.Explanation = .{ .subject = "dev/gen-2/" ++ generation.MANIFEST_FILENAME, .details = "failed to open the generation manifest (AccessDenied)" };
+
+    // Without a `current`, rule 3 reads the newest manifest.
+    try testing.expectError(error.PermissionDenied, activeRealization(ctx, f.store_root, f.profile_dir));
+    try errors.expectExplained(ctx, error.PermissionDenied, expected);
+    ctx.resetDiagnostics();
+    try testing.expectError(error.PermissionDenied, prepareIn(ctx, f.store_root, dir, f.profile_dir));
+    try errors.expectExplained(ctx, error.PermissionDenied, expected);
+    ctx.resetDiagnostics();
+
+    try f.link(generation.CURRENT_SYMLINK, "gen-1");
+    const managed: Managed = .{ .dir = dir, .current = 1 };
+    try testing.expectError(error.PermissionDenied, activateGeneration(ctx, managed, f.store_root, f.profile_dir, 2, .presence));
+    try errors.expectExplained(ctx, error.PermissionDenied, expected);
+}
+
+test "a newest manifest that is not valid leaves the earlier failure in place" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    const ctx = &f.env.ctx;
+    const io = path.currentIo();
+    try f.realization("gen-1", 1);
+    var dir = try openProfile(f.profile_dir);
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = "gen-1/" ++ generation.MANIFEST_FILENAME, .data = "not a manifest {" });
+    ctx.recordFailure(error.InvalidManifest, "earlier", null);
+    try expectRealization(try resolve(ctx, f.store_root, f.profile_dir), .only_generation, 1);
+    try errors.expectExplained(ctx, error.InvalidManifest, .{ .subject = "earlier" });
 }
 
 test "summarize reports a broken profile with its generations" {

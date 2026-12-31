@@ -4,6 +4,7 @@
 const std = @import("std");
 const history_mod = @import("history.zig");
 const profile_layout = @import("profile_layout.zig");
+const Context = @import("mere.zig").Context;
 
 const History = history_mod.History;
 const Change = history_mod.Change;
@@ -41,10 +42,10 @@ pub const Plan = struct {
     }
 };
 
-/// Why a profile cannot be rolled back, with static text for the details.
+/// Why a profile cannot be rolled back.
 pub const Refusal = struct {
     reason: Reason,
-    /// Static text, or null when the reason says it all.
+    /// Null when the reason says it all. As the history it came from has it.
     detail: ?[]const u8 = null,
     /// For `not_found`, the generation that cannot be used.
     generation: u32 = 0,
@@ -110,47 +111,64 @@ fn nearestOlderReadable(history: *const History, number: u32) ?u32 {
     return best;
 }
 
-pub const Outcome = union(enum) {
-    plan: *Plan,
-    refused: Refusal,
-};
+pub const PlanError = Error || error{ NoActiveGeneration, NoEarlierGeneration, GenerationNotFound };
 
-/// Work out the rollback of the profile open as `dir`. Caller destroys the
-/// plan.
+/// Work out the rollback of the profile open as `dir`, or fail with a record
+/// saying why it is refused; `profile_dir` only names the profile in
+/// records. Caller destroys the plan with the Context's allocator.
 pub fn planIn(
-    allocator: std.mem.Allocator,
+    ctx: *Context,
     store_root: []const u8,
     dir: std.Io.Dir,
+    profile_dir: []const u8,
     kind: history_mod.ProfileKind,
     requested: ?u32,
-) Error!Outcome {
-    const history = try history_mod.readIn(allocator, store_root, dir, kind);
+) PlanError!*Plan {
+    const allocator = ctx.allocator;
+    const history = try history_mod.readIn(ctx, store_root, dir, profile_dir, kind);
     defer history.destroy(allocator);
     const go = switch (choose(history, requested)) {
         .go => |go| go,
-        .refused => |refusal| return .{ .refused = refusal },
+        .refused => |refusal| return refuse(ctx, profile_dir, refusal),
     };
 
     const plan = try allocator.create(Plan);
     plan.* = .{ .arena = std.heap.ArenaAllocator.init(allocator), .from = go.from, .to = go.to, .changes = &.{} };
     errdefer plan.destroy(allocator);
-    if (go.from == go.to) return .{ .plan = plan };
-    const a = plan.arena.allocator();
-    const target = profile_layout.readGenerationManifest(a, store_root, dir, go.to) catch |err| switch (err) {
+    if (go.from == go.to) return plan;
+    const prior_record = ctx.diagnostic_context;
+    var target = profile_layout.readGenerationManifest(ctx, store_root, dir, profile_dir, go.to) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // Gone or changed since the history was read.
+        else => return refuse(ctx, profile_dir, .{ .reason = .not_found, .detail = ctx.reasonFor(err), .generation = go.to }),
+    };
+    defer target.deinit();
+    var active = profile_layout.readGenerationManifest(ctx, store_root, dir, profile_dir, go.from) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // Rolling back from it is still possible, only not what changes.
         else => {
-            plan.destroy(allocator);
-            return .{ .refused = .{ .reason = .not_found, .detail = "its manifest could not be read", .generation = go.to } };
+            ctx.diagnostic_context = prior_record;
+            plan.changes = null;
+            return plan;
         },
     };
-    plan.changes = if (profile_layout.readGenerationManifest(a, store_root, dir, go.from)) |active|
-        try history_mod.diff(a, active.packages.items, target.packages.items)
-    else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => null,
+    defer active.deinit();
+    plan.changes = try history_mod.diff(plan.arena.allocator(), active.packages.items, target.packages.items);
+    return plan;
+}
+
+fn refuse(ctx: *Context, profile_dir: []const u8, refusal: Refusal) PlanError {
+    return switch (refusal.reason) {
+        .no_active => if (refusal.detail) |detail|
+            ctx.failFmt(error.NoActiveGeneration, profile_dir, "no generation is active: {s}", .{detail})
+        else
+            ctx.fail(error.NoActiveGeneration, profile_dir, "no generation is active"),
+        .no_earlier => ctx.fail(error.NoEarlierGeneration, profile_dir, refusal.detail),
+        .not_found => if (refusal.detail) |detail|
+            ctx.failFmt(error.GenerationNotFound, profile_dir, "gen-{d} cannot be used: {s}", .{ refusal.generation, detail })
+        else
+            ctx.failFmt(error.GenerationNotFound, profile_dir, "gen-{d} does not exist", .{refusal.generation}),
     };
-    return .{ .plan = plan };
 }
 
 fn testEntry(number: u32, current: bool, base: ?u32, problem: ?[]const u8) history_mod.Entry {

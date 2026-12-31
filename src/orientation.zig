@@ -179,14 +179,17 @@ fn profiles(ctx: *Context, a: std.mem.Allocator, store_root: []const u8) error{O
     std.mem.sort([]const u8, names.items, {}, lessThan);
 
     const list = try a.alloc(Profile, names.items.len);
+    const prior_record = ctx.diagnostic_context;
     for (names.items, list) |name, *profile| {
         const profile_dir = try std.fs.path.join(a, &.{ profiles_dir, name });
         // Unlocked: a profile caught mid-change may read as broken, which
         // `mere profile list` then settles.
-        const summary = profile_layout.summarizeUnlocked(a, store_root, profile_dir) catch |err| switch (err) {
+        const summary = profile_layout.summarizeUnlocked(ctx, store_root, profile_dir) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.PermissionDenied, error.FileSystem => {
                 profile.* = .{ .name = name, .state = .unreadable };
+                // `mere profile list` says why.
+                ctx.diagnostic_context = prior_record;
                 continue;
             },
         };
