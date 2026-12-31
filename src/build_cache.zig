@@ -72,35 +72,6 @@ pub const RestoredPackageArchive = struct {
     }
 };
 
-pub const CacheInspection = struct {
-    record: CacheRecord,
-    key_path: []const u8,
-    artifact_dir: []const u8,
-    artifact_meta_path: ?[]const u8,
-    payload_dir: ?[]const u8,
-    staging_dir: ?[]const u8,
-    archive_path: ?[]const u8,
-    sidecar_meta_path: ?[]const u8,
-    allocator: std.mem.Allocator,
-
-    pub fn deinit(self: *CacheInspection) void {
-        self.record.deinit();
-        self.allocator.free(self.key_path);
-        self.allocator.free(self.artifact_dir);
-        if (self.artifact_meta_path) |path| self.allocator.free(path);
-        if (self.payload_dir) |path| self.allocator.free(path);
-        if (self.staging_dir) |path| self.allocator.free(path);
-        if (self.archive_path) |path| self.allocator.free(path);
-        if (self.sidecar_meta_path) |path| self.allocator.free(path);
-    }
-};
-
-pub const GcResult = struct {
-    removed_key_records: usize = 0,
-    removed_artifacts: usize = 0,
-    retained_artifacts: usize = 0,
-};
-
 pub fn clear(
     allocator: std.mem.Allocator,
     ctx: *mere.Context,
@@ -140,10 +111,6 @@ pub fn clear(
     }
 
     return removed_count;
-}
-
-pub fn parseArtifactKind(name: []const u8) ?ArtifactKind {
-    return std.meta.stringToEnum(ArtifactKind, name);
 }
 
 pub fn computeSourceFetchKey(
@@ -551,230 +518,8 @@ pub fn invalidateKey(
     return true;
 }
 
-pub fn inspectKey(
-    allocator: std.mem.Allocator,
-    ctx: *mere.Context,
-    kind: ArtifactKind,
-    key_hex: []const u8,
-) CacheError!?CacheInspection {
-    const cache_root = try buildCacheRoot(allocator, ctx);
-    defer allocator.free(cache_root);
-
-    const keys_root = try std.fs.path.join(allocator, &.{ cache_root, "keys", kind.asString() });
-    defer allocator.free(keys_root);
-    const key_path = try std.fs.path.join(allocator, &.{ keys_root, keyHexFilename(key_hex) });
-    defer allocator.free(key_path);
-    if (!fileExists(key_path)) return null;
-
-    var record = try readKeyRecord(allocator, kind, key_path);
-    errdefer record.deinit();
-
-    const artifact_dir = try std.fs.path.join(allocator, &.{ cache_root, "artifacts", record.artifact_digest_hex });
-    errdefer allocator.free(artifact_dir);
-
-    const artifact_meta_path = blk: {
-        const path = try std.fs.path.join(allocator, &.{ artifact_dir, "meta.kdl" });
-        if (!fileExists(path)) {
-            allocator.free(path);
-            break :blk null;
-        }
-        break :blk path;
-    };
-    errdefer if (artifact_meta_path) |path| allocator.free(path);
-
-    const payload_dir = if (kind == .package_archive) null else blk: {
-        const path = try std.fs.path.join(allocator, &.{ artifact_dir, "payload" });
-        if (!dirExists(path)) {
-            allocator.free(path);
-            break :blk null;
-        }
-        break :blk path;
-    };
-    errdefer if (payload_dir) |path| allocator.free(path);
-
-    const staging_dir = if (kind == .package_archive) blk: {
-        const path = try std.fs.path.join(allocator, &.{ artifact_dir, "staging" });
-        if (!dirExists(path)) {
-            allocator.free(path);
-            break :blk null;
-        }
-        break :blk path;
-    } else null;
-    errdefer if (staging_dir) |path| allocator.free(path);
-
-    const archive_path = if (kind == .package_archive) blk: {
-        const path = try std.fs.path.join(allocator, &.{ artifact_dir, "archive.pkg.tar.zst" });
-        if (!fileExists(path)) {
-            allocator.free(path);
-            break :blk null;
-        }
-        break :blk path;
-    } else null;
-    errdefer if (archive_path) |path| allocator.free(path);
-
-    const sidecar_meta_path = switch (kind) {
-        .split_stage => blk: {
-            const path = try std.fs.path.join(allocator, &.{ artifact_dir, "split-stage.kdl" });
-            if (!fileExists(path)) {
-                allocator.free(path);
-                break :blk null;
-            }
-            break :blk path;
-        },
-        .package_archive => blk: {
-            const path = try std.fs.path.join(allocator, &.{ artifact_dir, "package-archive.kdl" });
-            if (!fileExists(path)) {
-                allocator.free(path);
-                break :blk null;
-            }
-            break :blk path;
-        },
-        else => null,
-    };
-    errdefer if (sidecar_meta_path) |path| allocator.free(path);
-
-    return CacheInspection{
-        .record = record,
-        .key_path = try allocator.dupe(u8, key_path),
-        .artifact_dir = artifact_dir,
-        .artifact_meta_path = artifact_meta_path,
-        .payload_dir = payload_dir,
-        .staging_dir = staging_dir,
-        .archive_path = archive_path,
-        .sidecar_meta_path = sidecar_meta_path,
-        .allocator = allocator,
-    };
-}
-
-pub fn gc(
-    allocator: std.mem.Allocator,
-    ctx: *mere.Context,
-) CacheError!GcResult {
-    const cache_root = try buildCacheRoot(allocator, ctx);
-    defer allocator.free(cache_root);
-    if (!dirExists(cache_root)) return .{};
-
-    ctx.acquireBuildCacheLock(cache_root) catch |err| {
-        return ctx.failFmt(mapFsError(err), cache_root, "failed to acquire build cache lock ({s})", .{@errorName(err)});
-    };
-    defer ctx.releaseBuildCacheLock();
-
-    const io = path_mod.currentIo();
-
-    const keys_root = try std.fs.path.join(allocator, &.{ cache_root, "keys" });
-    defer allocator.free(keys_root);
-    const artifacts_root = try std.fs.path.join(allocator, &.{ cache_root, "artifacts" });
-    defer allocator.free(artifacts_root);
-
-    var result = GcResult{};
-    var referenced_artifacts = std.StringHashMap(void).init(allocator);
-    defer {
-        var it = referenced_artifacts.keyIterator();
-        while (it.next()) |key| allocator.free(key.*);
-        referenced_artifacts.deinit();
-    }
-
-    const all_kinds = [_]ArtifactKind{
-        .source_fetch,
-        .source_unpack,
-        .profile_realize,
-        .phase_run,
-        .split_stage,
-        .package_archive,
-    };
-
-    for (all_kinds) |kind| {
-        const kind_keys_dir = try std.fs.path.join(allocator, &.{ keys_root, kind.asString() });
-        defer allocator.free(kind_keys_dir);
-        if (!dirExists(kind_keys_dir)) continue;
-
-        var dir = path_mod.openExistingDir(kind_keys_dir) catch |err| {
-            return mapFsError(err);
-        };
-        defer dir.close(io);
-
-        var walker = dir.walk(allocator) catch |err| {
-            return mapFsError(err);
-        };
-        defer walker.deinit();
-
-        while (walker.next(io) catch |err| return mapFsError(err)) |entry| {
-            if (entry.kind != .file) continue;
-
-            const key_path = try std.fs.path.join(allocator, &.{ kind_keys_dir, entry.path });
-            defer allocator.free(key_path);
-
-            var record = readKeyRecord(allocator, kind, key_path) catch |err| {
-                if (fileExists(key_path)) {
-                    std.Io.Dir.deleteFileAbsolute(io, key_path) catch |delete_err| return mapFsError(delete_err);
-                    result.removed_key_records += 1;
-                }
-                switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => continue,
-                }
-            };
-            defer record.deinit();
-
-            const artifact_dir = try std.fs.path.join(allocator, &.{ artifacts_root, record.artifact_digest_hex });
-            defer allocator.free(artifact_dir);
-            if (!artifactPayloadExists(allocator, kind, artifact_dir)) {
-                std.Io.Dir.deleteFileAbsolute(io, key_path) catch |err| return mapFsError(err);
-                result.removed_key_records += 1;
-                continue;
-            }
-
-            const digest_key = try allocator.dupe(u8, record.artifact_digest_hex);
-            errdefer allocator.free(digest_key);
-            referenced_artifacts.put(digest_key, {}) catch |err| {
-                allocator.free(digest_key);
-                return switch (err) {
-                    error.OutOfMemory => error.OutOfMemory,
-                };
-            };
-        }
-    }
-
-    if (!dirExists(artifacts_root)) return result;
-
-    var artifacts_dir = path_mod.openExistingDir(artifacts_root) catch |err| {
-        return mapFsError(err);
-    };
-    defer artifacts_dir.close(io);
-
-    var artifact_iter = artifacts_dir.iterate();
-    while (artifact_iter.next(io) catch |err| return mapFsError(err)) |entry| {
-        if (entry.kind != .directory) continue;
-
-        if (referenced_artifacts.contains(entry.name)) {
-            result.retained_artifacts += 1;
-            continue;
-        }
-
-        artifacts_dir.deleteTree(io, entry.name) catch |err| return mapFsError(err);
-        result.removed_artifacts += 1;
-    }
-
-    return result;
-}
-
 fn buildCacheRoot(allocator: std.mem.Allocator, ctx: *mere.Context) CacheError![]const u8 {
     return std.fs.path.join(allocator, &.{ ctx.root(), "mere", "dev", "cache", "build" }) catch error.OutOfMemory;
-}
-
-fn artifactPayloadExists(allocator: std.mem.Allocator, kind: ArtifactKind, artifact_dir: []const u8) bool {
-    return switch (kind) {
-        .package_archive => blk: {
-            const archive_path = std.fs.path.join(allocator, &.{ artifact_dir, "archive.pkg.tar.zst" }) catch return false;
-            defer allocator.free(archive_path);
-            break :blk fileExists(archive_path);
-        },
-        else => blk: {
-            const payload_dir = std.fs.path.join(allocator, &.{ artifact_dir, "payload" }) catch return false;
-            defer allocator.free(payload_dir);
-            break :blk dirExists(payload_dir);
-        },
-    };
 }
 
 pub fn storeSplitStagingForKey(
@@ -1137,11 +882,6 @@ fn isStored(ctx: *mere.Context, path: []const u8) CacheError!bool {
         if (err == error.FileNotFound) return false;
         return ctx.failFmt(mapFsError(err), path, "failed to look in the build cache ({s})", .{@errorName(err)});
     };
-    return true;
-}
-
-fn fileExists(path: []const u8) bool {
-    std.Io.Dir.accessAbsolute(path_mod.currentIo(), path, .{}) catch return false;
     return true;
 }
 
@@ -1824,13 +1564,6 @@ fn exchangePaths(allocator: std.mem.Allocator, left_path: []const u8, right_path
     }
 }
 
-fn nsToTimespec(ns: i128) std.posix.timespec {
-    return .{
-        .sec = std.math.cast(isize, @divFloor(ns, std.time.ns_per_s)) orelse std.math.maxInt(isize),
-        .nsec = std.math.cast(isize, @mod(ns, std.time.ns_per_s)) orelse std.math.maxInt(isize),
-    };
-}
-
 fn mapHashError(err: anyerror) CacheError {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -2172,98 +1905,6 @@ test "build_cache restores split-stage metadata larger than 64 KiB" {
         "usr/share/path-5999-with-extra-padding-to-grow-metadata.txt",
         restored_packages.items[0].copied_files[copied_count - 1],
     );
-}
-
-test "build_cache gc removes stale key records for missing artifacts" {
-    var test_env = try test_helpers.createTestEnv();
-    defer {
-        test_env.cleanup();
-        std.testing.allocator.destroy(test_env);
-    }
-    const io = path_mod.currentIo();
-
-    const src_dir = try std.fs.path.join(test_env.ctx.allocator, &.{ test_env.path, "gc-src" });
-    defer test_env.ctx.allocator.free(src_dir);
-    {
-        var dir = try path_mod.makePathAndOpenDir(src_dir);
-        dir.close(io);
-    }
-
-    const src_file = try std.fs.path.join(test_env.ctx.allocator, &.{ src_dir, "hello.txt" });
-    defer test_env.ctx.allocator.free(src_file);
-    var file = try std.Io.Dir.createFileAbsolute(io, src_file, .{});
-    defer file.close(io);
-    try file.writeStreamingAll(io, "hello");
-
-    var record = try storeDirectoryForKey(test_env.ctx.allocator, &test_env.ctx, .source_fetch, "gc-stale-key", src_dir, null);
-    defer record.deinit();
-
-    const cache_root = try buildCacheRoot(test_env.ctx.allocator, &test_env.ctx);
-    defer test_env.ctx.allocator.free(cache_root);
-    const artifact_dir = try std.fs.path.join(test_env.ctx.allocator, &.{ cache_root, "artifacts", record.artifact_digest_hex });
-    defer test_env.ctx.allocator.free(artifact_dir);
-    {
-        const artifact_parent = std.fs.path.dirname(artifact_dir) orelse unreachable;
-        const artifact_base = std.fs.path.basename(artifact_dir);
-        var dir = try path_mod.openExistingDir(artifact_parent);
-        defer dir.close(io);
-        try dir.deleteTree(io, artifact_base);
-    }
-
-    const key_path = try std.fs.path.join(test_env.ctx.allocator, &.{ cache_root, "keys", ArtifactKind.source_fetch.asString(), keyHexFilename("gc-stale-key") });
-    defer test_env.ctx.allocator.free(key_path);
-    try std.Io.Dir.accessAbsolute(io, key_path, .{});
-
-    const result = try gc(test_env.ctx.allocator, &test_env.ctx);
-    try std.testing.expectEqual(@as(usize, 1), result.removed_key_records);
-    std.Io.Dir.accessAbsolute(io, key_path, .{}) catch |err| {
-        try std.testing.expectEqual(error.FileNotFound, err);
-        return;
-    };
-    try std.testing.expect(false);
-}
-
-test "build_cache gc removes unreferenced artifacts" {
-    var test_env = try test_helpers.createTestEnv();
-    defer {
-        test_env.cleanup();
-        std.testing.allocator.destroy(test_env);
-    }
-    const io = path_mod.currentIo();
-
-    const src_dir = try std.fs.path.join(test_env.ctx.allocator, &.{ test_env.path, "gc-orphan-src" });
-    defer test_env.ctx.allocator.free(src_dir);
-    {
-        var dir = try path_mod.makePathAndOpenDir(src_dir);
-        dir.close(io);
-    }
-
-    const src_file = try std.fs.path.join(test_env.ctx.allocator, &.{ src_dir, "hello.txt" });
-    defer test_env.ctx.allocator.free(src_file);
-    var file = try std.Io.Dir.createFileAbsolute(io, src_file, .{});
-    defer file.close(io);
-    try file.writeStreamingAll(io, "hello");
-
-    var record = try storeDirectoryForKey(test_env.ctx.allocator, &test_env.ctx, .source_fetch, "gc-orphan-key", src_dir, null);
-    defer record.deinit();
-
-    const cache_root = try buildCacheRoot(test_env.ctx.allocator, &test_env.ctx);
-    defer test_env.ctx.allocator.free(cache_root);
-    const key_path = try std.fs.path.join(test_env.ctx.allocator, &.{ cache_root, "keys", ArtifactKind.source_fetch.asString(), keyHexFilename("gc-orphan-key") });
-    defer test_env.ctx.allocator.free(key_path);
-    try std.Io.Dir.deleteFileAbsolute(io, key_path);
-
-    const artifact_dir = try std.fs.path.join(test_env.ctx.allocator, &.{ cache_root, "artifacts", record.artifact_digest_hex });
-    defer test_env.ctx.allocator.free(artifact_dir);
-    try std.Io.Dir.accessAbsolute(io, artifact_dir, .{});
-
-    const result = try gc(test_env.ctx.allocator, &test_env.ctx);
-    try std.testing.expectEqual(@as(usize, 1), result.removed_artifacts);
-    std.Io.Dir.accessAbsolute(io, artifact_dir, .{}) catch |err| {
-        try std.testing.expectEqual(error.FileNotFound, err);
-        return;
-    };
-    try std.testing.expect(false);
 }
 
 test "build_cache clear removes all cache entries" {
