@@ -45,6 +45,12 @@ fn mapGcFsError(err: anyerror) GCError {
     };
 }
 
+/// The GCError for a failed file operation on `subject`, recording what was
+/// being done and why it failed.
+fn fsFailure(ctx: *mere.Context, err: anyerror, subject: []const u8, comptime doing: []const u8) GCError {
+    return ctx.failFmt(mapGcFsError(err), subject, "failed to " ++ doing ++ " ({s})", .{@errorName(err)});
+}
+
 fn mapGCRootError(err: gcroots.GCRootsError) GCError {
     return switch (err) {
         gcroots.GCRootsError.OutOfMemory => GCError.OutOfMemory,
@@ -167,11 +173,11 @@ fn collectGarbageLocked(
     // before the previous process finished GC-root maintenance.
     if (std.Io.Dir.accessAbsolute(path_mod.currentIo(), system_profile_dir, .{})) |_| {
         gcroots.ensureCurrentRootForProfile(ctx, gc_roots_dir, system_profile_dir) catch |err| {
-            return ctx.fail(mapGCRootError(err), gc_roots_dir, "failed to repair the active GC root before collection");
+            return ctx.remapOrFail(err, mapGCRootError(err), gc_roots_dir, "failed to repair the active GC root before collection");
         };
     } else |err| switch (err) {
         error.FileNotFound => {},
-        else => return ctx.fail(mapGcFsError(err), system_profile_dir, "failed to inspect system profile for GC recovery"),
+        else => return fsFailure(ctx, err, system_profile_dir, "inspect system profile for GC recovery"),
     }
 
     fault_injection.hit(.gc_before_collection) catch |err| switch (err) {
@@ -242,8 +248,7 @@ fn collectGarbageAtPathsWithPackagePool(
     var store_handle_opt: ?std.Io.Dir = null;
     store_handle_opt = std.Io.Dir.openDirAbsolute(io, store_dir, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => null,
-        error.AccessDenied => return ctx.fail(GCError.PermissionDenied, store_dir, "permission denied opening store directory"),
-        else => return ctx.fail(GCError.FileSystem, store_dir, "failed to open store directory"),
+        else => return fsFailure(ctx, err, store_dir, "open store directory"),
     };
     if (store_handle_opt) |*store_handle| {
         defer store_handle.close(io);
@@ -251,7 +256,7 @@ fn collectGarbageAtPathsWithPackagePool(
         var iter = store_handle.iterate();
         while (true) {
             const entry = iter.next(io) catch |err| {
-                return ctx.fail(mapGcFsError(err), store_dir, "failed to iterate store directory");
+                return fsFailure(ctx, err, store_dir, "iterate store directory");
             };
             if (entry == null) break;
             const e = entry.?;
@@ -289,8 +294,7 @@ fn collectGarbageAtPathsWithPackagePool(
                 // Actually delete
                 std.Io.Dir.cwd().deleteTree(io, store_path) catch |err| {
                     switch (err) {
-                        error.AccessDenied => return ctx.fail(GCError.PermissionDenied, store_path, "permission denied deleting store path"),
-                        else => return ctx.fail(GCError.FileSystem, store_path, "failed to delete store path"),
+                        else => return fsFailure(ctx, err, store_path, "delete store path"),
                     }
                 };
             }
@@ -347,8 +351,7 @@ fn prunePackagePool(
     var pool_dir_opt: ?std.Io.Dir = null;
     pool_dir_opt = std.Io.Dir.openDirAbsolute(io, package_pool_dir, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => null,
-        error.AccessDenied => return ctx.fail(GCError.PermissionDenied, package_pool_dir, "permission denied opening package pool"),
-        else => return ctx.fail(GCError.FileSystem, package_pool_dir, "failed to open package pool"),
+        else => return fsFailure(ctx, err, package_pool_dir, "open package pool"),
     };
     if (pool_dir_opt) |*pool_dir| {
         defer pool_dir.close(io);
@@ -356,7 +359,7 @@ fn prunePackagePool(
         var iter = pool_dir.iterate();
         while (true) {
             const entry = iter.next(io) catch |err| {
-                return ctx.fail(mapGcFsError(err), package_pool_dir, "failed to iterate package pool");
+                return fsFailure(ctx, err, package_pool_dir, "iterate package pool");
             };
             if (entry == null) break;
             const e = entry.?;
@@ -377,8 +380,7 @@ fn prunePackagePool(
             if (!options.dry_run) {
                 std.Io.Dir.deleteFileAbsolute(io, archive_path) catch |err| switch (err) {
                     error.FileNotFound => {},
-                    error.AccessDenied => return ctx.fail(GCError.PermissionDenied, archive_path, "permission denied deleting package archive"),
-                    else => return ctx.fail(GCError.FileSystem, archive_path, "failed to delete package archive"),
+                    else => return fsFailure(ctx, err, archive_path, "delete package archive"),
                 };
             }
         }
@@ -401,8 +403,7 @@ fn collectReferencedPackageArchives(
     var repo_root_opt: ?std.Io.Dir = null;
     repo_root_opt = std.Io.Dir.openDirAbsolute(io, repo_root_dir, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => null,
-        error.AccessDenied => return ctx.fail(GCError.PermissionDenied, repo_root_dir, "permission denied opening repo root"),
-        else => return ctx.fail(GCError.FileSystem, repo_root_dir, "failed to open repo root"),
+        else => return fsFailure(ctx, err, repo_root_dir, "open repo root"),
     };
     if (repo_root_opt) |*repo_root| {
         defer repo_root.close(io);
@@ -410,7 +411,7 @@ fn collectReferencedPackageArchives(
         var iter = repo_root.iterate();
         while (true) {
             const entry = iter.next(io) catch |err| {
-                return ctx.fail(mapGcFsError(err), repo_root_dir, "failed to iterate repo root");
+                return fsFailure(ctx, err, repo_root_dir, "iterate repo root");
             };
             if (entry == null) break;
             const e = entry.?;
@@ -440,14 +441,13 @@ fn collectReferencedPackageArchivesFromDb(
 ) GCError!void {
     std.Io.Dir.accessAbsolute(path_mod.currentIo(), db_path, .{}) catch |err| switch (err) {
         error.FileNotFound => return,
-        error.AccessDenied => return ctx.fail(GCError.PermissionDenied, db_path, "permission denied accessing repository database"),
-        else => return ctx.fail(GCError.FileSystem, db_path, "failed to access repository database"),
+        else => return fsFailure(ctx, err, db_path, "access repository database"),
     };
 
     var db = repodb.RepoDB.init(ctx, db_path, true) catch |err| {
         return switch (err) {
             error.OutOfMemory => ctx.fail(GCError.OutOfMemory, db_path, "failed to open repository database"),
-            error.PermissionDenied => ctx.fail(GCError.PermissionDenied, db_path, "permission denied opening repository database"),
+            error.PermissionDenied => ctx.remapOrFail(err, GCError.PermissionDenied, db_path, "permission denied opening repository database"),
             else => ctx.remapOrFail(err, GCError.FileSystem, db_path, "failed to open repository database"),
         };
     };
@@ -461,7 +461,7 @@ fn collectReferencedPackageArchivesFromDb(
     var stmt: ?*repodb.c.sqlite3_stmt = null;
     const prepare_rc = repodb.c.sqlite3_prepare_v2(sqlite_db, sql.ptr, @intCast(sql.len), &stmt, null);
     if (prepare_rc != repodb.c.SQLITE_OK or stmt == null) {
-        return ctx.fail(GCError.FileSystem, db_path, "failed to query package archive references");
+        return ctx.failFmt(GCError.FileSystem, db_path, "failed to query package archive references: {s}", .{std.mem.span(repodb.c.sqlite3_errmsg(sqlite_db))});
     }
     defer _ = repodb.c.sqlite3_finalize(stmt.?);
 
@@ -591,8 +591,7 @@ fn pruneGenerations(
         if (!options.dry_run) {
             std.Io.Dir.cwd().deleteTree(path_mod.currentIo(), gen_path) catch |err| {
                 return switch (err) {
-                    error.AccessDenied => ctx.fail(GCError.PermissionDenied, gen_path, "permission denied deleting generation"),
-                    else => ctx.fail(GCError.FileSystem, gen_path, "failed to delete generation"),
+                    else => fsFailure(ctx, err, gen_path, "delete generation"),
                 };
             };
         }
@@ -610,8 +609,7 @@ fn collectNamedProfileReachable(
     var profiles_handle = std.Io.Dir.openDirAbsolute(io, profiles_dir, .{ .iterate = true }) catch |err| {
         return switch (err) {
             error.FileNotFound => return, // No profiles directory = nothing to prune
-            error.AccessDenied => ctx.fail(GCError.PermissionDenied, profiles_dir, "permission denied opening profiles directory"),
-            else => ctx.fail(GCError.FileSystem, profiles_dir, "failed to open profiles directory"),
+            else => fsFailure(ctx, err, profiles_dir, "open profiles directory"),
         };
     };
     defer profiles_handle.close(io);
@@ -619,7 +617,7 @@ fn collectNamedProfileReachable(
     var iter = profiles_handle.iterate();
     while (true) {
         const entry = iter.next(io) catch |err| {
-            return ctx.fail(mapGcFsError(err), profiles_dir, "failed to iterate profiles directory");
+            return fsFailure(ctx, err, profiles_dir, "iterate profiles directory");
         };
         if (entry == null) break;
         const e = entry.?;
@@ -645,17 +643,38 @@ fn collectNamedProfileReachable(
     }
 }
 
+/// Why something about a profile is only warned about: the reason, after the
+/// entry of the profile it is about when it is not about the whole profile.
+const Why = struct {
+    entry: ?[]const u8 = null,
+    reason: []const u8,
+
+    fn of(ctx: *const mere.Context, err: anyerror, profile_dir: []const u8) Why {
+        const why: Why = .{ .reason = ctx.reasonFor(err) };
+        const record = ctx.diagnostic_context orelse return why;
+        if (!record.explains(err)) return why;
+        const subject = record.subject orelse return why;
+        if (subject.len <= profile_dir.len + 1 or !std.mem.startsWith(u8, subject, profile_dir) or subject[profile_dir.len] != '/') return why;
+        return .{ .entry = subject[profile_dir.len + 1 ..], .reason = why.reason };
+    }
+
+    pub fn format(self: Why, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.entry) |entry| try writer.print("{s}: ", .{entry});
+        try writer.writeAll(self.reason);
+    }
+};
+
 /// Report a named profile that cannot be read safely, which GC then leaves
 /// alone and takes no roots from (§15.3.1). Letting it fail collection
 /// would let any user stop GC for everyone.
-fn warnSkippedProfile(ctx: *mere.Context, profile_dir: []const u8, why: []const u8) void {
-    ui.emit.logFmtSeverity(ctx, .gc, .warn, "profile {s} cannot be read safely ({s}): it is not converted or pruned, and the store objects only it uses may be removed", .{ profile_dir, why });
+fn warnSkippedProfile(ctx: *mere.Context, profile_dir: []const u8, why: Why) void {
+    ui.emit.logFmtSeverity(ctx, .gc, .warn, "profile {s} cannot be read safely ({f}): it is not converted or pruned, and the store objects only it uses may be removed", .{ profile_dir, why });
 }
 
 /// Report a named profile that clean could read for roots but not then
 /// convert or prune; its store objects were kept.
-fn warnUnmaintainedProfile(ctx: *mere.Context, profile_dir: []const u8, why: []const u8) void {
-    ui.emit.logFmtSeverity(ctx, .gc, .warn, "profile {s} cannot be read safely ({s}), so it is not converted or pruned", .{ profile_dir, why });
+fn warnUnmaintainedProfile(ctx: *mere.Context, profile_dir: []const u8, why: Why) void {
+    ui.emit.logFmtSeverity(ctx, .gc, .warn, "profile {s} cannot be read safely ({f}), so it is not converted or pruned", .{ profile_dir, why });
 }
 
 const NamedRoots = enum {
@@ -684,22 +703,22 @@ fn collectNamedProfileRoots(
     var dir = profile_layout.openProfile(profile_dir) catch |err| switch (err) {
         error.FileNotFound => return .rooted,
         error.NotDir, error.SymLinkLoop => {
-            warnSkippedProfile(ctx, profile_dir, "it is a link");
+            warnSkippedProfile(ctx, profile_dir, .{ .reason = "it is a link" });
             return .skipped;
         },
         // Root is refused there only by something the user put in place,
         // such as a FUSE mount on the profile directory.
         error.AccessDenied, error.PermissionDenied => {
-            if (std.os.linux.geteuid() != 0) return ctx.fail(GCError.PermissionDenied, profile_dir, "permission denied opening profile directory");
-            warnSkippedProfile(ctx, profile_dir, "permission denied opening it");
+            if (std.os.linux.geteuid() != 0) return fsFailure(ctx, err, profile_dir, "open the profile");
+            warnSkippedProfile(ctx, profile_dir, .{ .reason = "permission denied opening it" });
             return .skipped;
         },
-        else => return ctx.fail(mapGcFsError(err), profile_dir, "failed to open profile directory"),
+        else => return fsFailure(ctx, err, profile_dir, "open profile directory"),
     };
     defer dir.close(io);
     // Root is refused inside another user's profile only by what that user
     // controls, such as a FUSE mount there, so that skips the profile too.
-    const owner = profile_layout.foreignOwner(dir) catch |err| return ctx.fail(err, profile_dir, "failed to read the profile directory's owner");
+    const owner = try profile_layout.foreignOwner(ctx, dir, profile_dir);
     const user_controlled = owner != null;
 
     const store_root = std.fs.path.join(allocator, &.{ ctx.root_path, "mere", "store" }) catch {
@@ -707,12 +726,14 @@ fn collectNamedProfileRoots(
     };
     defer allocator.free(store_root);
 
-    var kept = profile_layout.retention(allocator, store_root, dir, gcroots.DEFAULT_RETENTION_COUNT) catch |err| {
+    const prior_record = ctx.diagnostic_context;
+    var kept = profile_layout.retention(ctx, store_root, dir, profile_dir, gcroots.DEFAULT_RETENTION_COUNT) catch |err| {
         if (err == error.PermissionDenied and user_controlled) {
-            warnSkippedProfile(ctx, profile_dir, "permission denied inside it");
+            warnSkippedProfile(ctx, profile_dir, .of(ctx, err, profile_dir));
+            ctx.diagnostic_context = prior_record;
             return .skipped;
         }
-        return ctx.fail(err, profile_dir, "failed to read profile");
+        return err;
     };
     defer kept.deinit(allocator);
 
@@ -754,35 +775,38 @@ fn addManifestRoots(
     outcome: *NamedRoots,
 ) GCError!NamedRoots {
     const allocator = ctx.allocator;
+    const prior_record = ctx.diagnostic_context;
     const read = if (number) |n|
-        profile_layout.readGenerationManifest(allocator, store_root, dir, n)
+        profile_layout.readGenerationManifest(ctx, store_root, dir, profile_dir, n)
     else
-        profile_layout.readRootManifest(allocator, store_root, dir);
+        profile_layout.readRootManifest(ctx, store_root, dir, profile_dir);
     var manifest = read catch |err| switch (err) {
-        error.GenerationNotFound => return outcome.*,
+        error.GenerationNotFound => {
+            ctx.diagnostic_context = prior_record;
+            return outcome.*;
+        },
         error.InvalidManifest, error.ParseError, error.InvalidInput => {
             const what = "the store objects only it uses may be removed; the profile is not pruned";
-            if (number) |n| {
-                ui.emit.logFmtSeverity(ctx, .gc, .warn, "profile {s}: the manifest of " ++ generation.GENERATION_PREFIX ++ "{d} cannot be read ({s}), so " ++ what, .{ profile_dir, n, @errorName(err) });
-            } else {
-                ui.emit.logFmtSeverity(ctx, .gc, .warn, "profile {s}: the manifest of root cannot be read ({s}), so " ++ what, .{ profile_dir, @errorName(err) });
-            }
+            ui.emit.logFmtSeverity(ctx, .gc, .warn, "profile {s}: a manifest cannot be read ({f}), so " ++ what, .{ profile_dir, Why.of(ctx, err, profile_dir) });
+            ctx.diagnostic_context = prior_record;
             outcome.* = .held;
             return outcome.*;
         },
         error.UnsafeManifest => {
-            warnSkippedProfile(ctx, profile_dir, "a manifest is a link, not a regular file, oversized, or changed while read");
+            warnSkippedProfile(ctx, profile_dir, .of(ctx, err, profile_dir));
+            ctx.diagnostic_context = prior_record;
             return .skipped;
         },
         error.PermissionDenied => {
             if (user_controlled) {
-                warnSkippedProfile(ctx, profile_dir, "permission denied inside it");
+                warnSkippedProfile(ctx, profile_dir, .of(ctx, err, profile_dir));
+                ctx.diagnostic_context = prior_record;
                 return .skipped;
             }
-            return ctx.fail(GCError.PermissionDenied, profile_dir, "permission denied reading a generation manifest");
+            return GCError.PermissionDenied;
         },
-        error.OutOfMemory => return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory reading a generation manifest"),
-        else => return ctx.fail(GCError.FileSystem, profile_dir, "failed to read a generation manifest"),
+        error.OutOfMemory => return GCError.OutOfMemory,
+        else => return ctx.remap(err, GCError.FileSystem),
     };
     defer manifest.deinit();
     for (manifest.packages.items) |pkg| {
@@ -811,14 +835,13 @@ fn maintainNamedProfiles(
     const io = path_mod.currentIo();
     var profiles_handle = std.Io.Dir.openDirAbsolute(io, profiles_dir, .{ .iterate = true }) catch |err| return switch (err) {
         error.FileNotFound => {},
-        error.AccessDenied => ctx.fail(GCError.PermissionDenied, profiles_dir, "permission denied opening profiles directory"),
-        else => ctx.fail(GCError.FileSystem, profiles_dir, "failed to open profiles directory"),
+        else => fsFailure(ctx, err, profiles_dir, "open profiles directory"),
     };
     defer profiles_handle.close(io);
 
     var iter = profiles_handle.iterate();
     while (iter.next(io) catch |err| {
-        return ctx.fail(mapGcFsError(err), profiles_dir, "failed to iterate profiles directory");
+        return fsFailure(ctx, err, profiles_dir, "iterate profiles directory");
     }) |entry| {
         if (entry.kind != .directory) continue;
         if (std.mem.eql(u8, entry.name, "system")) continue;
@@ -842,7 +865,7 @@ fn maintainNamedProfile(
     const io = path_mod.currentIo();
     var dir = profile_layout.openProfile(profile_dir) catch |err| switch (err) {
         error.FileNotFound => return,
-        else => return warnUnmaintainedProfile(ctx, profile_dir, @errorName(err)),
+        else => return warnUnmaintainedProfile(ctx, profile_dir, .{ .reason = @errorName(err) }),
     };
     defer dir.close(io);
 
@@ -851,10 +874,15 @@ fn maintainNamedProfile(
     };
     defer allocator.free(store_root);
 
+    // What stops one profile is only warned about.
+    const prior_record = ctx.diagnostic_context;
     {
-        var before = profile_layout.retention(allocator, store_root, dir, retention_count) catch |err| switch (err) {
+        var before = profile_layout.retention(ctx, store_root, dir, profile_dir, retention_count) catch |err| switch (err) {
             error.OutOfMemory => return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory reading profile"),
-            else => return warnUnmaintainedProfile(ctx, profile_dir, @errorName(err)),
+            else => {
+                defer ctx.diagnostic_context = prior_record;
+                return warnUnmaintainedProfile(ctx, profile_dir, .of(ctx, err, profile_dir));
+            },
         };
         defer before.deinit(allocator);
         if (before.broken) |why| {
@@ -870,8 +898,8 @@ fn maintainNamedProfile(
             _ = profile_layout.prepareIn(ctx, store_root, dir, profile_dir) catch |err| switch (err) {
                 error.OutOfMemory => return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory converting profile"),
                 else => {
-                    ui.emit.logFmtSeverity(ctx, .gc, .warn, "cannot convert profile {s} ({s}), so it is not pruned", .{ profile_dir, @errorName(err) });
-                    ctx.resetDiagnostics();
+                    ui.emit.logFmtSeverity(ctx, .gc, .warn, "cannot convert profile {s} ({s}), so it is not pruned", .{ profile_dir, ctx.reasonFor(err) });
+                    ctx.diagnostic_context = prior_record;
                     return;
                 },
             };
@@ -879,9 +907,12 @@ fn maintainNamedProfile(
         }
     }
 
-    var kept = profile_layout.retention(allocator, store_root, dir, retention_count) catch |err| switch (err) {
+    var kept = profile_layout.retention(ctx, store_root, dir, profile_dir, retention_count) catch |err| switch (err) {
         error.OutOfMemory => return ctx.fail(GCError.OutOfMemory, profile_dir, "out of memory reading profile"),
-        else => return warnUnmaintainedProfile(ctx, profile_dir, @errorName(err)),
+        else => {
+            defer ctx.diagnostic_context = prior_record;
+            return warnUnmaintainedProfile(ctx, profile_dir, .of(ctx, err, profile_dir));
+        },
     };
     defer kept.deinit(allocator);
     if (kept.prunable) {
@@ -892,8 +923,9 @@ fn maintainNamedProfile(
             };
             defer allocator.free(gen_path);
             if (!options.dry_run) {
-                profile_layout.removeGeneration(dir, number) catch |err| {
-                    ui.emit.logFmtSeverity(ctx, .gc, .warn, "cannot remove {s} ({s})", .{ gen_path, @errorName(err) });
+                profile_layout.removeGeneration(ctx, dir, profile_dir, number) catch |err| {
+                    ui.emit.logFmtSeverity(ctx, .gc, .warn, "cannot remove {s} ({s})", .{ gen_path, ctx.reasonFor(err) });
+                    ctx.diagnostic_context = prior_record;
                     continue;
                 };
             }
@@ -901,8 +933,9 @@ fn maintainNamedProfile(
         }
     }
     if (!options.dry_run) {
-        const removed = profile_layout.removeLeftovers(allocator, dir) catch |err| {
-            ui.emit.logFmtSeverity(ctx, .gc, .warn, "cannot remove what interrupted work left in profile {s} ({s})", .{ profile_dir, @errorName(err) });
+        const removed = profile_layout.removeLeftovers(ctx, dir, profile_dir) catch |err| {
+            ui.emit.logFmtSeverity(ctx, .gc, .warn, "cannot remove what interrupted work left in profile {s} ({s})", .{ profile_dir, ctx.reasonFor(err) });
+            ctx.diagnostic_context = prior_record;
             return;
         };
         if (removed > 0) ctx.debug("removed {d} leftover entr{s} from {s}", .{ removed, if (removed == 1) @as([]const u8, "y") else "ies", profile_dir });
@@ -942,20 +975,19 @@ fn collectReachable(
     var dir = std.Io.Dir.openDirAbsolute(io, gc_roots_dir, .{ .iterate = true }) catch |err| {
         return switch (err) {
             error.FileNotFound => reachable, // No roots dir = no roots
-            error.AccessDenied => ctx.fail(GCError.PermissionDenied, gc_roots_dir, "permission denied opening gc-roots"),
-            else => ctx.fail(GCError.FileSystem, gc_roots_dir, "failed to open gc-roots"),
+            else => fsFailure(ctx, err, gc_roots_dir, "open gc-roots"),
         };
     };
     defer dir.close(io);
 
     // Walk the gc-roots directory recursively to find all symlinks
     var walker = dir.walk(allocator) catch |err| {
-        return ctx.fail(mapGcFsError(err), gc_roots_dir, "failed to walk gc-roots");
+        return fsFailure(ctx, err, gc_roots_dir, "walk gc-roots");
     };
     defer walker.deinit();
 
     while (walker.next(io) catch |err| {
-        return ctx.fail(mapGcFsError(err), gc_roots_dir, "failed to iterate gc-roots");
+        return fsFailure(ctx, err, gc_roots_dir, "iterate gc-roots");
     }) |entry| {
         // Only process symlinks (skip .note files, directories, etc)
         if (entry.kind != .sym_link) continue;
@@ -971,8 +1003,7 @@ fn collectReachable(
         const target_len = std.Io.Dir.readLinkAbsolute(io, root_path, &target_buf) catch |err| {
             switch (err) {
                 error.FileNotFound => continue,
-                error.AccessDenied => return ctx.fail(GCError.PermissionDenied, root_path, "permission denied reading gc-root"),
-                else => return ctx.fail(GCError.FileSystem, root_path, "failed to read gc-root"),
+                else => return fsFailure(ctx, err, root_path, "read gc-root"),
             }
         };
         const target = target_buf[0..target_len];
@@ -1043,8 +1074,7 @@ fn collectFromRoot(
     } else |err| {
         switch (err) {
             error.FileNotFound => {},
-            error.AccessDenied => return ctx.fail(GCError.PermissionDenied, manifest_path, "permission denied reading manifest"),
-            else => return ctx.fail(GCError.FileSystem, manifest_path, "failed to access manifest"),
+            else => return fsFailure(ctx, err, manifest_path, "access manifest"),
         }
         // Not a generation - check if it's a direct store path
         // A store path looks like /mere/store/<hash>-<name>-<version>/
@@ -1054,7 +1084,7 @@ fn collectFromRoot(
         // Also handle symlinks to symlinks (e.g., gc-roots/profiles/system/current -> profiles/system/current -> gen-N)
         // Try to resolve further
         var resolve_buf: [std.fs.max_path_bytes]u8 = undefined;
-        if (std.Io.Dir.readLinkAbsolute(path_mod.currentIo(), root_target, &resolve_buf)) |resolved_len| {
+        if (readRootLink(root_target, &resolve_buf)) |resolved_len| {
             const next_target = resolve_buf[0..resolved_len];
             // Symlink targets are usually relative - activation writes
             // `current -> gen-N` - and must be resolved against the link's own
@@ -1074,10 +1104,19 @@ fn collectFromRoot(
                 break :blk next_owned.?;
             };
             try collectFromRoot(ctx, resolved_next, reachable);
-        } else |_| {
-            // Not a symlink, that's fine
+        } else |link_err| switch (link_err) {
+            // No link, or nothing is there: it leads nowhere further.
+            error.NotLink, error.FileNotFound, error.NotDir => {},
+            // Taking any other failure for that would let GC collect what
+            // the root keeps.
+            else => return fsFailure(ctx, link_err, root_target, "read gc-root"),
         }
     }
+}
+
+fn readRootLink(root_target: []const u8, buffer: []u8) !usize {
+    try fault_injection.hit(.gc_root_link_read);
+    return std.Io.Dir.readLinkAbsolute(path_mod.currentIo(), root_target, buffer);
 }
 
 /// Add a store path to the reachable set.
@@ -1104,32 +1143,6 @@ fn addReachable(
         allocator.free(owned);
         return ctx.fail(GCError.OutOfMemory, store_path, "out of memory adding reachable store path");
     };
-}
-
-/// Check if any GC roots exist.
-fn hasRootsAt(gc_roots_dir: []const u8) GCError!bool {
-    var dir = std.Io.Dir.openDirAbsolute(path_mod.currentIo(), gc_roots_dir, .{ .iterate = true }) catch |err| {
-        return switch (err) {
-            error.FileNotFound => false,
-            error.AccessDenied => GCError.PermissionDenied,
-            else => GCError.FileSystem,
-        };
-    };
-    defer dir.close(path_mod.currentIo());
-
-    var iter = dir.iterate();
-    while (true) {
-        const entry = iter.next(path_mod.currentIo()) catch |err| {
-            return mapGcFsError(err);
-        };
-        if (entry == null) break;
-        const e = entry.?;
-
-        if (e.kind == .sym_link) {
-            return true;
-        }
-    }
-    return false;
 }
 
 // Tests
@@ -1579,6 +1592,35 @@ test "collectGarbage deletes nothing when it cannot tell which is current" {
     try std.Io.Dir.accessAbsolute(io, package, .{});
 }
 
+test "collectGarbage says which file stopped it and why" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    var f = try NamedGcFixture.init();
+    defer f.deinit();
+    const io = path_mod.currentIo();
+    const ctx = &f.env.ctx;
+    try f.realization("dev", "gen-1", 1, "one");
+    var dev = try f.profile("dev");
+    defer dev.close(io);
+    try dev.symLink(io, "gen-1", "current", .{});
+    const unused = try f.object("unused");
+    defer ctx.allocator.free(unused);
+
+    {
+        var store_handle = try std.Io.Dir.openDirAbsolute(io, f.store_dir, .{ .iterate = true });
+        defer store_handle.close(io);
+        try store_handle.setPermissions(io, .fromMode(0o555));
+        defer store_handle.setPermissions(io, .fromMode(0o755)) catch {};
+        try std.testing.expectError(GCError.PermissionDenied, f.run(false));
+        try errors.expectExplained(ctx, GCError.PermissionDenied, .{ .subject = unused, .details = "AccessDenied" });
+    }
+
+    var manifest = try dev.openFile(io, "gen-1/" ++ generation.MANIFEST_FILENAME, .{});
+    defer manifest.close(io);
+    try manifest.setPermissions(io, .fromMode(0));
+    try std.testing.expectError(GCError.PermissionDenied, f.run(false));
+    try errors.expectExplained(ctx, GCError.PermissionDenied, .{ .subject = "dev/gen-1/" ++ generation.MANIFEST_FILENAME, .details = "failed to open the generation manifest" });
+}
+
 test "collectGarbage prunes a named profile's generations outside its kept set" {
     var f = try NamedGcFixture.init();
     defer f.deinit();
@@ -1961,36 +2003,48 @@ test "collectGarbage preserves store paths from an explicitly kept generation ou
     }
 }
 
-test "hasRootsAt" {
-    const th = @import("test_helpers.zig");
-    var test_env = try th.createTestEnv();
-    defer {
-        test_env.cleanup();
-        std.testing.allocator.destroy(test_env);
-    }
-
-    const allocator = test_env.ctx.allocator;
-
-    const gc_roots_dir = try std.fs.path.join(allocator, &.{ test_env.path, "gc-roots" });
-    defer allocator.free(gc_roots_dir);
-    try path_mod.ensureDirExists(gc_roots_dir);
-
-    // Initially no roots
-    try std.testing.expect(!try hasRootsAt(gc_roots_dir));
-
-    // Add a symlink
-    var handle = try std.Io.Dir.openDirAbsolute(path_mod.currentIo(), gc_roots_dir, .{});
-    defer handle.close(path_mod.currentIo());
-    handle.symLink(path_mod.currentIo(), "/some/target", "my-root", .{}) catch {};
-
-    // Now has roots
-    try std.testing.expect(try hasRootsAt(gc_roots_dir));
-}
-
 test "gc mapGcFsError preserves actionable classes" {
     try std.testing.expectEqual(GCError.OutOfMemory, mapGcFsError(error.OutOfMemory));
     try std.testing.expectEqual(GCError.PermissionDenied, mapGcFsError(error.AccessDenied));
+    // EPERM, as from an immutable store object, and a read-only file system.
+    try std.testing.expectEqual(GCError.PermissionDenied, mapGcFsError(error.PermissionDenied));
+    try std.testing.expectEqual(GCError.PermissionDenied, mapGcFsError(error.ReadOnlyFileSystem));
     try std.testing.expectEqual(GCError.FileSystem, mapGcFsError(error.FileNotFound));
+}
+
+test "collectGarbage deletes nothing when it cannot follow a root" {
+    var f = try NamedGcFixture.init();
+    defer f.deinit();
+    defer fault_injection.clearForTest();
+    const io = path_mod.currentIo();
+    const a = f.env.ctx.allocator;
+    const kept = try f.object("kept");
+    defer a.free(kept);
+    // A root that reaches the object through another link.
+    const link = try std.fs.path.join(a, &.{ f.env.path, "mere", "link" });
+    defer a.free(link);
+    try std.Io.Dir.symLinkAbsolute(io, kept, link, .{});
+    var roots = try std.Io.Dir.openDirAbsolute(io, f.gc_roots_dir, .{});
+    defer roots.close(io);
+    try roots.symLink(io, link, "pin", .{});
+    // Something else to keep, so that no roots is not what stops it.
+    try f.realization("dev", "gen-1", 1, "one");
+
+    fault_injection.setForTest(.gc_root_link_read, .fail);
+    try std.testing.expectError(GCError.FileSystem, f.run(false));
+    try errors.expectExplained(&f.env.ctx, GCError.FileSystem, .{ .subject = link, .details = "InjectedFailure" });
+    try std.Io.Dir.accessAbsolute(io, kept, .{});
+
+    // A stale root is no reason to stop: one whose target is gone, or whose
+    // path now leads through a file.
+    try roots.symLink(io, "/nonexistent/gen-1", "gone", .{});
+    const stale = try std.fs.path.join(a, &.{ f.env.path, "mere", "file", "gen-1" });
+    defer a.free(stale);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = std.fs.path.dirname(stale).?, .data = "" });
+    try roots.symLink(io, stale, "stale", .{});
+    var result = try f.run(false);
+    defer result.deinit();
+    try std.testing.expect(!deletedEndsWith(result, "-kept-1.0"));
 }
 
 test "addReachable normalizes trailing slash" {

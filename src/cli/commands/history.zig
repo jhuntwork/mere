@@ -62,17 +62,16 @@ fn read(ctx: *mere.Context, store_root: []const u8, profile_dir: []const u8, sys
         profile_layout.openProfile(profile_dir);
     var dir = opened catch |err| return switch (err) {
         error.FileNotFound => if (system) History.create(ctx.allocator) else ctx.fail(error.ProfileNotFound, profile_dir, null),
-        error.AccessDenied, error.PermissionDenied => ctx.fail(error.PermissionDenied, profile_dir, "failed to open profile directory"),
-        else => ctx.failFmt(error.FileSystem, profile_dir, "failed to open profile directory: {s}", .{@errorName(err)}),
+        else => profile_layout.openFailure(ctx, err, profile_dir),
     };
     defer dir.close(io);
     const kind: mere.history.ProfileKind = if (system) .system else .named;
-    const first = try readIn(ctx, store_root, dir, profile_dir, kind);
+    const first = try mere.history.readIn(ctx, store_root, dir, profile_dir, kind);
     if (settled(first) or ctx.store_lock_depth > 0) return first;
     ctx.acquireStoreLock() catch return first;
     defer ctx.releaseStoreLock();
     first.destroy(ctx.allocator);
-    return readIn(ctx, store_root, dir, profile_dir, kind);
+    return mere.history.readIn(ctx, store_root, dir, profile_dir, kind);
 }
 
 /// Whether a reading looks like no change was under way: the profile is
@@ -86,11 +85,6 @@ fn settled(history: *const History) bool {
     if (history.entries[history.entries.len - 1].problem != null) return false;
     for (history.entries) |entry| if (entry.current) return true;
     return false;
-}
-
-fn readIn(ctx: *mere.Context, store_root: []const u8, dir: std.Io.Dir, profile_dir: []const u8, kind: mere.history.ProfileKind) !*History {
-    return mere.history.readIn(ctx.allocator, store_root, dir, kind) catch |err|
-        ctx.fail(err, profile_dir, "failed to read the profile's history");
 }
 
 pub fn createCommand(allocator: std.mem.Allocator) !*command.Command {

@@ -560,6 +560,11 @@ pub const DiagnosticContext = struct {
     }
 };
 
+/// The kernel's name for `errno`, such as `IO`, for a record's details.
+pub fn errnoName(errno: std.os.linux.E) []const u8 {
+    return std.enums.tagName(std.os.linux.E, errno) orelse "unknown error";
+}
+
 /// What a test expects the record explaining a failure to say. Every
 /// text field matches when the record's text contains it.
 pub const Explanation = struct {

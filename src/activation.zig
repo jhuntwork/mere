@@ -1184,7 +1184,7 @@ test "switchProfileGeneration creates GC roots" {
     };
 
     // Check that generation roots were created (should have gen-2 and gen-3 in kept/)
-    const roots = try gcroots.listGenerationRoots(allocator, profile_gc_dir);
+    const roots = try gcroots.listGenerationRoots(&test_env.ctx, profile_gc_dir);
     defer allocator.free(roots);
 
     try std.testing.expectEqual(@as(usize, 2), roots.len);

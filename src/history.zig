@@ -6,6 +6,7 @@
 const std = @import("std");
 const generation = @import("generation.zig");
 const profile_layout = @import("profile_layout.zig");
+const Context = @import("mere.zig").Context;
 
 pub const Error = profile_layout.Error;
 
@@ -48,7 +49,8 @@ pub const Entry = struct {
     base: ?u32,
     /// By package name. Empty when there is no base.
     changes: []const Change,
-    /// Why the manifest could not be read; null when it was. Static text.
+    /// Why the manifest could not be read; null when it was. Static text,
+    /// or in the arena.
     problem: ?[]const u8,
 };
 
@@ -84,20 +86,26 @@ pub const ProfileKind = enum {
     named,
 };
 
-/// Read the history of the profile open as `dir`. A generation removed
-/// while it is read is left out. Caller destroys the result.
-pub fn readIn(allocator: std.mem.Allocator, store_root: []const u8, dir: std.Io.Dir, kind: ProfileKind) Error!*History {
+/// Read the history of the profile open as `dir`; `profile_dir` only names
+/// it in records. A generation removed while it is read is left out. Caller
+/// destroys the result with the Context's allocator.
+pub fn readIn(ctx: *Context, store_root: []const u8, dir: std.Io.Dir, profile_dir: []const u8, kind: ProfileKind) Error!*History {
+    const allocator = ctx.allocator;
     const history = try History.create(allocator);
     errdefer history.destroy(allocator);
     const a = history.arena.allocator();
 
-    const active: profile_layout.Active = profile_layout.resolveIn(a, store_root, dir) catch |err| switch (err) {
+    // What cannot be read is told in the history, not as a failure.
+    const prior_record = ctx.diagnostic_context;
+    const active: profile_layout.Active = profile_layout.resolveIn(ctx, store_root, dir, profile_dir) catch |err| switch (err) {
         // Only rule 3 reads a manifest, the highest generation's, when
         // there is no `current` and no `root/`. One that cannot be read
         // selects nothing by rule 3, so rules 4 and 5 decide by the count,
         // and its entry below says why instead of the whole history failing.
         error.PermissionDenied => blk: {
-            const all = try profile_layout.listGenerationsIn(a, dir);
+            ctx.diagnostic_context = prior_record;
+            const all = try profile_layout.listGenerationsIn(ctx, dir, profile_dir);
+            defer allocator.free(all);
             break :blk switch (all.len) {
                 0 => .none,
                 1 => .{ .realization = .{ .rule = .only_generation, .generation = all[0] } },
@@ -116,11 +124,16 @@ pub fn readIn(allocator: std.mem.Allocator, store_root: []const u8, dir: std.Io.
     };
     if (kind == .named and active == .realization and active.realization.rule == .single_root) history.single_root = true;
 
-    const numbers = try profile_layout.listGenerationsIn(a, dir);
-    const manifests = try a.alloc(?generation.GenerationManifest, numbers.len);
+    const numbers = try profile_layout.listGenerationsIn(ctx, dir, profile_dir);
+    defer allocator.free(numbers);
+    const manifests = try allocator.alloc(?generation.GenerationManifest, numbers.len);
+    @memset(manifests, null);
+    defer {
+        for (manifests) |*slot| if (slot.*) |*manifest| manifest.deinit();
+        allocator.free(manifests);
+    }
     var entries: std.ArrayList(Entry) = .empty;
     for (numbers, manifests) |number, *slot| {
-        slot.* = null;
         var entry: Entry = .{
             .number = number,
             .current = active_number == number,
@@ -130,21 +143,24 @@ pub fn readIn(allocator: std.mem.Allocator, store_root: []const u8, dir: std.Io.
             .changes = &.{},
             .problem = null,
         };
-        if (profile_layout.readGenerationManifest(a, store_root, dir, number)) |manifest| {
+        if (profile_layout.readGenerationManifest(ctx, store_root, dir, profile_dir, number)) |manifest| {
             slot.* = manifest;
             entry.created_at = manifest.created_at;
             entry.packages = manifest.packages.items.len;
-        } else |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            // Removed since it was listed, such as by `mere store clean`,
-            // or still there without a manifest.
-            error.GenerationNotFound => if (generationGone(dir, number)) continue else {
-                entry.problem = "it has no manifest";
-            },
-            error.PermissionDenied => entry.problem = "its manifest could not be read: permission denied",
-            error.UnsafeManifest => entry.problem = "its manifest is not a regular file of a safe size",
-            error.InvalidManifest, error.ParseError => entry.problem = "its manifest is not valid",
-            else => entry.problem = "its manifest could not be read",
+        } else |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            defer ctx.diagnostic_context = prior_record;
+            switch (err) {
+                // Removed since it was listed, such as by `mere store clean`,
+                // or still there without a manifest.
+                error.GenerationNotFound => if (generationGone(dir, number)) continue else {
+                    entry.problem = "it has no manifest";
+                },
+                error.PermissionDenied => entry.problem = "its manifest could not be read: permission denied",
+                error.UnsafeManifest => entry.problem = "its manifest is not a regular file of a safe size",
+                error.InvalidManifest, error.ParseError => entry.problem = "its manifest is not valid",
+                else => entry.problem = try a.print("its manifest could not be read: {s}", .{ctx.reasonFor(err)}),
+            }
         }
         try entries.append(a, entry);
     }
@@ -199,12 +215,12 @@ fn sortedByName(a: std.mem.Allocator, packages: []const generation.PackageEntry)
     return sorted;
 }
 
-fn versionOf(package: *const generation.PackageEntry) Version {
-    return .{ .version = package.version, .release = package.release };
+fn versionOf(a: std.mem.Allocator, package: *const generation.PackageEntry) error{OutOfMemory}!Version {
+    return .{ .version = try a.dupe(u8, package.version), .release = package.release };
 }
 
-/// How `next` differs from `base`, by package name. The changes refer to
-/// the packages' strings, so they live as long as the manifests.
+/// How `next` differs from `base`, by package name. The changes and their
+/// text are allocated from the arena `a`, so they outlive the manifests.
 pub fn diff(a: std.mem.Allocator, base: []const generation.PackageEntry, next: []const generation.PackageEntry) error{OutOfMemory}![]const Change {
     const old = try sortedByName(a, base);
     const new = try sortedByName(a, next);
@@ -220,11 +236,11 @@ pub fn diff(a: std.mem.Allocator, base: []const generation.PackageEntry, next: [
             std.mem.order(u8, old[i].name, new[j].name);
         switch (order) {
             .lt => {
-                try changes.append(a, .{ .package = old[i].name, .kind = .removed, .from = versionOf(old[i]), .to = null });
+                try changes.append(a, .{ .package = try a.dupe(u8, old[i].name), .kind = .removed, .from = try versionOf(a, old[i]), .to = null });
                 i += 1;
             },
             .gt => {
-                try changes.append(a, .{ .package = new[j].name, .kind = .added, .from = null, .to = versionOf(new[j]) });
+                try changes.append(a, .{ .package = try a.dupe(u8, new[j].name), .kind = .added, .from = null, .to = try versionOf(a, new[j]) });
                 j += 1;
             },
             .eq => {
@@ -236,7 +252,7 @@ pub fn diff(a: std.mem.Allocator, base: []const generation.PackageEntry, next: [
                     .rebuilt
                 else
                     null;
-                if (kind) |k| try changes.append(a, .{ .package = now.name, .kind = k, .from = versionOf(was), .to = versionOf(now) });
+                if (kind) |k| try changes.append(a, .{ .package = try a.dupe(u8, now.name), .kind = k, .from = try versionOf(a, was), .to = try versionOf(a, now) });
                 i += 1;
                 j += 1;
             },

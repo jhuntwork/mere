@@ -14,7 +14,7 @@ pub const GCRootsError = Std.OutOfMemory || Std.FileSystem || Std.PermissionDeni
 fn mapGCRootFsError(err: anyerror) GCRootsError {
     return switch (err) {
         error.OutOfMemory => GCRootsError.OutOfMemory,
-        error.AccessDenied => GCRootsError.PermissionDenied,
+        error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => GCRootsError.PermissionDenied,
         error.NameTooLong, error.BadPathName, error.InvalidUtf8 => GCRootsError.InvalidInput,
         else => GCRootsError.FileSystem,
     };
@@ -29,12 +29,12 @@ fn mapGenerationError(err: generation.GenerationError) GCRootsError {
     };
 }
 
-fn mapStoreLockError(err: anyerror) GCRootsError {
-    return switch (err) {
-        error.OutOfMemory => GCRootsError.OutOfMemory,
-        error.PermissionDenied => GCRootsError.PermissionDenied,
-        else => GCRootsError.FileSystem,
-    };
+/// The GCRootsError for a failed file operation on `subject`, recording what
+/// was being done and why it failed.
+fn fsFailure(ctx: *mere.Context, err: anyerror, subject: []const u8, comptime doing: []const u8) GCRootsError {
+    const failure = mapGCRootFsError(err);
+    if (failure == GCRootsError.OutOfMemory) return failure;
+    return ctx.failFmt(failure, subject, "failed to " ++ doing ++ " ({s})", .{@errorName(err)});
 }
 
 pub const DEFAULT_RETENTION_COUNT: u32 = 2;
@@ -44,10 +44,11 @@ pub const KEEP_NOTE = ".keep.note";
 
 /// Check if a generation has an explicit keep marker.
 pub fn isExplicitlyKept(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     profile_dir: []const u8,
     gen_num: u32,
 ) GCRootsError!bool {
+    const allocator = ctx.allocator;
     const gen_path = generation.getGenerationPath(allocator, profile_dir, gen_num) catch {
         return GCRootsError.OutOfMemory;
     };
@@ -61,7 +62,7 @@ pub fn isExplicitlyKept(
     std.Io.Dir.accessAbsolute(path_mod.currentIo(), keep_path, .{}) catch |err| {
         return switch (err) {
             error.FileNotFound => false,
-            else => mapGCRootFsError(err),
+            else => fsFailure(ctx, err, keep_path, "look for a keep marker"),
         };
     };
     return true;
@@ -76,7 +77,7 @@ pub fn keepGeneration(
     gen_num: u32,
     note: ?[]const u8,
 ) GCRootsError!void {
-    ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
+    try ctx.acquireStoreLockForMutation();
     defer ctx.releaseStoreLock();
     return keepGenerationLocked(ctx, profile_dir, gen_num, note);
 }
@@ -95,8 +96,8 @@ fn keepGenerationLocked(
 
     std.Io.Dir.accessAbsolute(path_mod.currentIo(), gen_path, .{}) catch |err| {
         return switch (err) {
-            error.FileNotFound => GCRootsError.GenerationNotFound,
-            else => mapGCRootFsError(err),
+            error.FileNotFound => ctx.fail(GCRootsError.GenerationNotFound, gen_path, "the generation does not exist"),
+            else => fsFailure(ctx, err, gen_path, "open the generation"),
         };
     };
 
@@ -105,9 +106,7 @@ fn keepGenerationLocked(
     };
     defer allocator.free(keep_path);
 
-    var file = std.Io.Dir.createFileAbsolute(path_mod.currentIo(), keep_path, .{}) catch |err| {
-        return mapGCRootFsError(err);
-    };
+    var file = std.Io.Dir.createFileAbsolute(path_mod.currentIo(), keep_path, .{}) catch |err| return fsFailure(ctx, err, keep_path, "create the keep marker");
     file.close(path_mod.currentIo());
 
     if (note) |n| {
@@ -133,7 +132,7 @@ pub fn unkeepGeneration(
     profile_dir: []const u8,
     gen_num: u32,
 ) GCRootsError!void {
-    ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
+    try ctx.acquireStoreLockForMutation();
     defer ctx.releaseStoreLock();
     return unkeepGenerationLocked(ctx, profile_dir, gen_num);
 }
@@ -164,7 +163,7 @@ fn unkeepGenerationLocked(
     std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), keep_path) catch |err| {
         switch (err) {
             error.FileNotFound => {},
-            else => return mapGCRootFsError(err),
+            else => return fsFailure(ctx, err, keep_path, "remove the keep marker"),
         }
     };
 
@@ -218,7 +217,7 @@ pub fn getKeptGenerations(
     }
 
     for (all_gens[0..start_idx]) |gen| {
-        if (try isExplicitlyKept(allocator, profile_dir, gen)) {
+        if (try isExplicitlyKept(ctx, profile_dir, gen)) {
             kept.append(allocator, gen) catch {
                 return GCRootsError.OutOfMemory;
             };
@@ -239,7 +238,7 @@ pub fn updateRoots(
     profile_dir: []const u8,
     retention_count: u32,
 ) GCRootsError!void {
-    ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
+    try ctx.acquireStoreLockForMutation();
     defer ctx.releaseStoreLock();
     return updateRootsLocked(ctx, store_root, gc_roots_dir, profile_dir, retention_count);
 }
@@ -266,7 +265,7 @@ fn updateRootsLocked(
     }
 
     try ensureRequiredRoots(ctx, profile_gc_dir, profile_dir, state.kept_gens);
-    try pruneObsoleteRoots(allocator, profile_gc_dir, state.all_gens, state.kept_gens);
+    try pruneObsoleteRoots(ctx, profile_gc_dir, state.all_gens, state.kept_gens);
 }
 
 /// Ensure all required roots for a profile exist. The public operation
@@ -278,7 +277,7 @@ pub fn ensureRequiredRootsForProfile(
     profile_dir: []const u8,
     retention_count: u32,
 ) GCRootsError!void {
-    ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
+    try ctx.acquireStoreLockForMutation();
     defer ctx.releaseStoreLock();
     return ensureRequiredRootsForProfileLocked(ctx, store_root, gc_roots_dir, profile_dir, retention_count);
 }
@@ -315,7 +314,7 @@ pub fn pruneObsoleteRootsForProfile(
     profile_dir: []const u8,
     retention_count: u32,
 ) GCRootsError!void {
-    ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
+    try ctx.acquireStoreLockForMutation();
     defer ctx.releaseStoreLock();
     return pruneObsoleteRootsForProfileLocked(ctx, store_root, gc_roots_dir, profile_dir, retention_count);
 }
@@ -340,7 +339,7 @@ fn pruneObsoleteRootsForProfileLocked(
         allocator.free(state.all_gens);
     }
 
-    try pruneObsoleteRoots(allocator, profile_gc_dir, state.all_gens, state.kept_gens);
+    try pruneObsoleteRoots(ctx, profile_gc_dir, state.all_gens, state.kept_gens);
 }
 
 const RootUpdateState = struct {
@@ -356,7 +355,7 @@ fn buildRootUpdateState(
     retention_count: u32,
 ) GCRootsError!RootUpdateState {
     const allocator = ctx.allocator;
-    var profile_gc_dir_handle = path_mod.makePathAndOpenDir(profile_gc_dir) catch |err| return mapGCRootFsError(err);
+    var profile_gc_dir_handle = path_mod.makePathAndOpenDir(profile_gc_dir) catch |err| return fsFailure(ctx, err, profile_gc_dir, "create the GC root directory");
     profile_gc_dir_handle.close(path_mod.currentIo());
 
     const kept_gens = try getKeptGenerations(ctx, store_root, profile_dir, retention_count);
@@ -390,7 +389,7 @@ fn ensureRequiredRoots(
 }
 
 fn pruneObsoleteRoots(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     profile_gc_dir: []const u8,
     all_gens: []const u32,
     kept_gens: []const u32,
@@ -404,7 +403,7 @@ fn pruneObsoleteRoots(
             }
         }
         if (!is_kept) {
-            try removeGenerationRoot(allocator, profile_gc_dir, gen);
+            try removeGenerationRoot(ctx, profile_gc_dir, gen);
         }
     }
 }
@@ -432,7 +431,7 @@ pub fn ensureCurrentRootForProfile(
     gc_roots_dir: []const u8,
     profile_dir: []const u8,
 ) GCRootsError!void {
-    ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
+    try ctx.acquireStoreLockForMutation();
     defer ctx.releaseStoreLock();
     return ensureCurrentRootForProfileLocked(ctx, gc_roots_dir, profile_dir);
 }
@@ -448,7 +447,7 @@ fn ensureCurrentRootForProfileLocked(
     };
     defer allocator.free(profile_gc_dir);
 
-    var profile_gc_dir_handle = path_mod.makePathAndOpenDir(profile_gc_dir) catch |err| return mapGCRootFsError(err);
+    var profile_gc_dir_handle = path_mod.makePathAndOpenDir(profile_gc_dir) catch |err| return fsFailure(ctx, err, profile_gc_dir, "create the GC root directory");
     profile_gc_dir_handle.close(path_mod.currentIo());
     try updateCurrentRoot(ctx, profile_gc_dir, profile_dir);
 }
@@ -471,9 +470,9 @@ fn updateCurrentRoot(
     };
     defer allocator.free(target);
 
-    var parent = publish.openParent(root_path) catch |err| return mapGCRootFsError(err);
+    var parent = publish.openParent(root_path) catch |err| return fsFailure(ctx, err, root_path, "open the directory of the GC root");
     defer parent.close();
-    publish.replaceSymlink(ctx, parent.dir, target, parent.name, .{}) catch |err| return mapGCRootFsError(err);
+    publish.replaceSymlink(ctx, parent.dir, target, parent.name, .{}) catch |err| return fsFailure(ctx, err, root_path, "write the GC root");
 }
 
 /// Ensure a generation has a root symlink.
@@ -491,7 +490,7 @@ fn ensureGenerationRoot(
     };
     defer allocator.free(kept_dir);
 
-    var kept_dir_handle = path_mod.makePathAndOpenDir(kept_dir) catch |err| return mapGCRootFsError(err);
+    var kept_dir_handle = path_mod.makePathAndOpenDir(kept_dir) catch |err| return fsFailure(ctx, err, kept_dir, "create the GC root directory");
     defer kept_dir_handle.close(path_mod.currentIo());
 
     const root_name = generation.formatGenerationName(allocator, gen_num) catch {
@@ -505,7 +504,7 @@ fn ensureGenerationRoot(
     defer allocator.free(target);
 
     // Replace even an already-correct link so a retry also persists it.
-    publish.replaceSymlink(ctx, kept_dir_handle, target, root_name, .{}) catch |err| return mapGCRootFsError(err);
+    publish.replaceSymlink(ctx, kept_dir_handle, target, root_name, .{}) catch |err| return fsFailure(ctx, err, target, "write the GC root of the generation");
 }
 
 test "gcroots publication failures retain visible links and retries sync correct targets" {
@@ -575,10 +574,11 @@ test "gcroots publication failures retain visible links and retries sync correct
 /// Remove a generation root symlink (if it exists).
 /// Removes symlink at <profile_gc_dir>/kept/gen-N
 fn removeGenerationRoot(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     profile_gc_dir: []const u8,
     gen_num: u32,
 ) GCRootsError!void {
+    const allocator = ctx.allocator;
     const kept_dir = std.fs.path.join(allocator, &.{ profile_gc_dir, "kept" }) catch {
         return GCRootsError.OutOfMemory;
     };
@@ -597,7 +597,7 @@ fn removeGenerationRoot(
     std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), root_path) catch |err| {
         switch (err) {
             error.FileNotFound => {}, // OK
-            else => return mapGCRootFsError(err),
+            else => return fsFailure(ctx, err, root_path, "remove the GC root"),
         }
     };
 }
@@ -613,7 +613,7 @@ pub fn deleteGeneration(
     profile_dir: []const u8,
     gen_num: u32,
 ) GCRootsError!void {
-    ctx.acquireStoreLockForMutation() catch |err| return mapStoreLockError(err);
+    try ctx.acquireStoreLockForMutation();
     defer ctx.releaseStoreLock();
     return deleteGenerationLocked(ctx, gc_roots_dir, profile_dir, gen_num);
 }
@@ -633,7 +633,7 @@ fn deleteGenerationLocked(
     };
 
     if (current != null and current.? == gen_num) {
-        return GCRootsError.CannotDeleteActive;
+        return ctx.failFmt(GCRootsError.CannotDeleteActive, profile_dir, "gen-{d} is the profile's current generation", .{gen_num});
     }
 
     // Extract profile name and build profile_gc_dir
@@ -644,7 +644,7 @@ fn deleteGenerationLocked(
     defer ctx.allocator.free(profile_gc_dir);
 
     // Remove the root symlink first
-    try removeGenerationRoot(ctx.allocator, profile_gc_dir, gen_num);
+    try removeGenerationRoot(ctx, profile_gc_dir, gen_num);
 
     // Remove the generation directory
     const gen_path = generation.getGenerationPath(ctx.allocator, profile_dir, gen_num) catch {
@@ -652,16 +652,15 @@ fn deleteGenerationLocked(
     };
     defer ctx.allocator.free(gen_path);
 
-    std.Io.Dir.cwd().deleteTree(path_mod.currentIo(), gen_path) catch |err| {
-        return mapGCRootFsError(err);
-    };
+    std.Io.Dir.cwd().deleteTree(path_mod.currentIo(), gen_path) catch |err| return fsFailure(ctx, err, gen_path, "delete the generation");
 }
 
 /// List all generation roots (symlinks named gen-N in profile_gc_dir/kept/).
 pub fn listGenerationRoots(
-    allocator: std.mem.Allocator,
+    ctx: *mere.Context,
     profile_gc_dir: []const u8,
 ) GCRootsError![]u32 {
+    const allocator = ctx.allocator;
     const kept_dir = std.fs.path.join(allocator, &.{ profile_gc_dir, "kept" }) catch {
         return GCRootsError.OutOfMemory;
     };
@@ -670,7 +669,7 @@ pub fn listGenerationRoots(
     var dir = std.Io.Dir.openDirAbsolute(path_mod.currentIo(), kept_dir, .{ .iterate = true }) catch |err| {
         return switch (err) {
             error.FileNotFound => allocator.alloc(u32, 0) catch return GCRootsError.OutOfMemory,
-            else => mapGCRootFsError(err),
+            else => fsFailure(ctx, err, kept_dir, "open the GC roots"),
         };
     };
     defer dir.close(path_mod.currentIo());
@@ -680,9 +679,7 @@ pub fn listGenerationRoots(
 
     var iter = dir.iterate();
     while (true) {
-        const entry = iter.next(path_mod.currentIo()) catch |err| {
-            return mapGCRootFsError(err);
-        };
+        const entry = iter.next(path_mod.currentIo()) catch |err| return fsFailure(ctx, err, kept_dir, "list the GC roots");
         if (entry == null) break;
         const e = entry.?;
 
@@ -706,6 +703,8 @@ pub fn listGenerationRoots(
 
 test "gcroots mapGCRootFsError preserves actionable classes" {
     try std.testing.expectEqual(GCRootsError.PermissionDenied, mapGCRootFsError(error.AccessDenied));
+    try std.testing.expectEqual(GCRootsError.PermissionDenied, mapGCRootFsError(error.PermissionDenied));
+    try std.testing.expectEqual(GCRootsError.PermissionDenied, mapGCRootFsError(error.ReadOnlyFileSystem));
     try std.testing.expectEqual(GCRootsError.OutOfMemory, mapGCRootFsError(error.OutOfMemory));
     try std.testing.expectEqual(GCRootsError.InvalidInput, mapGCRootFsError(error.BadPathName));
     try std.testing.expectEqual(GCRootsError.FileSystem, mapGCRootFsError(error.InputOutput));
@@ -755,7 +754,7 @@ test "isExplicitlyKept returns false when no marker" {
     defer manifest.deinit();
     try generation.writeManifest(&test_env.ctx, gen_path, &manifest);
 
-    const kept = try isExplicitlyKept(allocator, profile_dir, 1);
+    const kept = try isExplicitlyKept(&test_env.ctx, profile_dir, 1);
     try std.testing.expect(!kept);
 }
 
@@ -782,7 +781,7 @@ test "keepGeneration creates marker" {
     try keepGeneration(&test_env.ctx, profile_dir, 1, "Important release");
 
     // Verify marker exists
-    try std.testing.expect(try isExplicitlyKept(allocator, profile_dir, 1));
+    try std.testing.expect(try isExplicitlyKept(&test_env.ctx, profile_dir, 1));
 
     // Verify note exists
     const note_path = try std.fs.path.join(allocator, &.{ gen_path, KEEP_NOTE });
@@ -812,10 +811,10 @@ test "unkeepGeneration removes marker" {
     gen_dir.close(path_mod.currentIo());
 
     try keepGeneration(&test_env.ctx, profile_dir, 1, null);
-    try std.testing.expect(try isExplicitlyKept(allocator, profile_dir, 1));
+    try std.testing.expect(try isExplicitlyKept(&test_env.ctx, profile_dir, 1));
 
     try unkeepGeneration(&test_env.ctx, profile_dir, 1);
-    try std.testing.expect(!try isExplicitlyKept(allocator, profile_dir, 1));
+    try std.testing.expect(!try isExplicitlyKept(&test_env.ctx, profile_dir, 1));
 }
 
 // Spec #12: Retention policy - last K generations kept
@@ -933,7 +932,7 @@ test "updateRoots creates correct symlinks" {
     const profile_gc_dir = try std.fs.path.join(allocator, &.{ gc_roots_dir, "profiles", "system" });
     defer allocator.free(profile_gc_dir);
 
-    const roots = try listGenerationRoots(allocator, profile_gc_dir);
+    const roots = try listGenerationRoots(&test_env.ctx, profile_gc_dir);
     defer allocator.free(roots);
 
     // Should have gen-2 and gen-3 (last 2)
@@ -1041,6 +1040,41 @@ test "deleteGeneration fails for active generation" {
     try std.testing.expectError(GCRootsError.CannotDeleteActive, result);
 }
 
+test "failures to change keep markers and roots say which file and why" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    const th = @import("test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    const io = path_mod.currentIo();
+    const profile_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "system" });
+    defer ctx.allocator.free(profile_dir);
+    const gc_roots_dir = try std.fs.path.join(ctx.allocator, &.{ test_env.path, "gc-roots" });
+    defer ctx.allocator.free(gc_roots_dir);
+    try test_env.tmp.dir.createDirPath(io, "system/gen-1");
+    try test_env.tmp.dir.createDirPath(io, "gc-roots");
+
+    try std.testing.expectError(GCRootsError.GenerationNotFound, keepGeneration(ctx, profile_dir, 7, null));
+    try errors.expectExplained(ctx, GCRootsError.GenerationNotFound, .{ .subject = "system/gen-7" });
+
+    var gen_dir = try test_env.tmp.dir.openDir(io, "system/gen-1", .{ .iterate = true });
+    defer gen_dir.close(io);
+    try gen_dir.setPermissions(io, .fromMode(0o555));
+    defer gen_dir.setPermissions(io, .fromMode(0o755)) catch {};
+    try std.testing.expectError(GCRootsError.PermissionDenied, keepGeneration(ctx, profile_dir, 1, null));
+    try errors.expectExplained(ctx, GCRootsError.PermissionDenied, .{ .subject = "system/gen-1/" ++ KEEP_MARKER, .details = "AccessDenied" });
+
+    var roots = try test_env.tmp.dir.openDir(io, "gc-roots", .{ .iterate = true });
+    defer roots.close(io);
+    try roots.setPermissions(io, .fromMode(0o555));
+    defer roots.setPermissions(io, .fromMode(0o755)) catch {};
+    try std.testing.expectError(GCRootsError.PermissionDenied, ensureCurrentRootForProfile(ctx, gc_roots_dir, profile_dir));
+    try errors.expectExplained(ctx, GCRootsError.PermissionDenied, .{ .subject = "gc-roots/profiles/system", .details = "AccessDenied" });
+}
+
 test "unkeepGeneration removes the note too, or fails and leaves the marker" {
     const th = @import("test_helpers.zig");
     var test_env = try th.createTestEnv();
@@ -1067,7 +1101,7 @@ test "unkeepGeneration removes the note too, or fails and leaves the marker" {
             break;
         } else |err| {
             try std.testing.expectEqual(GCRootsError.OutOfMemory, err);
-            try std.testing.expect(try isExplicitlyKept(allocator, profile_dir, 1));
+            try std.testing.expect(try isExplicitlyKept(&test_env.ctx, profile_dir, 1));
         }
     }
 }

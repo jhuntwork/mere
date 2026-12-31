@@ -138,21 +138,15 @@ fn readNamedStates(ctx: *mere.Context, store_root: []const u8, profile_dir: []co
     const io = path.currentIo();
     var dir = profile_layout.openProfile(profile_dir) catch |err| return switch (err) {
         error.FileNotFound => ctx.fail(error.ProfileNotFound, profile_dir, null),
-        error.AccessDenied, error.PermissionDenied => ctx.fail(error.PermissionDenied, profile_dir, "failed to open profile directory"),
-        else => ctx.failFmt(error.FileSystem, profile_dir, "failed to open profile directory: {s}", .{@errorName(err)}),
+        else => profile_layout.openFailure(ctx, err, profile_dir),
     };
     defer dir.close(io);
-    const first = try readStatesIn(ctx, store_root, dir, profile_dir);
+    const first = try profile_layout.generationStates(ctx, store_root, dir, profile_dir);
     if (ctx.store_lock_depth > 0 or hasActive(first)) return first;
     ctx.acquireStoreLock() catch return first;
     defer ctx.releaseStoreLock();
     ctx.allocator.free(first);
-    return readStatesIn(ctx, store_root, dir, profile_dir);
-}
-
-fn readStatesIn(ctx: *mere.Context, store_root: []const u8, dir: std.Io.Dir, profile_dir: []const u8) ![]profile_layout.GenerationState {
-    return profile_layout.generationStates(ctx.allocator, store_root, dir) catch |err|
-        ctx.fail(err, profile_dir, "failed to read the profile's generations");
+    return profile_layout.generationStates(ctx, store_root, dir, profile_dir);
 }
 
 /// Whether a listing has an active generation, or has none to have one.
@@ -370,17 +364,15 @@ pub fn handleList(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!t
     };
     defer ctx.allocator.free(profile_gc_dir);
 
-    const rooted_gens = gcroots.listGenerationRoots(ctx.allocator, profile_gc_dir) catch |err| {
-        ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(profile_gc_dir));
+    const rooted_gens = gcroots.listGenerationRoots(ctx, profile_gc_dir) catch |err| {
         return try command.errorResult(ctx, err, "failed to list generation roots");
     };
     defer ctx.allocator.free(rooted_gens);
 
     const summaries = try ctx.allocator.alloc(payload.GenerationSummary, all_gens.len);
     for (all_gens, summaries) |gen, *summary| {
-        const is_kept = gcroots.isExplicitlyKept(ctx.allocator, profile_dir, gen) catch |err| {
+        const is_kept = gcroots.isExplicitlyKept(ctx, profile_dir, gen) catch |err| {
             ctx.allocator.free(summaries);
-            ctx.withDiagnosticContext(mere.errors.DiagnosticContext.init().withSubject(profile_dir));
             return try command.errorResult(ctx, err, "failed to inspect generation keep state");
         };
         summary.* = .{

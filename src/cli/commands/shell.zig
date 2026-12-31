@@ -368,8 +368,10 @@ pub fn resolveProfileRoot(ctx: *mere.Context, profile_name: []const u8) ![]const
     // The shell enters `current`; a change an older release made beside
     // it is not part of it until adopted (§15.3.1). Only a warning
     // depends on it, so a failure to check does not stop the shell.
-    const awaiting = mere.profile_layout.awaitingAdoption(profile_dir) catch |err| blk: {
-        ctx.debug("ignored {s} while checking for a change awaiting adoption", .{@errorName(err)});
+    const prior_record = ctx.diagnostic_context;
+    const awaiting = mere.profile_layout.awaitingAdoption(ctx, profile_dir) catch |err| blk: {
+        ctx.debug("cannot check for a change awaiting adoption: {s}", .{ctx.reasonFor(err)});
+        ctx.diagnostic_context = prior_record;
         break :blk false;
     };
     if (awaiting) profile_cmd.warnAwaitingAdoption(ctx, profile_name);

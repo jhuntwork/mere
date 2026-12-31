@@ -1090,13 +1090,10 @@ fn createGenerationWithRealizerRunner(
     defer ctx.allocator.free(sorted_packages);
 
     const started_at = std.Io.Clock.Timestamp.now(path.currentIo(), .awake).raw.toNanoseconds();
-    const gen_num = generation.getNextGenerationNumber(profile_dir) catch |err| {
-        return ctx.fail(switch (err) {
-            generation.GenerationError.ProfilesNotFound => ProfileError.FileSystem,
-            generation.GenerationError.PermissionDenied => ProfileError.PermissionDenied,
-            generation.GenerationError.OutOfMemory => ProfileError.OutOfMemory,
-            else => ProfileError.FileSystem,
-        }, profile_dir, "failed to scan profile directory for generations");
+    const gen_num = generation.getNextGenerationNumber(ctx, profile_dir) catch |err| return switch (err) {
+        error.OutOfMemory => ProfileError.OutOfMemory,
+        error.PermissionDenied => ProfileError.PermissionDenied,
+        else => ctx.remap(err, ProfileError.FileSystem),
     };
 
     const gen_path = generation.getGenerationPath(ctx.allocator, profile_dir, gen_num) catch {
