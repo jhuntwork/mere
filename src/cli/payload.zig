@@ -1059,7 +1059,7 @@ fn renderHistory(ctx: *mere.Context, phase: ?ui.Phase, history: *const mere.hist
     for (history.entries) |entry| {
         line.clearRetainingCapacity();
         writeHistoryEntry(&line.writer, entry, previous) catch {
-            emit.logFmtSeverity(ctx, phase, .warn, "cannot format a result line (OutOfMemory)", .{});
+            emit.resultLost(ctx, phase);
             return;
         };
         emit.resultLine(ctx, phase, line.written());
@@ -1160,8 +1160,8 @@ fn renderRollback(ctx: *mere.Context, phase: ?ui.Phase, plan: *const mere.rollba
     defer line.deinit();
     for (changes) |change| {
         line.clearRetainingCapacity();
-        line.writer.writeAll("  ") catch return emitFormatFailure(ctx, phase);
-        writeHistoryChange(&line.writer, change) catch return emitFormatFailure(ctx, phase);
+        line.writer.writeAll("  ") catch return emit.resultLost(ctx, phase);
+        writeHistoryChange(&line.writer, change) catch return emit.resultLost(ctx, phase);
         emit.resultLine(ctx, phase, line.written());
     }
     renderRollbackSystem(ctx, phase, plan);
@@ -1175,10 +1175,6 @@ fn renderRollbackSystem(ctx: *mere.Context, phase: ?ui.Phase, plan: *const mere.
         system.etc_differing,
         system.boot_artifacts_staged,
     });
-}
-
-fn emitFormatFailure(ctx: *mere.Context, phase: ?ui.Phase) void {
-    emit.logFmtSeverity(ctx, phase, .warn, "cannot format a result line (OutOfMemory)", .{});
 }
 
 fn writeHistoryChange(w: *std.Io.Writer, change: mere.history.Change) std.Io.Writer.Error!void {
@@ -1347,7 +1343,7 @@ fn renderInfo(ctx: *mere.Context, phase: ?ui.Phase, info: *const mere.package_in
     var line: std.Io.Writer.Allocating = .init(ctx.allocator);
     defer line.deinit();
     writeInfoLines(ctx, phase, &line, info) catch {
-        emit.logFmtSeverity(ctx, phase, .warn, "cannot format a result line (OutOfMemory)", .{});
+        emit.resultLost(ctx, phase);
     };
 }
 
@@ -1422,7 +1418,7 @@ fn renderWhy(ctx: *mere.Context, phase: ?ui.Phase, why: *const Why) void {
     for (why.chains) |chain| {
         line.clearRetainingCapacity();
         writeChain(&line.writer, chain) catch {
-            emit.logFmtSeverity(ctx, phase, .warn, "cannot format a result line (OutOfMemory)", .{});
+            emit.resultLost(ctx, phase);
             return;
         };
         emit.resultLine(ctx, phase, line.written());

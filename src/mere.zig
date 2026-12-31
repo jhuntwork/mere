@@ -366,19 +366,19 @@ pub const Context = struct {
     }
 
     /// Format and log an info message
-    /// Note: This method swallows memory allocation errors, it will not log anything if allocation fails
+    /// Without memory to format it, the message is logged as `fmt` stands
     pub fn info(self: *Context, comptime fmt: []const u8, args: anytype) void {
         ui.emit.logFmtSeverity(self, null, .info, fmt, args);
     }
 
     /// Format and log an error message
-    /// Note: This method swallows memory allocation errors, it will not log anything if allocation fails
+    /// Without memory to format it, the message is logged as `fmt` stands
     pub fn err(self: *Context, comptime fmt: []const u8, args: anytype) void {
         emitLabeledLog(self, .err, "error", .warn, fmt, args);
     }
 
     /// Format and log a debug message
-    /// Note: This method swallows memory allocation errors, it will not log anything if allocation fails
+    /// Without memory to format it, the message is logged as `fmt` stands
     pub fn debug(self: *Context, comptime fmt: []const u8, args: anytype) void {
         if (!self.verbose) return;
         emitLabeledLog(self, .info, "debug", .detail, fmt, args);
@@ -413,52 +413,43 @@ pub const Context = struct {
         comptime fmt: []const u8,
         args: anytype,
     ) void {
-        const msg = self.allocator.print(fmt, args) catch return;
-        defer self.allocator.free(msg);
+        const msg: ui.emit.Message = .init(self, fmt, args);
+        defer msg.deinit(self);
         const segments = [_]ui.Segment{
             .{ .text = label, .kind = label_kind },
             .{ .text = ": ", .kind = .normal },
-            .{ .text = msg, .kind = .normal },
+            .{ .text = msg.text, .kind = .normal },
         };
         ui.emit.logSegmentsSeverity(self, null, severity, &segments);
     }
 
     /// Set diagnostic context with arena-allocated strings.
     /// Use this when the source strings may be freed before CLI reads the context.
-    /// Silently fails on allocation error (diagnostic context is best-effort).
+    /// A string there is no memory for is left out, and the rest is kept.
     pub fn setDiagnosticContext(self: *Context, subject: []const u8, details: ?[]const u8) void {
-        // A record that fails to allocate must not leave an older one behind.
-        self.diagnostic_context = null;
-        const arena_alloc = self.getDiagArena();
-
-        const subject_owned = arena_alloc.dupe(u8, subject) catch return;
-
-        var diag_ctx = DiagnosticContext.init().withSubject(subject_owned);
-
-        if (details) |det| {
-            const details_owned = arena_alloc.dupe(u8, det) catch return;
-            diag_ctx = diag_ctx.withDetails(details_owned);
-        }
-
-        self.diagnostic_context = diag_ctx;
+        self.diagnostic_context = .{
+            .subject = self.keepText(subject),
+            .details = if (details) |text| self.keepText(text) else null,
+        };
     }
 
     /// Set diagnostic context with formatted details allocated from the diagnostic arena.
-    /// Silently fails on allocation error (diagnostic context is best-effort).
+    /// A string there is no memory for is left out, and the rest is kept.
     pub fn setDiagnosticContextFmt(self: *Context, subject: []const u8, comptime fmt: []const u8, args: anytype) void {
-        // A record that fails to allocate must not leave an older one behind.
-        self.diagnostic_context = null;
-        const arena_alloc = self.getDiagArena();
-
-        const subject_owned = arena_alloc.dupe(u8, subject) catch return;
-        const details_owned = arena_alloc.print(fmt, args) catch {
-            self.diagnostic_context = DiagnosticContext.init().withSubject(subject_owned);
-            return;
+        self.diagnostic_context = .{
+            .subject = self.keepText(subject),
+            .details = self.getDiagArena().print(fmt, args) catch |failure| switch (failure) {
+                error.OutOfMemory => null,
+            },
         };
+    }
 
-        self.diagnostic_context = DiagnosticContext.init()
-            .withSubject(subject_owned)
-            .withDetails(details_owned);
+    /// `text` copied into the diagnostic arena, or null without memory for it.
+    /// The failure being recorded matters more than this part of it.
+    fn keepText(self: *Context, text: []const u8) ?[]const u8 {
+        return self.getDiagArena().dupe(u8, text) catch |failure| switch (failure) {
+            error.OutOfMemory => null,
+        };
     }
 
     /// Record what failed and return `error_value`. The record is bound to
@@ -511,10 +502,10 @@ pub const Context = struct {
         }
         const record = &self.diagnostic_context.?;
         if (record.frame_count < errors.DiagnosticContext.max_frames) {
-            if (self.getDiagArena().print(fmt, args)) |frame| {
-                record.frames[record.frame_count] = frame;
-                record.frame_count += 1;
-            } else |_| {}
+            record.frames[record.frame_count] = self.getDiagArena().print(fmt, args) catch |failed| switch (failed) {
+                error.OutOfMemory => return error_value,
+            };
+            record.frame_count += 1;
         }
         return error_value;
     }
@@ -564,7 +555,7 @@ pub const Context = struct {
         const record = if (self.diagnostic_context) |*d| d else return;
         record.err = failure;
         record.code = code;
-        if (hint) |text| record.hint = self.getDiagArena().dupe(u8, text) catch null;
+        if (hint) |text| record.hint = self.keepText(text);
     }
 
     /// Reset diagnostic context and free arena memory.
@@ -581,6 +572,11 @@ pub const Context = struct {
         self.custom_emitter = emitter;
     }
 
+    /// The emitter that events go to.
+    pub fn currentEmitter(self: *Context) *ui.Emitter {
+        return self.custom_emitter orelse &self.ui_emitter.emitter;
+    }
+
     /// Sends output that normally goes to stdout to stderr until called
     /// again with `false`, for work whose stdout belongs to something else.
     pub fn routeOutputToStderr(self: *Context, to_stderr: bool) void {
@@ -595,11 +591,7 @@ pub const Context = struct {
     }
 
     pub fn emit(self: *Context, event: ui.Event) void {
-        if (self.custom_emitter) |emitter| {
-            emitter.emit(event);
-        } else {
-            self.ui_emitter.emitter.emit(event);
-        }
+        self.currentEmitter().emit(event);
     }
 };
 
@@ -1470,4 +1462,48 @@ test "remapOrFail keeps the record bound to the error it replaces, and makes one
     record = ctx.diagnostic_context.?;
     try std.testing.expect(record.err.? == error.InvalidInput);
     try std.testing.expectEqualStrings("/repo", record.subject.?);
+}
+
+test "a failure recorded without memory for its text keeps its error, code and hint" {
+    // Whether some amount of memory held the subject but not the details.
+    var partial = false;
+    for (0..4) |fits| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var ctx = Context.init(failing.allocator(), "/test");
+        defer ctx.deinit();
+        failing.fail_index = failing.alloc_index + fits;
+        failing.resize_fail_index = failing.resize_index;
+        ctx.withDiagnosticContext(DiagnosticContext.init().withSubject("an older failure"));
+
+        const long = &@as([8000]u8, @splat('x'));
+        const failure = ctx.failWith(error.FileSystem, .{ .subject = long, .code = .store_locked, .hint = long }, "{s}", .{long});
+        try std.testing.expectEqual(error.FileSystem, failure);
+        const record = ctx.diagnostic_context orelse return error.TestExpectedRecord;
+        try std.testing.expectEqual(error.FileSystem, record.err.?);
+        try std.testing.expectEqual(errors.Code.store_locked, record.code.?);
+        if (record.subject) |subject| try std.testing.expectEqualStrings(long, subject);
+        if (fits == 0) try std.testing.expect(record.subject == null and record.details == null and record.hint == null);
+        if (record.subject != null and record.details == null) partial = true;
+    }
+    try std.testing.expect(partial);
+}
+
+test "a message there is no memory to format is still logged" {
+    const th = @import("test_helpers.zig");
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var ctx = Context.init(failing.allocator(), "/test");
+    defer ctx.deinit();
+    failing.fail_index = failing.alloc_index;
+    var probe: th.LogProbe = .{ .needle = "cannot read {s}" };
+    ctx.setEmitter(&probe.emitter);
+    ctx.err("cannot read {s}", .{"a"});
+    ctx.info("cannot read {s}", .{"a"});
+    ui.emit.logFmt(&ctx, null, "cannot read {s}", .{"a"});
+    try std.testing.expectEqual(@as(usize, 3), probe.seen);
+
+    // A line of the result is not worth showing without its values.
+    try std.testing.expect(!probe.emitter.result_lost);
+    ui.emit.resultFmt(&ctx, null, "cannot read {s}", .{"a"});
+    try std.testing.expect(probe.emitter.result_lost);
+    try std.testing.expectEqual(@as(usize, 3), probe.seen);
 }

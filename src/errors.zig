@@ -227,9 +227,9 @@ pub const Code = enum {
     /// `root_flag` is "--root <path> " for a non-default root, else "".
     pub fn hint(code: Code, buf: []u8, root_flag: []const u8) ?[]const u8 {
         return switch (code) {
-            .root_not_initialized => std.mem.print(buf, "mere {s}store init", .{root_flag}) catch null,
-            .profile_not_found => std.mem.print(buf, "mere {s}profile list", .{root_flag}) catch null,
-            .no_metadata => std.mem.print(buf, "mere {s}sync", .{root_flag}) catch null,
+            .root_not_initialized => withRoot(buf, root_flag, "store init"),
+            .profile_not_found => withRoot(buf, root_flag, "profile list"),
+            .no_metadata => withRoot(buf, root_flag, "sync"),
             .signing_key_missing => "mere dev key generate",
             .json_unsupported => "mere describe (a command with a \"result\" supports --json)",
             .network => "retry; check the network connection and any proxy settings",
@@ -237,6 +237,12 @@ pub const Code = enum {
             .namespaces_unavailable => "enable unprivileged user namespaces, or run as root",
             else => null,
         };
+    }
+
+    /// The mere command `args` on the root in `root_flag`, which is left for
+    /// the reader to fill in when it does not fit in `buf`.
+    fn withRoot(buf: []u8, root_flag: []const u8, comptime args: []const u8) []const u8 {
+        return std.mem.print(buf, "mere {s}" ++ args, .{root_flag}) catch "mere --root <PATH> " ++ args;
     }
 
     /// One line saying what a failure with this code means, for
@@ -479,17 +485,18 @@ pub const ErrorContext = struct {
     details: ?[]const u8,
 
     /// Format error context with the error message
-    /// Returns: "{error_message}: \"{subject}\"" or "{error_message}: \"{subject}\" - {details}"
-    pub fn formatWithMessage(self: ErrorContext, allocator: std.mem.Allocator, error_message: []const u8) ![]const u8 {
+    /// Returns: "{error_message}: \"{subject}\"" or "{error_message}: \"{subject}\" - {details}",
+    /// without the parts that are missing
+    pub fn formatWithMessage(self: ErrorContext, allocator: std.mem.Allocator, error_message: []const u8) error{OutOfMemory}![]const u8 {
         if (self.subject) |subj| {
             if (self.details) |det| {
                 return allocator.print("{s}: \"{s}\" - {s}", .{ error_message, subj, det });
             } else {
                 return allocator.print("{s}: \"{s}\"", .{ error_message, subj });
             }
-        } else {
-            return allocator.print("{s}", .{error_message});
         }
+        if (self.details) |det| return allocator.print("{s}: {s}", .{ error_message, det });
+        return allocator.dupe(u8, error_message);
     }
 };
 
@@ -714,6 +721,8 @@ test "Code.hint names the root only when one was given" {
     try std.testing.expectEqualStrings("mere store init", Code.root_not_initialized.hint(&buf, "").?);
     try std.testing.expectEqualStrings("mere --root /r store init", Code.root_not_initialized.hint(&buf, "--root /r ").?);
     try std.testing.expect(Code.failed.hint(&buf, "") == null);
+    // Without room for the root, the hint still says what to run.
+    try std.testing.expectEqualStrings("mere --root <PATH> sync", Code.no_metadata.hint(buf[0..8], "--root /r ").?);
 }
 
 test "DiagnosticContext creation and basic functionality" {
@@ -782,6 +791,12 @@ test "ErrorContext formatWithMessage method" {
     const formatted3 = try ctx3.formatWithMessage(testing.allocator, "operation failed");
     defer testing.allocator.free(formatted3);
     try testing.expectEqualStrings("operation failed", formatted3);
+
+    // The subject can be missing when there was no memory to keep it.
+    const only_details = ErrorContext{ .subject = null, .details = "disk full" };
+    const formatted4 = try only_details.formatWithMessage(testing.allocator, "operation failed");
+    defer testing.allocator.free(formatted4);
+    try testing.expectEqualStrings("operation failed: disk full", formatted4);
 }
 
 test "getUserFriendlyMessage returns user-readable messages" {

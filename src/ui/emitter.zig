@@ -5,6 +5,9 @@ pub const Emitter = struct {
     /// Optional: send output that normally goes to stdout to stderr instead,
     /// until called again with `false`. Emitters without a stdout ignore it.
     routeFn: ?*const fn (self: *Emitter, to_stderr: bool) anyerror!void = null,
+    /// Whether part of the command's result could not be made, as when memory
+    /// runs out. A failed write is not counted: the stream remembers it.
+    result_lost: bool = false,
 
     pub fn emit(self: *Emitter, event: events.Event) void {
         self.emitFn(self, event);
