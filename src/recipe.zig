@@ -366,6 +366,11 @@ fn parseKdlPackageNode(
 
     // Name is the first argument
     const name = node.getFirstArgString() orelse return RecipeError.MissingKey;
+    // Packages are staged and archived under their names.
+    if (name.len == 0) return ctx.fail(RecipeError.InvalidInput, "package node", "the package name is empty");
+    for (packages.items) |other| {
+        if (std.mem.eql(u8, other.name, name)) return ctx.failFmt(RecipeError.InvalidInput, "package node", "there is more than one package named '{s}'", .{name});
+    }
     artifact.name = try allocator.dupe(u8, name);
 
     // files are arguments in a 'files' child node
@@ -1812,4 +1817,25 @@ test "parse: a version or release that cannot be used is refused" {
         try errors.expectExplained(ctx, error.InvalidInput, .{ .subject = "recipe node", .details = case.details });
         ctx.resetDiagnostics();
     }
+}
+
+test "parse: a package name that is empty or used twice is refused" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const head = "recipe { name \"demo\"; version \"1.0\"; release 1; }\nbuild { script \"true\"; }\npackage \"demo\" { files \"usr/bin/*\"; }\n";
+    try std.testing.expectError(RecipeError.InvalidInput, parse(&env.ctx, head ++ "package \"demo-dev\" { files \"usr/include/*\"; }\npackage \"demo\" { files \"usr/share/*\"; }\n"));
+    try mere.errors.expectExplained(&env.ctx, RecipeError.InvalidInput, .{ .subject = "package node", .details = "'demo'" });
+
+    // An empty name would be replaced by the recipe's, which another package
+    // may have.
+    try std.testing.expectError(RecipeError.InvalidInput, parse(&env.ctx, head ++ "package \"\" { files \"usr/share/*\"; }\n"));
+    try mere.errors.expectExplained(&env.ctx, RecipeError.InvalidInput, .{ .subject = "package node", .details = "empty" });
+
+    var parsed = try parse(&env.ctx, head ++ "package \"demo-dev\" { files \"usr/include/*\"; }\n");
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed.packages.items.len);
 }
