@@ -264,13 +264,12 @@ fn verifyStore(
             continue;
         };
 
-        const format = manifest.detectFormat(ctx.allocator, entry_path) catch |err| {
-            return ctx.fail(switch (err) {
-                manifest.ManifestError.OutOfMemory => VerifyError.OutOfMemory,
-                manifest.ManifestError.PermissionDenied => VerifyError.PermissionDenied,
-                manifest.ManifestError.InvalidInput => VerifyError.InvalidInput,
-                else => VerifyError.FileSystem,
-            }, entry_path, "failed to detect package manifest format");
+        const format = manifest.detectFormat(ctx, entry_path) catch |err| {
+            const why = try issueMessage(ctx, err, prior_record, "failed to detect manifest format");
+            defer ctx.allocator.free(why);
+            result.store_issues += 1;
+            try addIssue(ctx, result, .store, entry_path, why);
+            continue;
         };
         const manifest_path = std.fs.path.join(ctx.allocator, &.{ entry_path, format.manifestFilename() }) catch {
             return ctx.fail(VerifyError.OutOfMemory, entry_path, "failed to construct manifest path");
@@ -576,7 +575,7 @@ fn verifyProfileManifestPackages(
         }
 
         if (full_hash) {
-            const format = manifest.detectFormat(ctx.allocator, pkg.store_path) catch |err| {
+            const format = manifest.detectFormat(ctx, pkg.store_path) catch |err| {
                 const why = try issueMessage(ctx, err, prior_record, "failed to detect manifest format");
                 defer ctx.allocator.free(why);
                 result.profile_issues += 1;
@@ -1155,13 +1154,20 @@ test "verify store says why a package cannot be checked" {
     const entry = "mere/store/" ++ comptime repeat("ab", 32) ++ "-broken-1.0.0";
     try test_env.tmp.dir.createDirPath(io, entry ++ "/" ++ manifest.MANIFEST_FILENAME);
     try test_env.tmp.dir.writeFile(io, .{ .sub_path = entry ++ "/" ++ manifest.MANIFEST_SIG_FILENAME, .data = "" });
+    // A manifest that cannot be looked for is one bad entry, not the end.
+    const loop = "mere/store/" ++ comptime repeat("cd", 32) ++ "-loop-1.0.0";
+    try test_env.tmp.dir.createDirPath(io, loop);
+    try test_env.tmp.dir.symLink(io, manifest.META_DIR, loop ++ "/" ++ manifest.META_DIR, .{});
     ctx.recordFailure(error.FileSystem, "earlier", null);
 
     var result = VerifyResult{};
     defer result.deinit(ctx.allocator);
     try verifyStore(ctx, false, &[_][]const u8{repeat("a", 64)}, &result);
-    try std.testing.expectEqual(@as(usize, 1), result.issues.items.len);
-    try std.testing.expect(std.mem.containsAtLeast(u8, result.issues.items[0].message, 1, "IsDir"));
+    try std.testing.expectEqual(@as(usize, 2), result.issues.items.len);
+    for (result.issues.items) |issue| {
+        const reason = if (std.mem.endsWith(u8, issue.path, "-loop-1.0.0")) "SymLinkLoop" else "IsDir";
+        try std.testing.expect(std.mem.containsAtLeast(u8, issue.message, 1, reason));
+    }
     try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "earlier" });
 }
 

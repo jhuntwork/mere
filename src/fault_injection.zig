@@ -39,6 +39,7 @@ pub const Checkpoint = enum {
     publish_symlink_before_rename,
     publish_symlink_after_rename,
     key_file_partly_written,
+    service_tree_before_restore,
 };
 
 pub const Action = enum {

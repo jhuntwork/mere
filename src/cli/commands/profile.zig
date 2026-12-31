@@ -440,8 +440,9 @@ pub fn handleCreate(ctx: *mere.Context, args: *const types.ParsedArgs) MereError
             .exit_code = 2,
             .message = try ctx.allocator.print("Profile '{s}' already exists", .{profile_name}),
         };
-    } else |_| {
-        // Profile doesn't exist, continue
+    } else |err| if (err != error.FileNotFound) {
+        ctx.setDiagnosticContext(profile_path, @errorName(err));
+        return try command.errorResult(ctx, err, "failed to check whether the profile exists");
     }
 
     const from_profile = args.getString("from");

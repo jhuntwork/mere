@@ -72,15 +72,16 @@ fn resolveRepoSource(ctx: *Context, repo_name_or_path: []const u8) !RepoSourceRe
     };
     ctx.debug("resolveRepoSource: repo_path={s}", .{repo_path});
 
-    if (p.openExistingDir(repo_path)) |dir| {
-        var d = dir;
-        d.close(p.currentIo());
-        return RepoSourceResult{ .dir_path = repo_path, .allocated = true };
-    } else |_| {
-        ctx.allocator.free(repo_path);
-    }
+    errdefer ctx.allocator.free(repo_path);
 
-    return ImportError.PackageNotFound; // Repo not found
+    // The caller makes a new repository when there is none, so nothing else
+    // may look like that.
+    var dir = p.openExistingDir(repo_path) catch |err| return switch (err) {
+        error.FileNotFound => ImportError.PackageNotFound,
+        else => ctx.failFmt(ImportError.FileSystem, repo_path, "failed to open the repository ({s})", .{@errorName(err)}),
+    };
+    dir.close(p.currentIo());
+    return RepoSourceResult{ .dir_path = repo_path, .allocated = true };
 }
 
 fn getBootstrapPath(ctx: *Context, repo_name_or_path: []const u8) ![]const u8 {
@@ -206,7 +207,7 @@ pub const ManifestResult = struct {
 };
 
 fn detectManifestFormat(ctx: *Context, temp_dir: []const u8) !manifest.Format {
-    return manifest.detectFormat(ctx.allocator, temp_dir);
+    return manifest.detectFormat(ctx, temp_dir);
 }
 const PreparedImport = struct {
     extract: ExtractResult,
@@ -2359,4 +2360,20 @@ test "importing refuses a package whose metadata cannot be read" {
     private.close(p.currentIo());
     try std.testing.expectError(ImportError.FileSystem, readMetaAndPopulatePackage(ctx, env.path, &pkg));
     try errors.expectExplained(ctx, ImportError.FileSystem, .{ .subject = ".mere/meta.kdl", .details = "(AccessDenied)" });
+}
+
+test "a repository that cannot be opened is not taken for a missing one" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const ctx = &env.ctx;
+    try env.tmp.dir.createDirPath(p.currentIo(), "mere/dev/repo");
+    try std.testing.expectError(ImportError.PackageNotFound, resolveRepoSource(ctx, "core"));
+
+    try env.tmp.dir.symLink(p.currentIo(), "core", "mere/dev/repo/core", .{});
+    try std.testing.expectError(ImportError.FileSystem, resolveRepoSource(ctx, "core"));
+    try @import("errors.zig").expectExplained(ctx, error.FileSystem, .{ .subject = "mere/dev/repo/core", .details = "SymLinkLoop" });
 }

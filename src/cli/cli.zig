@@ -196,9 +196,7 @@ pub const CLI = struct {
                 return self.showHelpFor(ctx, owned.items);
             },
             .unknown => |name| {
-                const closest = self.closestHelpName(name);
-                ctx.ignore(closest, "suggesting a topic or command for a mistyped one, which then has no suggestion");
-                const suggestion: ?[]const u8 = if (closest) |found| found else |_| null;
+                const suggestion = ctx.valueOrIgnore(self.closestHelpName(name), "suggesting a topic or command for a mistyped one, which then has no suggestion") orelse null;
                 return self.usageError(ctx, &.{"help"}, suggestion, "no help topic or command is named '{s}'; the topics are {s}", .{ name, topics.name_list });
             },
             // The `help` command's handler shows it.
@@ -761,8 +759,7 @@ pub const CLI = struct {
         mere.ui.emit.logFmtSeverity(ctx, phase, .err, "error: " ++ fmt, fmt_args);
         if (self.json.enabled) {
             const printed = std.mem.print(&self.json.usage_buf, fmt, fmt_args);
-            ctx.ignore(printed, "keeping a usage error for the --json document, which then says only \"invalid input\"");
-            if (printed) |text| self.json.usage = text else |_| {}
+            if (ctx.valueOrIgnore(printed, "keeping a usage error for the --json document, which then says only \"invalid input\"")) |text| self.json.usage = text;
         }
         if (suggestion) |s| {
             mere.ui.emit.logFmtSeverity(ctx, phase, .err, "did you mean '{s}'?", .{s});
@@ -775,10 +772,11 @@ pub const CLI = struct {
 
         if (command_path.len > 0) {
             if (self.registry.findCommand(command_path)) |cmd| {
-                if (self.help_formatter.formatUsage(command_path, cmd.meta.args, cmd.meta.flags, self.global_flags, cmd.subcommands.count() > 0)) |usage| {
+                const formatted = self.help_formatter.formatUsage(command_path, cmd.meta.args, cmd.meta.flags, self.global_flags, cmd.subcommands.count() > 0);
+                if (ctx.valueOrIgnore(formatted, "writing the usage line after a usage error, which then goes without")) |usage| {
                     defer self.allocator.free(usage);
                     mere.ui.emit.logLineSeverity(ctx, phase, .err, usage);
-                } else |_| {}
+                }
             }
         }
         mere.ui.emit.logFmtSeverity(ctx, phase, .err, "Run '{s} --help' for more information.", .{invocation});
@@ -887,9 +885,7 @@ pub const CLI = struct {
     /// The closest long flag `command_path` accepts, including global flags,
     /// written as "--name" into `buf`.
     fn suggestFlag(self: *CLI, ctx: *mere.Context, buf: []u8, name: []const u8, command_path: []const []const u8) ?[]const u8 {
-        const closest = self.closestFlag(buf, name, command_path);
-        ctx.ignore(closest, "suggesting an option for a mistyped one, which then has no suggestion");
-        return if (closest) |found| found else |_| null;
+        return ctx.valueOrIgnore(self.closestFlag(buf, name, command_path), "suggesting an option for a mistyped one, which then has no suggestion") orelse null;
     }
 
     fn closestFlag(self: *CLI, buf: []u8, name: []const u8, command_path: []const []const u8) !?[]const u8 {

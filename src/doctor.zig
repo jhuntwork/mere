@@ -101,7 +101,7 @@ pub fn run(ctx: *Context, options: Options) error{OutOfMemory}!*Report {
         }
         try doctor.checkEtc();
     }
-    try doctor.checkNamespaces(namespace.probeCapabilities());
+    try doctor.checkNamespaces(namespace.probeCapabilities(ctx));
 
     const report = try a.create(Report);
     report.* = .{ .arena = undefined, .checks = doctor.checks.items };

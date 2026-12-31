@@ -222,10 +222,14 @@ fn reconcileFailure(ctx: *mere.Context, err: service_reconcile.ReconcileError, c
 /// activation.
 fn restoreServiceTree(ctx: *mere.Context, staged: *service_reconcile.StagedDinit) void {
     const prior_record = ctx.diagnostic_context;
+    // The failure to report then says that the tree is not in place.
+    const set_aside = !staged.committed and staged.backup_root != null;
     staged.rollback(ctx) catch |err| {
         mere.ui.emit.logFmtSeverity(ctx, null, .warn, "the previous service tree {s} was not restored: {s}", .{ staged.service_root, ctx.reasonFor(err) });
         ctx.diagnostic_context = prior_record;
+        return;
     };
+    if (set_aside) mere.ui.emit.logFmtSeverity(ctx, null, .warn, "the previous service tree {s} is back in place after a second try", .{staged.service_root});
 }
 
 /// Attempt activation and always return an explicit commit outcome.
@@ -2228,4 +2232,35 @@ test "a service tree that is not restored is a warning beside the failure that s
     restoreServiceTree(ctx, &staged);
     try std.testing.expectEqual(@as(usize, 1), probe.seen);
     try errors.expectExplained(ctx, ActivationError.FileSystem, .{ .subject = "boot" });
+}
+
+test "a service tree that is put back on the second try is said to be back" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const ctx = &env.ctx;
+    const allocator = ctx.allocator;
+    try env.tmp.dir.createDirPath(path_mod.currentIo(), "dinit.d");
+    var staged: service_reconcile.StagedDinit = .{
+        .allocator = allocator,
+        .service_root = try std.fs.path.join(allocator, &.{ env.path, "dinit.d" }),
+        .stage_root = try std.fs.path.join(allocator, &.{ env.path, "dinit.d.mere-new" }),
+    };
+    defer staged.discard(ctx);
+    var probe = th.LogProbe{ .needle = "dinit.d is back in place" };
+    ctx.setEmitter(&probe.emitter);
+
+    // Nothing was set aside, so nothing was put back.
+    restoreServiceTree(ctx, &staged);
+    try std.testing.expectEqual(@as(usize, 0), probe.seen);
+
+    fault_injection.setForTest(.service_tree_before_restore, .fail);
+    defer fault_injection.clearForTest();
+    try std.testing.expectError(error.FileSystem, staged.commit(ctx));
+    restoreServiceTree(ctx, &staged);
+    try std.testing.expectEqual(@as(usize, 1), probe.seen);
+    try env.tmp.dir.access(path_mod.currentIo(), "dinit.d", .{});
 }
