@@ -515,10 +515,7 @@ pub const CLI = struct {
         var diagnostic_message: ?[]const u8 = null;
         defer if (diagnostic_message) |message| ctx.allocator.free(message);
         var result = cmd.handler(ctx, args) catch |err| blk: {
-            const failure = command.errorResult(ctx, err, null) catch {
-                emitFormattedCliError(ctx, commandPhase(args.command_path), err, null);
-                return command.exitCodeForError(err);
-            };
+            const failure = command.errorResult(ctx, err, null) catch |none| switch (none) {};
             diagnostic_message = failure.message;
             break :blk failure;
         };
@@ -663,7 +660,7 @@ pub const CLI = struct {
         renderFailureDocument(arena.allocator(), &doc.writer, self.json.command, exit_code, view, report) catch |err| {
             self.json.written = true;
             emit.logFmtSeverity(ctx, phase, .err, "error: cannot write the failure as JSON ({s})", .{@errorName(err)});
-            return 1;
+            return exit_code;
         };
         return self.writeJsonDocument(ctx, phase, doc.written(), exit_code);
     }
@@ -933,9 +930,34 @@ pub const CLI = struct {
         return 0;
     }
 
+    /// What happened to the output, for `finalExitCode`.
+    pub const Output = struct {
+        /// Whether a write to stdout failed.
+        write_failed: bool,
+        /// Whether part of the human-readable result could not be made.
+        result_lost: bool,
+        /// Under --json that result is discarded, so losing it is no failure.
+        json: bool,
+    };
+
+    /// The exit status of a command that ended with `exit_code`. One that
+    /// succeeded still fails when its output did not get out whole.
+    pub fn finalExitCode(ctx: *mere.Context, exit_code: u8, output: Output) u8 {
+        if (exit_code != 0) return exit_code;
+        if (output.write_failed) return writeFailed(ctx);
+        if (output.result_lost and !output.json) return resultIncomplete(ctx);
+        return 0;
+    }
+
     /// Report output that could not be written, and return the exit status.
     pub fn writeFailed(ctx: *mere.Context) u8 {
         emit.logFmtSeverity(ctx, null, .err, "error: cannot write to stdout", .{});
+        return 1;
+    }
+
+    /// Report a result that is missing a part, and return the exit status.
+    fn resultIncomplete(ctx: *mere.Context) u8 {
+        emit.logLineSeverity(ctx, null, .err, "error: the output is incomplete: out of memory");
         return 1;
     }
 

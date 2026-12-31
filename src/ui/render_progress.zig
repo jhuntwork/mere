@@ -88,7 +88,14 @@ pub const ProgressEmitter = struct {
 
     fn emit(emitter: *ui.Emitter, event: ui.Event) void {
         const self: *ProgressEmitter = @fieldParentPtr("emitter", emitter);
-        self.handle(event) catch {};
+        self.handle(event) catch |err| {
+            // The stream remembers a failed write, and whoever owns it checks
+            // for one once, at the end.
+            if (err == error.WriteFailed) return;
+            // Handling an event can first write a result held back before it.
+            if (event.result or self.renderer.held_result_lost) emitter.result_lost = true;
+            self.renderer.reportFailure(err);
+        };
     }
 
     fn handle(self: *ProgressEmitter, event: ui.Event) !void {
@@ -493,8 +500,8 @@ fn stripTmpSuffix(name: []const u8) []const u8 {
 
 fn moveCursorUp(writer: *render_default.Writer, lines: usize) !void {
     if (lines == 0) return;
-    var buf: [16]u8 = undefined;
-    const slice = std.mem.print(&buf, "\x1b[{d}A", .{lines}) catch return;
+    var buf: [32]u8 = undefined;
+    const slice = try std.mem.print(&buf, "\x1b[{d}A", .{lines});
     try writer.writeAll(slice);
 }
 
@@ -719,4 +726,82 @@ test "progress emitter sends results to their stream, and to stderr while routed
     try std.testing.expectEqualStrings("  resolving\n", log_buf.written());
     try std.testing.expectEqual(2 * colored_len, result_buf.written().len);
     try std.testing.expectEqualStrings(result_buf.written()[0..colored_len], result_buf.written()[colored_len..]);
+}
+
+test "progress emitter reports output it could not make" {
+    var out_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out_buf.deinit();
+    var err_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err_buf.deinit();
+    var emitter = ProgressEmitter.init(std.testing.failing_allocator, &out_buf.writer, &err_buf.writer, .{ .tty = false });
+    defer emitter.deinit();
+
+    var event = ui.Event.init(1, .log_segments);
+    event.data = .{ .log_segments = &.{.{ .text = "3 packages", .kind = .normal }} };
+    emitter.emitter.emit(event);
+    try std.testing.expectEqualStrings("render error: OutOfMemory\n", err_buf.written());
+    try std.testing.expect(!emitter.emitter.result_lost);
+    event.result = true;
+    emitter.emitter.emit(event);
+    try std.testing.expect(emitter.emitter.result_lost);
+}
+
+test "progress emitter leaves a failed write to whoever checks the stream" {
+    var no_room: [0]u8 = .{};
+    var out: std.Io.Writer = .fixed(&no_room);
+    var err_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer err_buf.deinit();
+    var emitter = ProgressEmitter.init(std.testing.allocator, &out, &err_buf.writer, .{ .tty = false });
+    defer emitter.deinit();
+
+    var event = ui.Event.init(1, .log_line);
+    event.message = "to a closed pipe";
+    event.result = true;
+    emitter.emitter.emit(event);
+    try std.testing.expectEqualStrings("", err_buf.written());
+    try std.testing.expect(!emitter.emitter.result_lost);
+}
+
+test "moveCursorUp moves by any number of lines" {
+    var out_buf: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out_buf.deinit();
+    var writer = render_default.makeWriter(&out_buf.writer);
+    try moveCursorUp(&writer, std.math.maxInt(usize));
+    try std.testing.expectEqualStrings("\x1b[18446744073709551615A", out_buf.written());
+}
+
+test "result_lost says whether a result held back in a step was shown" {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer err.deinit();
+        var emitter = ProgressEmitter.init(failing.allocator(), &out.writer, &err.writer, .{ .tty = false });
+        defer emitter.deinit();
+
+        var step = ui.Event.init(1, .step_start);
+        step.message = "a step";
+        emitter.emitter.emit(step);
+        var result = ui.Event.init(2, .log_segments);
+        result.data = .{ .log_segments = &.{.{ .text = "the result", .kind = .normal }} };
+        result.result = true;
+        emitter.emitter.emit(result);
+        try std.testing.expect(emitter.renderer.pending_child != null);
+
+        failing.fail_index = failing.alloc_index + fail_index;
+        failing.resize_fail_index = failing.resize_index;
+        var log = ui.Event.init(3, .log_segments);
+        log.data = .{ .log_segments = &.{.{ .text = "a message", .kind = .normal }} };
+        emitter.emitter.emit(log);
+        const failed = failing.has_induced_failure;
+        failing.fail_index = std.math.maxInt(usize);
+        emitter.emitter.emit(ui.Event.init(4, .step_end));
+
+        const shown = std.mem.indexOf(u8, out.written(), "the result") != null;
+        try std.testing.expectEqual(!shown, emitter.emitter.result_lost);
+        if (!failed) break;
+    }
+    try std.testing.expect(fail_index > 1);
 }

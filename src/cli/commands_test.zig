@@ -4500,3 +4500,65 @@ test "key fingerprint says what is wrong with a key file" {
     try testing.expect(std.mem.indexOf(u8, result.message.?, "raw.pub") != null);
     try testing.expect(std.mem.indexOf(u8, result.message.?, "not a Mere public key file") != null);
 }
+
+test "a command whose output did not get out whole fails, unless it already did" {
+    const testing = std.testing;
+    const cases = [_]struct { u8, cli_mod.CLI.Output, u8, ?[]const u8 }{
+        .{ 0, .{ .write_failed = false, .result_lost = false, .json = false }, 0, null },
+        .{ 0, .{ .write_failed = true, .result_lost = false, .json = false }, 1, "cannot write to stdout" },
+        .{ 0, .{ .write_failed = true, .result_lost = true, .json = true }, 1, "cannot write to stdout" },
+        .{ 0, .{ .write_failed = false, .result_lost = true, .json = false }, 1, "the output is incomplete" },
+        .{ 0, .{ .write_failed = false, .result_lost = true, .json = true }, 0, null },
+        .{ 2, .{ .write_failed = true, .result_lost = true, .json = false }, 2, null },
+    };
+    for (cases) |case| {
+        const before, const output, const after, const said = case;
+        var ctx = mere.Context.init(testing.allocator, "/test");
+        defer ctx.deinit();
+        var capture = CaptureEmitter.init(testing.allocator);
+        defer capture.deinit();
+        ctx.setEmitter(&capture.emitter);
+        try testing.expectEqual(after, cli_mod.CLI.finalExitCode(&ctx, before, output));
+        for ([_][]const u8{ "cannot write to stdout", "the output is incomplete" }) |text| {
+            try testing.expectEqual(said != null and std.mem.eql(u8, said.?, text), capture.contains(text));
+        }
+    }
+}
+
+/// Runs out of memory, then fails with an error whose code gives another exit
+/// status than its name.
+fn failsWithoutMemory(ctx: *mere.Context, _: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
+    const failing: *std.testing.FailingAllocator = @ptrCast(@alignCast(ctx.allocator.ptr));
+    failing.fail_index = failing.alloc_index;
+    return ctx.failWith(error.FileSystem, .{ .subject = "jq", .code = .package_not_found }, "no such package", .{});
+}
+
+/// The same, handled the way most commands do it.
+fn reportsWithoutMemory(ctx: *mere.Context, args: *const types.ParsedArgs) mere.errors.MereError!types.CommandResult {
+    return failsWithoutMemory(ctx, args) catch |err| return try command.errorResult(ctx, err, "cannot find it");
+}
+
+test "a failure keeps its exit status when there is no memory for its message" {
+    for ([_]command.CommandHandler{ failsWithoutMemory, reportsWithoutMemory }) |handler| {
+        try expectStatusKept(handler, &.{ "mere", "probe" });
+        try expectStatusKept(handler, &.{ "mere", "--json", "probe" });
+    }
+}
+
+fn expectStatusKept(handler: command.CommandHandler, argv: []const []const u8) !void {
+    const testing = std.testing;
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var ctx = mere.Context.init(failing.allocator(), "/test");
+    defer ctx.deinit();
+    var cli = cli_mod.CLI.init(testing.allocator, "mere", &json_test_flags);
+    defer cli.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    cli.result_out = &out.writer;
+    var probe = command.Command.init(testing.allocator, .{ .name = "probe", .description = "", .result = .profiles }, handler);
+    defer probe.deinit();
+    try cli.registerCommand(&probe);
+    const expected = mere.errors.Code.package_not_found.class().exitCode();
+    try testing.expect(expected != command.exitCodeForError(error.FileSystem));
+    try testing.expectEqual(expected, cli.execute(argv, &ctx));
+}

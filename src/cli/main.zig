@@ -135,7 +135,8 @@ pub fn main(init: std.process.Init) !void {
     // a plan printed before the work, is not written anywhere.
     var discard_buf: [256]u8 = undefined;
     var discarding: std.Io.Writer.Discarding = .init(&discard_buf);
-    if (cli.CLI.wantsJson(args)) ui_emitter.setResultWriter(&discarding.writer, false);
+    const json = cli.CLI.wantsJson(args);
+    if (json) ui_emitter.setResultWriter(&discarding.writer, false);
     ctx.setEmitter(&ui_emitter.emitter);
     ctx.verbose = global_options.verbose;
     ctx.ignore(config_color, "reading the color setting, which then has its default");
@@ -163,11 +164,15 @@ pub fn main(init: std.process.Init) !void {
     describe.setSurface("mere", &global_flags, &root_command);
 
     // Execute the CLI
-    var exit_code = cli_system.execute(args, &ctx);
+    const command_exit = cli_system.execute(args, &ctx);
     // `execute` reports a last flush that failed. An earlier write can fail
     // inside the emitter, which has nowhere to return it and may leave
     // nothing to flush, so ask the writer too.
-    if (exit_code == 0 and stdout_writer.err != null) exit_code = cli.CLI.writeFailed(&ctx);
+    const exit_code = cli.CLI.finalExitCode(&ctx, command_exit, .{
+        .write_failed = stdout_writer.err != null,
+        .result_lost = ui_emitter.emitter.result_lost,
+        .json = json,
+    });
     ctx.ignore(stderr_writer.interface.flush(), "flushing stderr at exit, where nothing is left to report it on");
     std.process.exit(exit_code);
 }

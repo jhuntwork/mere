@@ -273,7 +273,11 @@ pub fn acquireStoreLockOrResult(ctx: *mere.Context) !?types.CommandResult {
 /// and left out. The exit status comes from the record's code, else from
 /// `Code.of(err)`, so it never depends on which command surfaced the error.
 /// Notes carry the frames added with `ctx.addContext` and a hint.
-pub fn errorResult(ctx: *mere.Context, err: anyerror, message_override: ?[]const u8) !types.CommandResult {
+///
+/// This never fails, so a handler's `try` cannot replace the error it reports:
+/// without memory for the message, the result keeps the code, its exit status
+/// and the generic text.
+pub fn errorResult(ctx: *mere.Context, err: anyerror, message_override: ?[]const u8) error{}!types.CommandResult {
     const record: mere.errors.DiagnosticContext = blk: {
         const d = ctx.diagnostic_context orelse break :blk .{};
         if (d.explains(err)) break :blk d;
@@ -281,10 +285,20 @@ pub fn errorResult(ctx: *mere.Context, err: anyerror, message_override: ?[]const
         break :blk .{};
     };
     const code = record.code orelse mere.errors.Code.of(err);
-
-    const user_message = message_override orelse
-        (if (record.code) |recorded| recorded.summary() else null) orelse
+    const generic = (if (record.code) |recorded| recorded.summary() else null) orelse
         mere.errors.getUserFriendlyMessage(err);
+    return fullErrorResult(ctx, record, code, message_override orelse generic) catch |failed| switch (failed) {
+        // The caller may free its override, so only the generic text is safe
+        // to keep.
+        error.OutOfMemory => .{
+            .success = false,
+            .exit_code = code.class().exitCode(),
+            .failure = .{ .code = code, .summary = generic },
+        },
+    };
+}
+
+fn fullErrorResult(ctx: *mere.Context, record: mere.errors.DiagnosticContext, code: mere.errors.Code, user_message: []const u8) error{OutOfMemory}!types.CommandResult {
     const message = try record.toErrorContext().formatWithMessage(ctx.allocator, user_message);
     errdefer ctx.allocator.free(message);
 

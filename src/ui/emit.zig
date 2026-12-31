@@ -45,10 +45,28 @@ pub fn logLine(ctx: *mere.Context, phase: ?ui.Phase, msg: []const u8) void {
     ctx.emit(event);
 }
 
+/// A formatted message. Without memory to format it, it is the format string,
+/// which still says what happened.
+pub const Message = struct {
+    text: []const u8,
+    owned: bool,
+
+    pub fn init(ctx: *mere.Context, comptime fmt: []const u8, args: anytype) Message {
+        const text = ctx.allocator.print(fmt, args) catch |err| switch (err) {
+            error.OutOfMemory => return .{ .text = fmt, .owned = false },
+        };
+        return .{ .text = text, .owned = true };
+    }
+
+    pub fn deinit(self: Message, ctx: *mere.Context) void {
+        if (self.owned) ctx.allocator.free(self.text);
+    }
+};
+
 pub fn logFmt(ctx: *mere.Context, phase: ?ui.Phase, comptime fmt: []const u8, args: anytype) void {
-    const msg = ctx.allocator.print(fmt, args) catch return;
-    defer ctx.allocator.free(msg);
-    logLine(ctx, phase, msg);
+    const msg: Message = .init(ctx, fmt, args);
+    defer msg.deinit(ctx);
+    logLine(ctx, phase, msg.text);
 }
 
 pub fn logSegments(ctx: *mere.Context, phase: ?ui.Phase, segments: []const ui.Segment) void {
@@ -77,12 +95,18 @@ pub fn resultLine(ctx: *mere.Context, phase: ?ui.Phase, msg: []const u8) void {
 }
 
 pub fn resultFmt(ctx: *mere.Context, phase: ?ui.Phase, comptime fmt: []const u8, args: anytype) void {
-    const msg = ctx.allocator.print(fmt, args) catch |err| {
-        logFmtSeverity(ctx, phase, .warn, "cannot format a result line ({s})", .{@errorName(err)});
-        return;
+    const msg = ctx.allocator.print(fmt, args) catch |err| switch (err) {
+        error.OutOfMemory => return resultLost(ctx, phase),
     };
     defer ctx.allocator.free(msg);
     resultLine(ctx, phase, msg);
+}
+
+/// Say that part of the command's result is missing because there was no
+/// memory to format it. The command then does not succeed.
+pub fn resultLost(ctx: *mere.Context, phase: ?ui.Phase) void {
+    ctx.currentEmitter().result_lost = true;
+    logLineSeverity(ctx, phase, .warn, "cannot format a result line (OutOfMemory)");
 }
 
 /// A styled line of the command's result, written to stdout. See
@@ -108,9 +132,9 @@ pub fn logLineSeverity(ctx: *mere.Context, phase: ?ui.Phase, severity: ui.Severi
 }
 
 pub fn logFmtSeverity(ctx: *mere.Context, phase: ?ui.Phase, severity: ui.Severity, comptime fmt: []const u8, args: anytype) void {
-    const msg = ctx.allocator.print(fmt, args) catch return;
-    defer ctx.allocator.free(msg);
-    logLineSeverity(ctx, phase, severity, msg);
+    const msg: Message = .init(ctx, fmt, args);
+    defer msg.deinit(ctx);
+    logLineSeverity(ctx, phase, severity, msg.text);
 }
 
 pub fn diagnostic(

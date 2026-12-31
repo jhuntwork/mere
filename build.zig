@@ -314,10 +314,9 @@ pub fn build(b: *std.Build) void {
     all_tests_run.has_side_effects = test_filters.len > 0;
     test_step.dependOn(&all_tests_run.step);
 
-    // Error-drop check: each source file has a recorded count of `catch {}`,
-    // `catch null` and the other patterns src/tools/error_drops.zig looks
-    // for, and the test step fails if a file's count changes in either
-    // direction. The run step has no outputs, so it runs every time rather
+    // Error-drop check: the test step fails if code drops an error with
+    // `catch {}`, `catch null` or another pattern src/tools/error_drops.zig
+    // looks for. The run step has no outputs, so it runs every time rather
     // than being cached.
     const error_drops = b.addExecutable(.{
         .name = "error_drops",
@@ -326,11 +325,8 @@ pub fn build(b: *std.Build) void {
             .target = b.graph.host,
         }),
     });
-    const error_drops_baseline = "src/tools/error_drops.baseline";
     const check_error_drops = b.addRunArtifact(error_drops);
-    check_error_drops.addArg("check");
     check_error_drops.addDirectoryArg(b.path("src"));
-    check_error_drops.addFileArg(b.path(error_drops_baseline));
     if (test_filters.len == 0) test_step.dependOn(&check_error_drops.step);
     const error_drops_tests = b.addTest(.{ .root_module = error_drops.root_module, .filters = test_filters });
     const run_error_drops_tests = b.addRunArtifact(error_drops_tests);
@@ -358,16 +354,7 @@ pub fn build(b: *std.Build) void {
     run_test_roots_tests.has_side_effects = test_filters.len > 0;
     test_step.dependOn(&run_test_roots_tests.step);
 
-    const update_error_drops = b.addRunArtifact(error_drops);
-    update_error_drops.addArg("update");
-    update_error_drops.addDirectoryArg(b.path("src"));
-    update_error_drops.addFileArg(b.path(error_drops_baseline));
-    b.step("update-error-drops", "Rewrite the error-drop baseline after removing sites").dependOn(&update_error_drops.step);
-
-    const list_error_drops = b.addRunArtifact(error_drops);
-    list_error_drops.addArg("list");
-    list_error_drops.addDirectoryArg(b.path("src"));
-    b.step("error-drops", "List every error-dropping site the error-drop check counts").dependOn(&list_error_drops.step);
+    b.step("error-drops", "Check that no code drops an error").dependOn(&check_error_drops.step);
 
     // Runs the built binary, since a test cannot redirect its own stdout.
     const shared_output = b.addSystemCommand(&.{"sh"});

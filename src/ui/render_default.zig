@@ -37,6 +37,8 @@ pub const Renderer = struct {
     indent_level: usize = 0,
     step_depth: usize = 0,
     pending_child: ?PendingChild = null,
+    /// Whether a held back result line could not be shown.
+    held_result_lost: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, out_writer: anytype, err_writer: anytype, options: Options) Renderer {
         return Renderer{
@@ -91,6 +93,20 @@ pub const Renderer = struct {
         }
     }
 
+    /// Say that an event could not be shown because of `err`.
+    pub fn reportFailure(self: *Renderer, err: anyerror) void {
+        // error-drop: this writes to stderr, and a failure to do that has
+        // nowhere else to be reported.
+        self.writeFailure(err) catch {};
+    }
+
+    fn writeFailure(self: *Renderer, err: anyerror) !void {
+        try self.err.writeAll("render error: ");
+        try self.err.writeAll(@errorName(err));
+        try self.err.writeAll("\n");
+        try self.err.flush();
+    }
+
     pub fn flushPendingAsLast(self: *Renderer) !void {
         try self.flushPendingChild(true);
     }
@@ -110,7 +126,7 @@ pub const Renderer = struct {
 
         try appendLabelCode(allocator, &line, phase_label.?, self.options.use_color, palette.code(.phase));
 
-        if (!appendSubject(allocator, &line, event.subject, true)) {
+        if (!try appendSubject(allocator, &line, event.subject, true)) {
             if (event.message) |msg| {
                 try line.append(allocator, ' ');
                 try line.appendSlice(allocator, msg);
@@ -146,7 +162,7 @@ pub const Renderer = struct {
             } else {
                 try appendLabelCode(allocator, &line, msg, self.options.use_color, palette.code(.step_secondary));
             }
-        } else if (!appendSubject(allocator, &line, event.subject, false)) {
+        } else if (!try appendSubject(allocator, &line, event.subject, false)) {
             try line.appendSlice(allocator, "step");
         }
 
@@ -277,7 +293,7 @@ pub const Renderer = struct {
             if (subject.name != null or subject.path != null or subject.url != null) {
                 var subject_buf: std.ArrayList(u8) = .empty;
                 defer subject_buf.deinit(allocator);
-                _ = appendSubject(allocator, &subject_buf, event.subject, false);
+                _ = try appendSubject(allocator, &subject_buf, event.subject, false);
                 try writeLabelLine(self.allocator, &self.err, self.options.indent, "subject", subject_buf.items, self.options.use_color);
             }
         }
@@ -301,11 +317,10 @@ pub const Renderer = struct {
             return;
         }
         try self.flushPendingChild(false);
-        const allocator = self.allocator;
-        self.pending_child = .{
-            .writer_kind = writer_kind,
-            .msg = try allocator.dupe(u8, msg),
-        };
+        // Copied first: a failure inside the assignment would leave the slot
+        // half filled.
+        const held = try self.allocator.dupe(u8, msg);
+        self.pending_child = .{ .writer_kind = writer_kind, .msg = held };
     }
 
     fn flushPendingChild(self: *Renderer, child_is_last: bool) !void {
@@ -314,6 +329,9 @@ pub const Renderer = struct {
             self.allocator.free(pending.msg);
             self.pending_child = null;
         }
+        errdefer if (pending.writer_kind == .result) {
+            self.held_result_lost = true;
+        };
         try self.writeChildLine(pending.writer_kind, pending.msg, child_is_last);
     }
 
@@ -358,12 +376,7 @@ pub const DefaultEmitter = struct {
 
     fn emit(emitter: *ui.Emitter, event: ui.Event) void {
         const self: *DefaultEmitter = @fieldParentPtr("emitter", emitter);
-        _ = self.renderer.render(event) catch |err| {
-            var buf: [96]u8 = undefined;
-            const line = std.mem.print(&buf, "render error: {s}\n", .{@errorName(err)}) catch "render error\n";
-            self.renderer.err.writeAll(line) catch {};
-            self.renderer.err.flush() catch {};
-        };
+        self.renderer.render(event) catch |err| self.renderer.reportFailure(err);
     }
 };
 
@@ -392,25 +405,25 @@ fn phaseName(phase: ?ui.Phase) ?[]const u8 {
     } else null;
 }
 
-fn appendSubject(allocator: std.mem.Allocator, line: *std.ArrayList(u8), subject_opt: ?ui.Subject, prefix_space: bool) bool {
+fn appendSubject(allocator: std.mem.Allocator, line: *std.ArrayList(u8), subject_opt: ?ui.Subject, prefix_space: bool) error{OutOfMemory}!bool {
     const subject = subject_opt orelse return false;
     if (subject.name) |name| {
-        if (prefix_space) line.append(allocator, ' ') catch return false;
-        line.appendSlice(allocator, name) catch return false;
+        if (prefix_space) try line.append(allocator, ' ');
+        try line.appendSlice(allocator, name);
         if (subject.version) |ver| {
-            line.append(allocator, '-') catch return false;
-            line.appendSlice(allocator, ver) catch return false;
+            try line.append(allocator, '-');
+            try line.appendSlice(allocator, ver);
         }
         return true;
     }
     if (subject.path) |path| {
-        if (prefix_space) line.append(allocator, ' ') catch return false;
-        line.appendSlice(allocator, path) catch return false;
+        if (prefix_space) try line.append(allocator, ' ');
+        try line.appendSlice(allocator, path);
         return true;
     }
     if (subject.url) |url| {
-        if (prefix_space) line.append(allocator, ' ') catch return false;
-        line.appendSlice(allocator, url) catch return false;
+        if (prefix_space) try line.append(allocator, ' ');
+        try line.appendSlice(allocator, url);
         return true;
     }
     return false;
@@ -524,7 +537,7 @@ fn writeLine(writer: *Writer, line: []const u8) !void {
     try writer.writeAll("\n");
 }
 
-fn makeWriter(writer_ptr: anytype) Writer {
+pub fn makeWriter(writer_ptr: anytype) Writer {
     const info = @typeInfo(@TypeOf(writer_ptr));
     if (info != .pointer) {
         @compileError("writer must be a pointer");
@@ -810,4 +823,25 @@ test "default renderer writes results with the log stream when none is set" {
     line.message = "answer";
     try renderer.render(line);
     try std.testing.expectEqualStrings("  answer\n", out_buf.written());
+}
+
+test "a line whose subject there is no memory for is reported, not cut short" {
+    var event = ui.Event.init(1, .phase_start);
+    event.phase = .install;
+    event.subject = .{ .name = &@as([1000]u8, @splat('n')), .version = "1.0" };
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        var err: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer err.deinit();
+        var emitter = DefaultEmitter.init(failing.allocator(), &out.writer, &err.writer, .{});
+        emitter.emitter.emit(event);
+        const whole = std.mem.indexOf(u8, out.written(), "n-1.0") != null;
+        const reported = std.mem.indexOf(u8, err.written(), "render error: OutOfMemory") != null;
+        try std.testing.expect(whole != reported);
+        if (!failing.has_induced_failure) break;
+    }
+    try std.testing.expect(fail_index > 1);
 }

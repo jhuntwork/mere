@@ -32,9 +32,9 @@ path from the failing call to the CLI may discard it.
   Braces around the one statement make no difference.
   When dropping one is correct, use `ctx.ignore(result, "why")`; when changing
   it is, `return ctx.remap(err, error.X)`, which keeps the lower record.
-  `zig build test` counts the old patterns per file and fails if a file gains
-  one (`zig build error-drops` lists them). After removing some, lock the lower
-  count in with `zig build update-error-drops`.
+  `zig build test` fails on the old patterns, and `zig build error-drops` runs
+  only that check. Code with no `Context` to use, because it is what reports
+  errors, says why in an `// error-drop: <why>` comment directly above.
 - Propagate allocation failure as `OutOfMemory`. Do not turn it into a
   successful result with less data.
 - Compose a module's error set from `errors.StandardErrors`, and map to the
