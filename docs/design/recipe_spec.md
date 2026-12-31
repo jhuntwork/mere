@@ -260,7 +260,8 @@ install {
 
 ### `package` Node (Required, Repeatable)
 
-Defines output packages. The first argument is the package name.
+Defines output packages. The first argument is the package name, which must not
+be empty and must be unique within the recipe.
 
 **Syntax:**
 
