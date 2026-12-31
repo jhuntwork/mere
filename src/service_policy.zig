@@ -135,7 +135,7 @@ fn serviceNames(ctx: *mere.Context, packages: []const generation.PackageEntry) !
     var names = std.StringHashMap(void).init(ctx.allocator);
     errdefer freeNames(ctx.allocator, &names);
     for (packages) |pkg| {
-        var data = try meta.readFile(ctx.allocator, pkg.store_path);
+        var data = try meta.readFile(ctx, pkg.store_path);
         defer data.deinit();
         for (data.services.items) |service| {
             const owned = try ctx.allocator.dupe(u8, service.name);

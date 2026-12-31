@@ -179,7 +179,11 @@ pub fn validateAgainstPayload(
     if (!expected.eql(&derived)) return ctx.fail(ProjectionError.InvalidInput, dir_path, "projection.v1 does not match package payload");
 }
 
-pub fn readFile(allocator: std.mem.Allocator, dir_path: []const u8) ProjectionError!Data {
+/// Read the projection index of the package at `dir_path`. Any failure,
+/// including a missing index, is recorded with the file's path and what is
+/// wrong with it.
+pub fn readFile(ctx: *Context, dir_path: []const u8) ProjectionError!Data {
+    const allocator = ctx.allocator;
     const io = path_mod.currentIo();
     const projection_path = std.fs.path.join(allocator, &.{ dir_path, manifest.PROJECTION_FILENAME }) catch {
         return ProjectionError.OutOfMemory;
@@ -187,27 +191,28 @@ pub fn readFile(allocator: std.mem.Allocator, dir_path: []const u8) ProjectionEr
     defer allocator.free(projection_path);
 
     var file = std.Io.Dir.openFileAbsolute(io, projection_path, .{}) catch |err| {
-        return switch (err) {
-            error.FileNotFound => ProjectionError.InvalidInput,
-            else => mapFsError(err),
-        };
+        if (err == error.FileNotFound) return ctx.fail(ProjectionError.InvalidInput, projection_path, "the package's projection index is missing");
+        return fsFailure(ctx, err, projection_path, "open the projection index");
     };
     defer file.close(io);
 
-    const stat = file.stat(io) catch |err| {
-        return mapFsError(err);
-    };
-    if (stat.size > MAX_FILE_SIZE) return ProjectionError.InvalidInput;
+    const stat = file.stat(io) catch |err| return fsFailure(ctx, err, projection_path, "examine the projection index");
+    if (stat.size > MAX_FILE_SIZE) {
+        return ctx.failFmt(ProjectionError.InvalidInput, projection_path, "the projection index is larger than {d} bytes", .{MAX_FILE_SIZE});
+    }
 
     const content = allocator.alloc(u8, @intCast(stat.size)) catch return ProjectionError.OutOfMemory;
     defer allocator.free(content);
 
-    const bytes_read = file.readPositionalAll(io, content, 0) catch |err| {
-        return mapFsError(err);
-    };
-    if (bytes_read != @as(usize, @intCast(stat.size))) return ProjectionError.FileSystem;
+    const bytes_read = file.readPositionalAll(io, content, 0) catch |err| return fsFailure(ctx, err, projection_path, "read the projection index");
+    if (bytes_read != content.len) {
+        return ctx.fail(ProjectionError.FileSystem, projection_path, "the projection index changed while it was being read");
+    }
 
-    return Data.decode(allocator, content);
+    return Data.decode(allocator, content) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return ctx.fail(err, projection_path, "this is not a valid projection index");
+    };
 }
 
 pub fn writeFile(ctx: *Context, dir_path: []const u8, data: *const Data) ProjectionError!void {
@@ -377,7 +382,7 @@ test "projection.v1 round-trips canonical path tables" {
     try path_mod.ensureDirExists(root);
     try writeFile(&test_env.ctx, root, &data);
 
-    var decoded = try readFile(test_env.ctx.allocator, root);
+    var decoded = try readFile(&test_env.ctx, root);
     defer decoded.deinit();
 
     try std.testing.expect(data.eql(&decoded));
@@ -401,4 +406,26 @@ test "a projection index that does not fit on the disk says so" {
     try data.addPath("usr/bin/tool");
     try std.testing.expectError(error.FileSystem, writeFile(ctx, test_env.path, &data));
     try errors.expectExplained(ctx, error.FileSystem, .{ .subject = ".mere/projection.v1", .details = "NoSpaceLeft" });
+}
+
+test "a projection index that cannot be used says why" {
+    var env = try @import("test_helpers.zig").createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const ctx = &env.ctx;
+    const io = path_mod.currentIo();
+
+    try std.testing.expectError(ProjectionError.InvalidInput, readFile(ctx, env.path));
+    try errors.expectExplained(ctx, ProjectionError.InvalidInput, .{ .subject = ".mere/projection.v1", .details = "missing" });
+
+    try env.tmp.dir.createDirPath(io, ".mere/projection.v1");
+    try std.testing.expectError(ProjectionError.FileSystem, readFile(ctx, env.path));
+    try errors.expectExplained(ctx, ProjectionError.FileSystem, .{ .subject = ".mere/projection.v1", .details = "(IsDir)" });
+    try env.tmp.dir.deleteDir(io, ".mere/projection.v1");
+
+    try env.tmp.dir.writeFile(io, .{ .sub_path = ".mere/projection.v1", .data = "damaged" });
+    try std.testing.expectError(ProjectionError.InvalidInput, readFile(ctx, env.path));
+    try errors.expectExplained(ctx, ProjectionError.InvalidInput, .{ .subject = ".mere/projection.v1", .details = "not a valid projection index" });
 }

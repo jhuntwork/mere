@@ -8,6 +8,8 @@ const Context = @import("mere.zig").Context;
 const Std = errors.StandardErrors;
 pub const MetaError = Std.OutOfMemory || Std.FileSystem || Std.PermissionDenied || Std.InvalidInput || error{ParseError};
 
+const max_file_size = 1024 * 1024;
+
 pub const DependencyType = enum {
     elf_needed,
     elf_interpreter,
@@ -458,6 +460,13 @@ pub const Data = struct {
     }
 
     pub fn parse(allocator: std.mem.Allocator, input: []const u8) MetaError!Data {
+        var problem: ?[]const u8 = null;
+        return parseDetailed(allocator, input, &problem);
+    }
+
+    /// `parse` that sets `problem` to what is wrong with `input` when it is
+    /// refused. The text is static.
+    fn parseDetailed(allocator: std.mem.Allocator, input: []const u8, problem: *?[]const u8) MetaError!Data {
         var meta = Data.init(allocator);
         errdefer meta.deinit();
 
@@ -465,7 +474,7 @@ pub const Data = struct {
             return meta;
         }
 
-        var nodes = kdl.parseDocument(allocator, input) catch |err| {
+        var nodes = kdl.parseDocumentDetailed(allocator, input, problem) catch |err| {
             return switch (err) {
                 kdl.KdlError.OutOfMemory => MetaError.OutOfMemory,
                 kdl.KdlError.ParseError => MetaError.ParseError,
@@ -500,16 +509,16 @@ pub const Data = struct {
                     if (!std.mem.eql(u8, child.name, "service")) continue;
                     var service = Service.init(allocator);
                     errdefer service.deinit(allocator);
-                    service.name = allocator.dupe(u8, child.getFirstArgString() orelse return MetaError.InvalidInput) catch return MetaError.OutOfMemory;
-                    const type_name = child.getChildString("type") orelse return MetaError.InvalidInput;
-                    service.service_type = ServiceType.fromString(type_name) orelse return MetaError.InvalidInput;
+                    service.name = allocator.dupe(u8, child.getFirstArgString() orelse return invalid(problem, "a service has no name")) catch return MetaError.OutOfMemory;
+                    const type_name = child.getChildString("type") orelse return invalid(problem, "a service has no known type");
+                    service.service_type = ServiceType.fromString(type_name) orelse return invalid(problem, "a service has no known type");
                     service.ready_notification = child.getChildInt("ready-notification");
                     service.essential = child.getChildBool("essential") orelse false;
                     service.log = child.getChildBool("log") orelse true;
-                    try parseServiceArgs(allocator, child, "command", &service.command);
-                    try parseServiceArgs(allocator, child, "up", &service.up);
-                    try parseServiceArgs(allocator, child, "down", &service.down);
-                    try parseServiceArgs(allocator, child, "depends-on", &service.depends_on);
+                    try parseServiceArgs(allocator, child, "command", &service.command, problem);
+                    try parseServiceArgs(allocator, child, "up", &service.up, problem);
+                    try parseServiceArgs(allocator, child, "down", &service.down, problem);
+                    try parseServiceArgs(allocator, child, "depends-on", &service.depends_on, problem);
                     try meta.services.append(allocator, service);
                 }
             } else if (std.mem.eql(u8, node.name, "realizers")) {
@@ -517,10 +526,10 @@ pub const Data = struct {
                     if (!std.mem.eql(u8, child.name, "realizer")) continue;
                     var realizer = Realizer.init();
                     errdefer realizer.deinit(allocator);
-                    realizer.name = allocator.dupe(u8, child.getFirstArgString() orelse return MetaError.InvalidInput) catch return MetaError.OutOfMemory;
-                    try parseServiceArgs(allocator, child, "inputs", &realizer.inputs);
-                    try parseServiceArgs(allocator, child, "command", &realizer.command);
-                    if (realizer.inputs.items.len == 0 or realizer.command.items.len == 0) return MetaError.InvalidInput;
+                    realizer.name = allocator.dupe(u8, child.getFirstArgString() orelse return invalid(problem, "a realizer has no name")) catch return MetaError.OutOfMemory;
+                    try parseServiceArgs(allocator, child, "inputs", &realizer.inputs, problem);
+                    try parseServiceArgs(allocator, child, "command", &realizer.command, problem);
+                    if (realizer.inputs.items.len == 0 or realizer.command.items.len == 0) return invalid(problem, "a realizer needs inputs and a command");
                     try meta.realizers.append(allocator, realizer);
                 }
             } else if (std.mem.eql(u8, node.name, "metadata")) {
@@ -586,15 +595,22 @@ fn appendIndent(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, count:
     while (i < count) : (i += 1) buffer.append(allocator, ' ') catch return MetaError.OutOfMemory;
 }
 
+/// Refuse the metadata being parsed because of `why`.
+fn invalid(problem: *?[]const u8, why: []const u8) MetaError {
+    problem.* = why;
+    return MetaError.InvalidInput;
+}
+
 fn parseServiceArgs(
     allocator: std.mem.Allocator,
     node: *const kdl.Node,
-    name: []const u8,
+    comptime name: []const u8,
     values: *std.ArrayList([]const u8),
+    problem: *?[]const u8,
 ) MetaError!void {
     if (node.findChild(name)) |child| {
         for (child.arguments.items) |arg| {
-            const value = arg.getString() orelse return MetaError.InvalidInput;
+            const value = arg.getString() orelse return invalid(problem, name ++ " has an argument that is not a string");
             try appendDuped(allocator, values, value);
         }
     }
@@ -613,7 +629,11 @@ fn appendEscaped(buffer: *std.ArrayList(u8), allocator: std.mem.Allocator, value
     }
 }
 
-pub fn readFile(allocator: std.mem.Allocator, dir_path: []const u8) MetaError!Data {
+/// Read the metadata of the package at `dir_path`. A package without a
+/// `meta.kdl` has empty metadata. Any failure is recorded with the file's path
+/// and what is wrong with it.
+pub fn readFile(ctx: *Context, dir_path: []const u8) MetaError!Data {
+    const allocator = ctx.allocator;
     const meta_path = std.fs.path.join(allocator, &.{ dir_path, manifest.META_KDL_FILENAME }) catch {
         return MetaError.OutOfMemory;
     };
@@ -621,25 +641,14 @@ pub fn readFile(allocator: std.mem.Allocator, dir_path: []const u8) MetaError!Da
 
     const io = path.currentIo();
     const file = path.openExistingFile(meta_path) catch |err| {
-        return switch (err) {
-            error.FileNotFound => {
-                return Data.init(allocator);
-            },
-            error.AccessDenied => MetaError.PermissionDenied,
-            else => MetaError.FileSystem,
-        };
+        if (err == error.FileNotFound) return Data.init(allocator);
+        return fsFailure(ctx, err, meta_path, "open the package metadata");
     };
     defer file.close(io);
 
-    const stat = file.stat(io) catch |err| {
-        return switch (err) {
-            error.AccessDenied => MetaError.PermissionDenied,
-            else => MetaError.FileSystem,
-        };
-    };
-
-    if (stat.size > 1024 * 1024) {
-        return MetaError.InvalidInput;
+    const stat = file.stat(io) catch |err| return fsFailure(ctx, err, meta_path, "examine the package metadata");
+    if (stat.size > max_file_size) {
+        return ctx.failFmt(MetaError.InvalidInput, meta_path, "the package metadata is larger than {d} bytes", .{max_file_size});
     }
 
     const buffer = allocator.alloc(u8, @intCast(stat.size)) catch {
@@ -647,23 +656,22 @@ pub fn readFile(allocator: std.mem.Allocator, dir_path: []const u8) MetaError!Da
     };
     defer allocator.free(buffer);
 
-    const bytes_read = file.readPositionalAll(io, buffer, 0) catch |err| {
-        return switch (err) {
-            error.AccessDenied => MetaError.PermissionDenied,
-            else => MetaError.FileSystem,
-        };
-    };
-
+    const bytes_read = file.readPositionalAll(io, buffer, 0) catch |err| return fsFailure(ctx, err, meta_path, "read the package metadata");
     if (bytes_read != stat.size) {
-        return MetaError.FileSystem;
+        return ctx.fail(MetaError.FileSystem, meta_path, "the package metadata changed while it was being read");
     }
 
-    return Data.parse(allocator, buffer);
+    var problem: ?[]const u8 = null;
+    return Data.parseDetailed(allocator, buffer, &problem) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.ParseError => return ctx.failFmt(err, meta_path, "the package metadata is not valid KDL ({s})", .{problem orelse @errorName(err)}),
+        else => return ctx.failFmt(err, meta_path, "the package metadata is not valid: {s}", .{problem orelse @errorName(err)}),
+    };
 }
 
 /// The MetaError for a failed file operation on `subject`, recording what
 /// was being done and why it failed.
-fn writeFailure(ctx: *Context, err: anyerror, subject: []const u8, comptime doing: []const u8) MetaError {
+fn fsFailure(ctx: *Context, err: anyerror, subject: []const u8, comptime doing: []const u8) MetaError {
     return ctx.failFmt(@as(MetaError, switch (err) {
         error.OutOfMemory => MetaError.OutOfMemory,
         error.AccessDenied, error.PermissionDenied => MetaError.PermissionDenied,
@@ -685,17 +693,17 @@ pub fn writeFile(ctx: *Context, dir_path: []const u8, pkg_meta: *const Data) Met
         return MetaError.OutOfMemory;
     };
     defer allocator.free(meta_dir_path);
-    path.ensureDirExists(meta_dir_path) catch |err| return writeFailure(ctx, err, meta_dir_path, "create the metadata directory");
+    path.ensureDirExists(meta_dir_path) catch |err| return fsFailure(ctx, err, meta_dir_path, "create the metadata directory");
 
     const meta_path = std.fs.path.join(allocator, &.{ dir_path, manifest.META_KDL_FILENAME }) catch {
         return MetaError.OutOfMemory;
     };
     defer allocator.free(meta_path);
 
-    const file = std.Io.Dir.createFileAbsolute(io, meta_path, .{}) catch |err| return writeFailure(ctx, err, meta_path, "create meta.kdl");
+    const file = std.Io.Dir.createFileAbsolute(io, meta_path, .{}) catch |err| return fsFailure(ctx, err, meta_path, "create meta.kdl");
     defer file.close(io);
 
-    file.writeStreamingAll(io, content) catch |err| return writeFailure(ctx, err, meta_path, "write meta.kdl");
+    file.writeStreamingAll(io, content) catch |err| return fsFailure(ctx, err, meta_path, "write meta.kdl");
 }
 
 // Tests
@@ -1038,4 +1046,45 @@ test "package metadata that does not fit on the disk says so" {
     try data.addDependency(.elf_needed, "libc.so");
     try std.testing.expectError(error.FileSystem, writeFile(ctx, test_env.path, &data));
     try errors.expectExplained(ctx, error.FileSystem, .{ .subject = ".mere/meta.kdl", .details = "NoSpaceLeft" });
+}
+
+test "package metadata that cannot be used says why" {
+    var env = try @import("test_helpers.zig").createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const ctx = &env.ctx;
+    const io = path.currentIo();
+
+    // A package may have no metadata, which is no failure.
+    var none = try readFile(ctx, env.path);
+    none.deinit();
+    try std.testing.expect(ctx.diagnostic_context == null);
+
+    try env.tmp.dir.createDirPath(io, ".mere/meta.kdl");
+    try std.testing.expectError(MetaError.FileSystem, readFile(ctx, env.path));
+    try errors.expectExplained(ctx, MetaError.FileSystem, .{ .subject = ".mere/meta.kdl", .details = "(IsDir)" });
+    try env.tmp.dir.deleteDir(io, ".mere/meta.kdl");
+
+    const Case = struct { data: []const u8, err: MetaError, details: []const u8 };
+    for ([_]Case{
+        .{ .data = "dependencies {", .err = MetaError.ParseError, .details = "not valid KDL" },
+        .{ .data = "services { service { type \"daemon\"; }; }", .err = MetaError.InvalidInput, .details = "a service has no name" },
+        .{ .data = "services { service \"a\"; }", .err = MetaError.InvalidInput, .details = "a service has no known type" },
+        .{ .data = "services { service \"a\" { type \"cron\"; }; }", .err = MetaError.InvalidInput, .details = "a service has no known type" },
+        .{ .data = "services { service \"a\" { type \"daemon\"; command 7; }; }", .err = MetaError.InvalidInput, .details = "command has an argument that is not a string" },
+        .{ .data = "realizers { realizer; }", .err = MetaError.InvalidInput, .details = "a realizer has no name" },
+        .{ .data = "realizers { realizer \"r\"; }", .err = MetaError.InvalidInput, .details = "a realizer needs inputs and a command" },
+    }) |case| {
+        try env.tmp.dir.writeFile(io, .{ .sub_path = ".mere/meta.kdl", .data = case.data });
+        try std.testing.expectError(case.err, readFile(ctx, env.path));
+        try errors.expectExplained(ctx, case.err, .{ .subject = ".mere/meta.kdl", .details = case.details });
+    }
+
+    const large = try env.tmp.dir.createFile(io, ".mere/meta.kdl", .{});
+    defer large.close(io);
+    try large.setLength(io, 1024 * 1024 + 1);
+    try std.testing.expectError(MetaError.InvalidInput, readFile(ctx, env.path));
+    try errors.expectExplained(ctx, MetaError.InvalidInput, .{ .subject = ".mere/meta.kdl", .details = "larger than" });
 }

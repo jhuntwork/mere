@@ -732,7 +732,7 @@ test "Packager handles signing and metadata generation" {
     const filename = std.fs.path.basename(result.archive_path);
     try testing.expectEqualStrings(expected_filename_prefix, filename);
 
-    var generated_meta = try meta.readFile(test_env.ctx.allocator, staging_dir);
+    var generated_meta = try meta.readFile(&test_env.ctx, staging_dir);
     defer generated_meta.deinit();
     try testing.expectEqual(@as(usize, 1), generated_meta.source_urls.items.len);
     try testing.expectEqualStrings("https://example.org/source-2.1.0.tar.xz", generated_meta.source_urls.items[0]);

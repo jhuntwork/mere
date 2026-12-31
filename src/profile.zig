@@ -247,22 +247,18 @@ pub const ProjectionStats = struct {
     duration_ns: u64,
 };
 
-fn readPackageProjection(
-    allocator: std.mem.Allocator,
-    ctx: *Context,
-    store_path: []const u8,
-) ProfileError!projection_index.Data {
+fn readPackageProjection(ctx: *Context, store_path: []const u8) ProfileError!projection_index.Data {
     var store_dir = path.openExistingDir(store_path) catch |err| {
-        return ctx.fail(switch (err) {
+        return ctx.failFmt(switch (err) {
             error.FileNotFound => ProfileError.StorePathNotFound,
-            error.AccessDenied => ProfileError.PermissionDenied,
+            error.AccessDenied, error.PermissionDenied => ProfileError.PermissionDenied,
             else => ProfileError.FileSystem,
-        }, store_path, "failed to open store path");
+        }, store_path, "failed to open store path ({s})", .{@errorName(err)});
     };
     store_dir.close(path.currentIo());
 
-    return projection_index.readFile(allocator, store_path) catch |err| {
-        return ctx.fail(switch (err) {
+    return projection_index.readFile(ctx, store_path) catch |err| {
+        return ctx.remapOrFail(err, switch (err) {
             projection_index.ProjectionError.OutOfMemory => ProfileError.OutOfMemory,
             projection_index.ProjectionError.PermissionDenied => ProfileError.PermissionDenied,
             projection_index.ProjectionError.InvalidInput => ProfileError.InvalidStoreLayout,
@@ -490,7 +486,7 @@ fn addPackageProjectionToRealization(
         return ctx.fail(ProfileError.InvalidInput, store_path, "store path outside store root");
     }
 
-    var projection = try readPackageProjection(allocator, ctx, store_path);
+    var projection = try readPackageProjection(ctx, store_path);
     defer projection.deinit();
 
     for (projection.paths.items) |projected_path| {
@@ -882,8 +878,8 @@ fn runGenerationRealizers(
         package_metadata.deinit(ctx.allocator);
     }
     for (packages) |pkg| {
-        const pkg_meta = meta.readFile(ctx.allocator, pkg.store_path) catch |err| {
-            return ctx.fail(switch (err) {
+        const pkg_meta = meta.readFile(ctx, pkg.store_path) catch |err| {
+            return ctx.remapOrFail(err, switch (err) {
                 error.OutOfMemory => ProfileError.OutOfMemory,
                 error.PermissionDenied => ProfileError.PermissionDenied,
                 error.InvalidInput, error.ParseError => ProfileError.InvalidInput,
@@ -1309,7 +1305,7 @@ fn writeTestPackage(
 fn expectPayloadUnchanged(allocator: std.mem.Allocator, package: generation.PackageEntry) !void {
     var ctx = Context.init(allocator, "/");
     defer ctx.deinit();
-    var recorded = try projection_index.readFile(allocator, package.store_path);
+    var recorded = try projection_index.readFile(&ctx, package.store_path);
     defer recorded.deinit();
     try projection_index.validateAgainstPayload(&ctx, package.store_path, &recorded);
 }

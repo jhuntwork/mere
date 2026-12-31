@@ -248,24 +248,18 @@ fn createPackageFromManifest(ctx: *Context, temp_dir: []const u8, manifest_bytes
     return ManifestResult{ .manifest_data = manifest_bytes, .pkg_manifest = pkg_manifest, .pkg = pkg, .format = format };
 }
 
+/// The ImportError for package metadata that could not be read, keeping the
+/// record of why.
+fn metadataFailure(ctx: *Context, err: meta.MetaError, temp_dir: []const u8) ImportError {
+    return ctx.remapOrFail(err, @as(ImportError, switch (err) {
+        error.OutOfMemory => ImportError.OutOfMemory,
+        error.ParseError, error.InvalidInput => ImportError.InvalidInput,
+        error.FileSystem, error.PermissionDenied => ImportError.FileSystem,
+    }), temp_dir, "failed to read meta.kdl");
+}
+
 fn readMetaAndPopulatePackage(ctx: *Context, temp_dir: []const u8, pkg: *package.Package) !void {
-    var pkg_meta = meta.readFile(ctx.allocator, temp_dir) catch |err| {
-        switch (err) {
-            meta.MetaError.OutOfMemory => {
-                return ctx.fail(ImportError.OutOfMemory, temp_dir, "out of memory reading meta.kdl");
-            },
-            meta.MetaError.ParseError => {
-                return ctx.fail(ImportError.InvalidInput, temp_dir, "failed to parse meta.kdl");
-            },
-            meta.MetaError.FileSystem => {
-                ctx.debug("no meta.kdl found, package has no recorded dependencies", .{});
-                return;
-            },
-            else => {
-                return ctx.fail(ImportError.InvalidInput, temp_dir, "failed to read meta.kdl");
-            },
-        }
-    };
+    var pkg_meta = meta.readFile(ctx, temp_dir) catch |err| return metadataFailure(ctx, err, temp_dir);
     defer pkg_meta.deinit();
 
     for (pkg_meta.dependencies.items) |dep| {
@@ -302,13 +296,9 @@ fn readMetaAndPopulatePackage(ctx: *Context, temp_dir: []const u8, pkg: *package
 /// string for the properties column containing recipe metadata (description,
 /// url, licenses, source URLs). Returns null if no metadata is present.
 fn buildPropertiesJson(ctx: *Context, temp_dir: []const u8) !?[]const u8 {
-    // A package with no readable metadata simply has no properties. Running out
-    // of memory is not that: it is reported, so a package is never imported
-    // with silently missing metadata.
-    var pkg_meta = meta.readFile(ctx.allocator, temp_dir) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
+    // A package without metadata has no properties. Metadata that cannot be
+    // read is reported, so a package is never imported with it missing.
+    var pkg_meta = meta.readFile(ctx, temp_dir) catch |err| return metadataFailure(ctx, err, temp_dir);
     defer pkg_meta.deinit();
 
     // Only produce JSON if there's actually metadata.
@@ -409,13 +399,12 @@ fn computeAndVerifyContentHash(ctx: *Context, temp_dir: []const u8, pkg_manifest
 }
 
 fn validateProjectionIndex(ctx: *Context, temp_dir: []const u8) !void {
-    var stored = projection_index.readFile(ctx.allocator, temp_dir) catch |err| {
-        return switch (err) {
-            projection_index.ProjectionError.OutOfMemory => ctx.fail(ImportError.OutOfMemory, temp_dir, "out of memory reading projection.v1"),
-            projection_index.ProjectionError.PermissionDenied => ctx.fail(ImportError.FileSystem, temp_dir, "permission denied reading projection.v1"),
-            projection_index.ProjectionError.InvalidInput => ctx.fail(ImportError.InvalidInput, temp_dir, "projection.v1 missing or invalid"),
-            projection_index.ProjectionError.FileSystem => ctx.fail(ImportError.FileSystem, temp_dir, "failed to read projection.v1"),
-        };
+    var stored = projection_index.readFile(ctx, temp_dir) catch |err| {
+        return ctx.remapOrFail(err, @as(ImportError, switch (err) {
+            error.OutOfMemory => ImportError.OutOfMemory,
+            error.InvalidInput => ImportError.InvalidInput,
+            error.FileSystem, error.PermissionDenied => ImportError.FileSystem,
+        }), temp_dir, "failed to read projection.v1");
     };
     defer stored.deinit();
 
@@ -2338,4 +2327,36 @@ test "a package without its manifest says which file is missing" {
     const format: manifest.Format = .v2;
     try std.testing.expectError(ImportError.PackageNotFound, verifyManifestSignatureAndGetBytes(ctx, test_env.path, &.{"ab"}, &.{}, format));
     try errors.expectExplained(ctx, error.PackageNotFound, .{ .subject = format.manifestFilename(), .details = "FileNotFound" });
+}
+
+test "importing refuses a package whose metadata cannot be read" {
+    var env = try @import("test_helpers.zig").createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const ctx = &env.ctx;
+    // Reading a directory fails like a disk error does: not as a missing file.
+    try env.tmp.dir.createDirPath(p.currentIo(), ".mere/meta.kdl");
+    const reason: errors.Explanation = .{ .subject = ".mere/meta.kdl", .details = "(IsDir)" };
+
+    var pkg = package.Package.init(ctx);
+    defer pkg.deinit();
+    try std.testing.expectError(ImportError.FileSystem, readMetaAndPopulatePackage(ctx, env.path, &pkg));
+    try errors.expectExplained(ctx, ImportError.FileSystem, reason);
+
+    ctx.resetDiagnostics();
+    try std.testing.expectError(ImportError.FileSystem, buildPropertiesJson(ctx, env.path));
+    try errors.expectExplained(ctx, ImportError.FileSystem, reason);
+
+    ctx.resetDiagnostics();
+    try std.testing.expectError(ImportError.InvalidInput, validateProjectionIndex(ctx, env.path));
+    try errors.expectExplained(ctx, ImportError.InvalidInput, .{ .subject = ".mere/projection.v1", .details = "missing" });
+
+    if (std.os.linux.geteuid() == 0) return;
+    try env.tmp.dir.deleteDir(p.currentIo(), ".mere/meta.kdl");
+    const private = try env.tmp.dir.createFile(p.currentIo(), ".mere/meta.kdl", .{ .permissions = .fromMode(0) });
+    private.close(p.currentIo());
+    try std.testing.expectError(ImportError.FileSystem, readMetaAndPopulatePackage(ctx, env.path, &pkg));
+    try errors.expectExplained(ctx, ImportError.FileSystem, .{ .subject = ".mere/meta.kdl", .details = "(AccessDenied)" });
 }

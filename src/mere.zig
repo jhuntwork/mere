@@ -67,6 +67,9 @@ pub const Context = struct {
     diagnostic_context: ?DiagnosticContext = null,
     /// Whether `sign.loadAllKeys` has warned about keys that cannot be used.
     unusable_keys_reported: bool = false,
+    /// Whether `repo_sources.loadTrustedFingerprints` has warned about
+    /// problems in the user's trusted.kdl.
+    trust_file_reported: bool = false,
     diag_arena: ?std.heap.ArenaAllocator = null,
     ui_emitter: ui.NoopEmitter,
     custom_emitter: ?*ui.Emitter = null,

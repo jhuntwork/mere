@@ -211,6 +211,23 @@ fn mapReconcileError(err: service_reconcile.ReconcileError) ActivationError {
     };
 }
 
+/// The failure to report for a service-tree error, keeping the record of why
+/// and adding what activation was doing.
+fn reconcileFailure(ctx: *mere.Context, err: service_reconcile.ReconcileError, comptime doing: []const u8) ActivationError {
+    return ctx.addContext(ctx.remapOrFail(err, mapReconcileError(err), "dinit", "the service tree could not be changed"), doing, .{});
+}
+
+/// Put the previous service tree back after an activation that failed. If that
+/// fails too it is a warning: the failure to report is the one that stopped the
+/// activation.
+fn restoreServiceTree(ctx: *mere.Context, staged: *service_reconcile.StagedDinit) void {
+    const prior_record = ctx.diagnostic_context;
+    staged.rollback(ctx) catch |err| {
+        mere.ui.emit.logFmtSeverity(ctx, null, .warn, "the previous service tree {s} was not restored: {s}", .{ staged.service_root, ctx.reasonFor(err) });
+        ctx.diagnostic_context = prior_record;
+    };
+}
+
 /// Attempt activation and always return an explicit commit outcome.
 ///
 /// Failures before the pointer switch are returned as `not_committed`. Once
@@ -264,10 +281,12 @@ fn activateSystemGenerationInternal(
                 return ctx.remapOrFail(err, generationFailure(err, ActivationError.CorruptData), previous_path, "could not read the current generation's manifest");
             defer previous.deinit();
             service_policy.checkTransition(ctx, previous.packages.items, manifest.packages.items) catch |err| {
-                return switch (err) {
+                return ctx.remapOrFail(err, @as(ActivationError, switch (err) {
                     error.OutOfMemory => ActivationError.OutOfMemory,
+                    error.PermissionDenied => ActivationError.PermissionDenied,
+                    error.FileSystem => ActivationError.FileSystem,
                     else => ActivationError.InvalidInput,
-                };
+                }), profile_dir, "cannot compare the services of the two generations");
             };
         }
     }
@@ -276,11 +295,7 @@ fn activateSystemGenerationInternal(
     var pointer_committed = false;
     var staged_dinit: ?service_reconcile.StagedDinit = null;
     defer if (staged_dinit) |*staged| {
-        if (!pointer_committed) {
-            staged.rollback() catch {
-                ctx.setDiagnosticContext("dinit", "failed to restore the previous service tree before activation commit");
-            };
-        }
+        if (!pointer_committed) restoreServiceTree(ctx, staged);
         staged.discard(ctx);
     };
 
@@ -290,8 +305,8 @@ fn activateSystemGenerationInternal(
         const current_num = generation.getCurrentGeneration(ctx, profile_dir) catch |err|
             return ctx.remapOrFail(err, generationFailure(err, ActivationError.FileSystem), profile_dir, "could not read the current generation");
         if (current_num == gen_num) {
-            service_reconcile.finalizeDinitBackup(ctx.allocator, target_path) catch |err| {
-                return ctx.failFmt(mapReconcileError(err), "dinit", "cannot repair the previous service-tree backup: {s}", .{@errorName(err)});
+            service_reconcile.finalizeDinitBackup(ctx, target_path) catch |err| {
+                return reconcileFailure(ctx, err, "repairing the backup of the previous service tree");
             };
         }
         // The dinit tree is inside the target generation, not the provider's
@@ -299,10 +314,10 @@ fn activateSystemGenerationInternal(
         // rollback guard restores an existing tree when the target is already
         // current, and discarding a new generation removes its tree.
         staged_dinit = service_reconcile.stageDinit(ctx, target_path, manifest.packages.items, &.{}) catch |err| {
-            return ctx.failFmt(mapReconcileError(err), "dinit", "cannot realize generation services: {s}", .{@errorName(err)});
+            return reconcileFailure(ctx, err, "preparing the generation services");
         };
         if (staged_dinit) |*staged| {
-            staged.commit() catch |err| return ctx.failFmt(mapReconcileError(err), "dinit", "cannot publish generation services: {s}", .{@errorName(err)});
+            staged.commit(ctx) catch |err| return reconcileFailure(ctx, err, "publishing the generation services");
         }
     }
 
@@ -378,9 +393,8 @@ fn activateSystemGenerationInternal(
     }.make;
 
     if (staged_dinit) |*staged| {
-        staged.finalize() catch |err| {
-            const mapped = mapReconcileError(err);
-            ctx.setDiagnosticContext("dinit", "generation committed; previous service tree cleanup needs repair");
+        staged.finalize(ctx) catch |err| {
+            const mapped = reconcileFailure(ctx, err, "removing the copy of the previous service tree, after the generation was committed");
             const result = committedResult(.committed_needs_repair, mapped, etc_result.copied, etc_result.skipped, etc_result.differing, boot_artifacts_staged);
             etc_result.deinit();
             return result;
@@ -478,8 +492,8 @@ pub fn repairSystemGeneration(
     gcroots.ensureCurrentRootForProfile(ctx, gc_roots_dir, profile_dir) catch |err| {
         return ctx.remapOrFail(err, mapGCRootError(err), gc_roots_dir, "failed to protect the active generation during repair");
     };
-    service_reconcile.finalizeDinitBackup(ctx.allocator, current_generation_path) catch |err| {
-        return ctx.failFmt(mapReconcileError(err), "dinit", "failed to repair the previous service-tree backup: {s}", .{@errorName(err)});
+    service_reconcile.finalizeDinitBackup(ctx, current_generation_path) catch |err| {
+        return reconcileFailure(ctx, err, "repairing the backup of the previous service tree");
     };
 
     var manifest = try loadValidatedTargetManifest(ctx, profile_dir, gen_num, verificationEnabled(verification));
@@ -635,11 +649,7 @@ fn applyEtcTemplatesForManifest(
             etc.EtcError.PermissionDenied => "permission denied",
             etc.EtcError.FileSystem => "file system error",
         };
-        const mapped_err = mapEtcError(err);
-        if (ctx.diagnostic_context == null) {
-            return ctx.fail(mapped_err, etc_dir, detail);
-        }
-        return mapped_err;
+        return ctx.remapOrFail(err, mapEtcError(err), etc_dir, detail);
     };
 }
 
@@ -908,7 +918,7 @@ fn mapEtcError(err: etc.EtcError) ActivationError {
 /// not be updated because of `err`, recorded with what caused it.
 fn rootsNeedRepair(ctx: *mere.Context, err: gcroots.GCRootsError, gc_roots_dir: []const u8) ActivationError {
     const failure = ctx.remapOrFail(err, mapGCRootError(err), gc_roots_dir, "failed to update the GC roots");
-    return ctx.addContext(failure, "generation committed; GC roots need repair", .{});
+    return ctx.addContext(failure, "updating the GC roots, after the generation was committed", .{});
 }
 
 fn mapGCRootError(err: gcroots.GCRootsError) ActivationError {
@@ -2103,7 +2113,7 @@ test "dinit backup repair preserves the backup when the replacement tree is abse
 
     try std.testing.expectError(
         service_reconcile.ReconcileError.FileSystem,
-        service_reconcile.finalizeDinitBackup(allocator, generation_root),
+        service_reconcile.finalizeDinitBackup(&test_env.ctx, generation_root),
     );
     try std.Io.Dir.accessAbsolute(path_mod.currentIo(), backup_root, .{});
 }
@@ -2138,4 +2148,84 @@ test "activation realizes the target generation's service tree and its essential
     try std.testing.expectEqual(ActivationError.FileSystem, retry.failure.?);
     try std.Io.Dir.accessAbsolute(path_mod.currentIo(), worker, .{});
     try std.Io.Dir.accessAbsolute(path_mod.currentIo(), bundle, .{});
+}
+
+test "activation says which package's metadata cannot be used" {
+    var fx = try RollbackFixture.init(&.{}, &.{"worker"});
+    defer fx.deinit();
+    const ctx = &fx.env.ctx;
+    const allocator = ctx.allocator;
+    const store_root = try std.fs.path.join(allocator, &.{ fx.env.path, "mere", "store" });
+    defer allocator.free(store_root);
+    const target_path = try generation.getGenerationPath(allocator, fx.profile_dir, 2);
+    defer allocator.free(target_path);
+    var manifest = try generation.readManifest(ctx, store_root, target_path);
+    defer manifest.deinit();
+    var object = try std.Io.Dir.openDirAbsolute(path_mod.currentIo(), manifest.packages.items[0].store_path, .{});
+    defer object.close(path_mod.currentIo());
+    try object.writeFile(path_mod.currentIo(), .{ .sub_path = ".mere/meta.kdl", .data = "services {" });
+    const reason: errors.Explanation = .{ .subject = ".mere/meta.kdl", .details = "not valid KDL" };
+
+    // The check that no live service is removed reads the metadata first.
+    const checked = activateSystemGeneration(ctx, 2, .fast);
+    try std.testing.expectEqual(ActivationOutcome.not_committed, checked.outcome);
+    try std.testing.expectEqual(ActivationError.InvalidInput, checked.failure.?);
+    try errors.expectExplained(ctx, checked.failure.?, reason);
+
+    // A failure to read it is not reported as invalid input.
+    try object.deleteFile(path_mod.currentIo(), ".mere/meta.kdl");
+    try object.createDir(path_mod.currentIo(), ".mere/meta.kdl", .default_dir);
+    const unread = activateSystemGeneration(ctx, 2, .fast);
+    try std.testing.expectEqual(ActivationError.FileSystem, unread.failure.?);
+    try errors.expectExplained(ctx, unread.failure.?, .{ .subject = ".mere/meta.kdl", .details = "(IsDir)" });
+    try object.deleteDir(path_mod.currentIo(), ".mere/meta.kdl");
+    if (std.os.linux.geteuid() != 0) {
+        const private = try object.createFile(path_mod.currentIo(), ".mere/meta.kdl", .{ .permissions = .fromMode(0) });
+        private.close(path_mod.currentIo());
+        const refused = activateSystemGeneration(ctx, 2, .fast);
+        try std.testing.expectEqual(ActivationError.PermissionDenied, refused.failure.?);
+        try errors.expectExplained(ctx, refused.failure.?, .{ .subject = ".mere/meta.kdl", .details = "(AccessDenied)" });
+        try object.deleteFile(path_mod.currentIo(), ".mere/meta.kdl");
+    }
+    try object.writeFile(path_mod.currentIo(), .{ .sub_path = ".mere/meta.kdl", .data = "services {" });
+
+    // Without that check, preparing the service tree reads it.
+    PolicyHost.live = false;
+    service_policy.setProbeForTest(.{ .is_host_root = struct {
+        fn notHost(_: []const u8) anyerror!bool {
+            return false;
+        }
+    }.notHost });
+    ctx.resetDiagnostics();
+    const staged = activateSystemGeneration(ctx, 2, .fast);
+    try std.testing.expectEqual(ActivationOutcome.not_committed, staged.outcome);
+    try errors.expectExplained(ctx, staged.failure.?, .{ .subject = reason.subject, .details = reason.details, .frame = "generation services" });
+}
+
+test "a service tree that is not restored is a warning beside the failure that stopped activation" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const ctx = &env.ctx;
+    const allocator = ctx.allocator;
+    // The copy it should restore from is gone.
+    var staged: service_reconcile.StagedDinit = .{
+        .allocator = allocator,
+        .service_root = try std.fs.path.join(allocator, &.{ env.path, "dinit.d" }),
+        .stage_root = try std.fs.path.join(allocator, &.{ env.path, "dinit.d.mere-new" }),
+        .backup_root = try std.fs.path.join(allocator, &.{ env.path, "dinit.d.mere-old" }),
+        .had_old_tree = true,
+        .committed = true,
+    };
+    defer staged.discard(ctx);
+    var probe = th.LogProbe{ .needle = "dinit.d was not restored: failed to restore the service tree from its copy (FileNotFound)" };
+    ctx.setEmitter(&probe.emitter);
+    ctx.recordFailure(ActivationError.FileSystem, "boot", "the failure to report");
+
+    restoreServiceTree(ctx, &staged);
+    try std.testing.expectEqual(@as(usize, 1), probe.seen);
+    try errors.expectExplained(ctx, ActivationError.FileSystem, .{ .subject = "boot" });
 }
