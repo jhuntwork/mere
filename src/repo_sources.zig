@@ -125,6 +125,10 @@ fn userTrustedKdlPath(ctx: *Context) ![]const u8 {
     return resolveUserTrustedKdlPath(ctx.allocator, ctx.home_dir orelse home_env);
 }
 
+/// The fingerprints of the keys this user trusts for local repositories: their
+/// own `mere.pub`, and those in `~/.mere/trusted.kdl`. A trust file that cannot
+/// be used, or an entry in it, is reported and trusts nothing. The caller owns
+/// the list and its strings.
 pub fn loadTrustedFingerprints(ctx: *Context) !std.ArrayList([]const u8) {
     var fingerprints: std.ArrayList([]const u8) = .empty;
     errdefer {
@@ -158,38 +162,39 @@ pub fn loadTrustedFingerprints(ctx: *Context) !std.ArrayList([]const u8) {
     };
     defer ctx.allocator.free(trusted_path);
 
+    try appendTrustFileFingerprints(ctx, trusted_path, &fingerprints);
+
+    const from_trusted_kdl = fingerprints.items.len - auto_trusted_count;
+    ctx.debug("loaded {d} trusted fingerprints total ({d} from trusted.kdl)", .{ fingerprints.items.len, from_trusted_kdl });
+    return fingerprints;
+}
+
+/// Add the fingerprints in the user's trust file to `fingerprints`. A missing
+/// file adds none. Anything else that keeps the file or an entry from being
+/// used is reported once per command, and trusts nothing.
+fn appendTrustFileFingerprints(ctx: *Context, trusted_path: []const u8, fingerprints: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
+    const warnings: TrustFileWarnings = .{ .ctx = ctx, .path = trusted_path, .reported = ctx.trust_file_reported };
+    defer ctx.trust_file_reported = true;
+
     const io = path_mod.currentIo();
     const file = std.Io.Dir.openFileAbsolute(io, trusted_path, .{}) catch |err| {
-        ctx.debug("trusted.kdl not found or inaccessible: {}", .{err});
-        return fingerprints;
+        if (err != error.FileNotFound) warnings.unusable("cannot open it: {s}", .{@errorName(err)});
+        return;
     };
     defer file.close(io);
 
-    const stat = file.stat(io) catch |err| {
-        ctx.debug("failed to stat trusted.kdl: {}", .{err});
-        return fingerprints;
-    };
-    if (stat.size > 1024 * 1024) {
-        ctx.debug("trusted.kdl too large: {d}", .{stat.size});
-        return fingerprints;
-    }
+    const stat = file.stat(io) catch |err| return warnings.unusable("cannot examine it: {s}", .{@errorName(err)});
+    if (stat.size > max_trust_file_size) return warnings.unusable("it is larger than {d} bytes", .{max_trust_file_size});
 
     const content = try ctx.allocator.alloc(u8, @intCast(stat.size));
     defer ctx.allocator.free(content);
+    const bytes_read = file.readPositionalAll(io, content, 0) catch |err| return warnings.unusable("cannot read it: {s}", .{@errorName(err)});
+    if (bytes_read != content.len) return warnings.unusable("it changed while it was being read", .{});
 
-    const bytes_read = file.readPositionalAll(io, content, 0) catch |err| {
-        ctx.debug("failed to read trusted.kdl: {}", .{err});
-        return fingerprints;
-    };
-    if (bytes_read != stat.size) {
-        ctx.debug("failed to read complete trusted.kdl content", .{});
-        return fingerprints;
-    }
-
-    var nodes = kdl.parseDocument(ctx.allocator, content) catch |err| {
+    var problem: ?[]const u8 = null;
+    var nodes = kdl.parseDocumentDetailed(ctx.allocator, content, &problem) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        ctx.debug("failed to parse trusted.kdl: {}", .{err});
-        return fingerprints;
+        return warnings.unusable("it is not valid KDL: {s}", .{problem orelse @errorName(err)});
     };
     defer {
         for (nodes.items) |*node| node.deinit();
@@ -197,23 +202,53 @@ pub fn loadTrustedFingerprints(ctx: *Context) !std.ArrayList([]const u8) {
     }
 
     for (nodes.items) |node| {
-        if (std.mem.eql(u8, node.name, "trusted-fingerprint")) {
-            if (node.getFirstArgString()) |fp_str| {
-                if (fp_str.len != 64) {
-                    ctx.debug("invalid fingerprint length in trusted.kdl: {d}", .{fp_str.len});
-                    continue;
-                }
-                const fp_copy = try ctx.allocator.dupe(u8, fp_str);
-                errdefer ctx.allocator.free(fp_copy);
-                try fingerprints.append(ctx.allocator, fp_copy);
-            }
+        if (!std.mem.eql(u8, node.name, "trusted-fingerprint")) {
+            warnings.warn("\"{s}\" is not \"trusted-fingerprint\", so it is ignored", .{node.name});
+            continue;
         }
+        const fingerprint = node.getFirstArgString() orelse {
+            warnings.warn("a trusted-fingerprint names no fingerprint, so it is ignored", .{});
+            continue;
+        };
+        if (!isFingerprint(fingerprint)) {
+            warnings.warn("the fingerprint \"{s}\" is not 64 hexadecimal digits, so it is ignored", .{fingerprint});
+            continue;
+        }
+        if (node.arguments.items.len > 1) {
+            warnings.warn("a trusted-fingerprint has several values, and only the first is used", .{});
+        }
+        const owned = try std.ascii.allocLowerString(ctx.allocator, fingerprint);
+        errdefer ctx.allocator.free(owned);
+        try fingerprints.append(ctx.allocator, owned);
+    }
+}
+
+const max_trust_file_size = 1024 * 1024;
+
+fn isFingerprint(text: []const u8) bool {
+    if (text.len != 64) return false;
+    for (text) |char| if (!std.ascii.isHex(char)) return false;
+    return true;
+}
+
+/// Reports what is wrong with the trust file. A command may load the file
+/// several times, and warns only the first; later loads log under --verbose.
+const TrustFileWarnings = struct {
+    ctx: *Context,
+    path: []const u8,
+    reported: bool,
+
+    /// The whole file is not used, because of what `fmt` says.
+    fn unusable(self: TrustFileWarnings, comptime fmt: []const u8, args: anytype) void {
+        self.warn("the keys in it are not trusted (" ++ fmt ++ ")", args);
     }
 
-    const from_trusted_kdl = fingerprints.items.len - auto_trusted_count;
-    ctx.debug("loaded {d} trusted fingerprints total ({d} from trusted.kdl)", .{ fingerprints.items.len, from_trusted_kdl });
-    return fingerprints;
-}
+    fn warn(self: TrustFileWarnings, comptime fmt: []const u8, args: anytype) void {
+        const values = .{self.path} ++ args;
+        if (self.reported) return self.ctx.debug("{s}: " ++ fmt, values);
+        mere.ui.emit.logFmtSeverity(self.ctx, null, .warn, "{s}: " ++ fmt, values);
+    }
+};
 
 /// Discover local dev repos under /mere/dev/repo/ and append them as
 /// RepoCaches directly. This avoids injecting them into the Config (which
@@ -629,4 +664,74 @@ test "a local repository that cannot be checked is skipped without explaining a 
         keys.deinit(ctx.allocator);
     }
     try std.testing.expectEqual(@as(usize, 1), probe.seen);
+}
+
+test "a trusted.kdl that cannot be used is reported, and the rest of it still counts" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const ctx = &env.ctx;
+    const io = path_mod.currentIo();
+    try env.tmp.dir.deleteFile(io, ".mere/keys/mere.pub");
+    const good = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    const Case = struct { data: ?[]const u8, warning: []const u8, trusted: usize };
+    for ([_]Case{
+        .{ .data = null, .warning = "cannot read it: IsDir", .trusted = 0 },
+        .{ .data = "trusted-fingerprint \"" ++ good ++ "\"\nbroken {", .warning = "not valid KDL", .trusted = 0 },
+        .{ .data = "trusted-fingerprints \"" ++ good ++ "\"", .warning = "\"trusted-fingerprints\"", .trusted = 0 },
+        .{ .data = "trusted-fingerprint \"abc\"\ntrusted-fingerprint \"" ++ good ++ "\"", .warning = "\"abc\"", .trusted = 1 },
+        .{ .data = "trusted-fingerprint \"g" ++ good[1..] ++ "\"", .warning = "64 hexadecimal digits", .trusted = 0 },
+        .{ .data = "trusted-fingerprint\ntrusted-fingerprint \"" ++ good ++ "\"", .warning = "names no fingerprint", .trusted = 1 },
+        .{ .data = "trusted-fingerprint \"" ++ good ++ "\" \"" ++ good ++ "\"", .warning = "only the first", .trusted = 1 },
+    }) |case| {
+        if (case.data) |data| {
+            try env.tmp.dir.writeFile(io, .{ .sub_path = ".mere/trusted.kdl", .data = data });
+        } else try env.tmp.dir.createDir(io, ".mere/trusted.kdl", .default_dir);
+        defer if (case.data == null) env.tmp.dir.deleteDir(io, ".mere/trusted.kdl") catch {};
+
+        ctx.trust_file_reported = false;
+        var named = th.LogProbe{ .needle = ".mere/trusted.kdl" };
+        ctx.setEmitter(&named.emitter);
+        // A command may load the file several times, and warns only the first.
+        for (0..2) |_| {
+            var fingerprints = try loadTrustedFingerprints(ctx);
+            defer {
+                for (fingerprints.items) |fp| ctx.allocator.free(fp);
+                fingerprints.deinit(ctx.allocator);
+            }
+            try std.testing.expectEqual(case.trusted, fingerprints.items.len);
+        }
+        try std.testing.expectEqual(@as(usize, 1), named.seen);
+
+        ctx.trust_file_reported = false;
+        var probe = th.LogProbe{ .needle = case.warning };
+        ctx.setEmitter(&probe.emitter);
+        var again = try loadTrustedFingerprints(ctx);
+        for (again.items) |fp| ctx.allocator.free(fp);
+        again.deinit(ctx.allocator);
+        try std.testing.expectEqual(@as(usize, 1), probe.seen);
+        // The warning must not explain a later failure.
+        try std.testing.expect(ctx.diagnostic_context == null);
+    }
+}
+
+test "a fingerprint in trusted.kdl may be written in capitals" {
+    var env = try @import("test_helpers.zig").createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const ctx = &env.ctx;
+    try env.tmp.dir.deleteFile(path_mod.currentIo(), ".mere/keys/mere.pub");
+    try env.tmp.dir.writeFile(path_mod.currentIo(), .{ .sub_path = ".mere/trusted.kdl", .data = "trusted-fingerprint \"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\"" });
+    var fingerprints = try loadTrustedFingerprints(ctx);
+    defer {
+        for (fingerprints.items) |fp| ctx.allocator.free(fp);
+        fingerprints.deinit(ctx.allocator);
+    }
+    try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", fingerprints.items[0]);
 }

@@ -2051,13 +2051,15 @@ const ScriptOutputCapture = struct {
 };
 
 fn emitPackageMetadataReport(
-    allocator: std.mem.Allocator,
     ctx: *mere.Context,
     pkg_name: []const u8,
     files_copied: usize,
     staging_dir: []const u8,
 ) void {
-    var pkg_meta = meta.readFile(allocator, staging_dir) catch |err| {
+    // The report is only information, so it leaves this record as it was.
+    const prior_record = ctx.diagnostic_context;
+    var pkg_meta = meta.readFile(ctx, staging_dir) catch |err| {
+        defer ctx.diagnostic_context = prior_record;
         var files_buf: ui.DecimalBuffer = undefined;
         const files_text = ui.decimal(&files_buf, files_copied);
         const unavailable_segments = [_]ui.Segment{
@@ -2068,7 +2070,7 @@ fn emitPackageMetadataReport(
             .{ .text = " metadata ", .kind = .normal },
             .{ .text = "unavailable", .kind = .warn },
             .{ .text = " (", .kind = .normal },
-            .{ .text = @errorName(err), .kind = .detail },
+            .{ .text = ctx.reasonFor(err), .kind = .detail },
             .{ .text = ")", .kind = .normal },
         };
         emit.logSegmentsSeverity(ctx, .build, .warn, &unavailable_segments);
@@ -3130,7 +3132,7 @@ test "emitPackageMetadataReport logs dependencies and provisions" {
     try pkg_meta.addProvision(.bin, "report-tool");
     try meta.writeFile(&test_env.ctx, staging_dir, &pkg_meta);
 
-    emitPackageMetadataReport(test_env.ctx.allocator, &test_env.ctx, "report-pkg", 2, staging_dir);
+    emitPackageMetadataReport(&test_env.ctx, "report-pkg", 2, staging_dir);
 
     try std.testing.expect(capture.contains("report report-pkg: files=2 deps=1 provides=1"));
     try std.testing.expect(capture.contains("dep elf-needed: libc.so.6"));

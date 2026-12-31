@@ -991,6 +991,8 @@ trusted-fingerprint "def456...64chars..."  // Bob's key (coworker)
 
 **Empty trusted.kdl**: If the file is missing or empty, no local repositories are trusted (they are skipped).
 
+**Damaged trusted.kdl**: If the file cannot be read or is not valid KDL, none of its keys are trusted, and mere warns with the file and the reason. An entry that is not a `trusted-fingerprint` with 64 hexadecimal digits is ignored with a warning, and the other entries still count. The command goes on either way.
+
 ---
 
 ### 9.2 Key Resolution and Security

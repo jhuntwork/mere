@@ -64,9 +64,13 @@ pub fn projectionIndexMatches(ctx: *Context, store_path: []const u8) ContentErro
         return ctx.failFmt(mapIndexFsError(err), store_path, "failed to examine projection.v1: {s}", .{@errorName(err)});
     };
     if (!is_file) return false;
-    var recorded = projection_index.readFile(ctx.allocator, store_path) catch |err| {
-        if (err == error.InvalidInput) return false;
-        return ctx.failFmt(mapProjectionError(err), store_path, "failed to read projection.v1: {s}", .{@errorName(err)});
+    const prior_record = ctx.diagnostic_context;
+    var recorded = projection_index.readFile(ctx, store_path) catch |err| {
+        if (err == error.InvalidInput) {
+            ctx.diagnostic_context = prior_record;
+            return false;
+        }
+        return ctx.remapOrFail(err, mapProjectionError(err), store_path, "failed to read projection.v1");
     };
     defer recorded.deinit();
     var derived = projection_index.deriveFromPayload(ctx, store_path) catch |err| {
@@ -1878,4 +1882,17 @@ test "replacing a projection index follows no symlink out of its place" {
     try errors.expectExplained(ctx, error.CorruptData, .{ .subject = object });
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("outside", try root.readFile(io, "outside-dir/projection.v1", &buf));
+}
+
+test "a projection index that does not match leaves an earlier failure explained" {
+    var env = try @import("test_helpers.zig").createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const ctx = &env.ctx;
+    try env.tmp.dir.writeFile(path_mod.currentIo(), .{ .sub_path = ".mere/projection.v1", .data = "damaged" });
+    ctx.recordFailure(error.FileSystem, "earlier", "the failure to report");
+    try std.testing.expect(!try projectionIndexMatches(ctx, env.path));
+    try errors.expectExplained(ctx, error.FileSystem, .{ .subject = "earlier" });
 }

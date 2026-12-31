@@ -29,7 +29,7 @@ pub const StagedDinit = struct {
     had_old_tree: bool = false,
     committed: bool = false,
 
-    pub fn commit(self: *StagedDinit) ReconcileError!void {
+    pub fn commit(self: *StagedDinit, ctx: *mere.Context) ReconcileError!void {
         const io = path.currentIo();
         const backup_root = self.allocator.print("{s}.mere-old", .{self.service_root}) catch
             return error.OutOfMemory;
@@ -38,24 +38,27 @@ pub const StagedDinit = struct {
         // not delete it while retrying, because it may be the only copy of
         // the previously active service tree.
         if (std.Io.Dir.accessAbsolute(io, backup_root, .{})) |_| {
-            self.allocator.free(backup_root);
-            return error.FileSystem;
+            defer self.allocator.free(backup_root);
+            return ctx.fail(error.FileSystem, backup_root, "an earlier activation left this copy of the service tree, which may be the only one");
         } else |err| switch (err) {
             error.FileNotFound => {},
             else => {
-                self.allocator.free(backup_root);
-                return mapFsError(err);
+                defer self.allocator.free(backup_root);
+                return fsFailure(ctx, err, backup_root, "check for an earlier copy of the service tree");
             },
         }
 
         var old_exists = false;
         if (std.Io.Dir.accessAbsolute(io, self.service_root, .{})) |_| {
             old_exists = true;
-        } else |_| {}
+        } else |err| if (err != error.FileNotFound) {
+            defer self.allocator.free(backup_root);
+            return fsFailure(ctx, err, self.service_root, "check for a service tree");
+        }
         if (old_exists) {
             std.Io.Dir.renameAbsolute(self.service_root, backup_root, io) catch |err| {
                 self.allocator.free(backup_root);
-                return mapFsError(err);
+                return fsFailure(ctx, err, self.service_root, "set aside the service tree");
             };
             // Record ownership before attempting the second rename. If that
             // rename fails and restoration also fails, discard must preserve
@@ -77,22 +80,22 @@ pub const StagedDinit = struct {
                     // cleanup path will preserve it if restoration failed.
                 }
             }
-            return mapFsError(err);
+            return fsFailure(ctx, err, self.service_root, "publish the service tree");
         };
         self.committed = true;
     }
 
     /// Restore the service tree that was visible before `commit`.
     /// This is used only before the generation pointer commit point.
-    pub fn rollback(self: *StagedDinit) ReconcileError!void {
+    pub fn rollback(self: *StagedDinit, ctx: *mere.Context) ReconcileError!void {
         if (!self.committed) {
             if (self.backup_root) |backup| {
                 path.deleteTreeAbsolute(self.service_root) catch |err| switch (err) {
                     error.FileNotFound => {},
-                    else => return mapFsError(err),
+                    else => return fsFailure(ctx, err, self.service_root, "remove the new service tree"),
                 };
                 std.Io.Dir.renameAbsolute(backup, self.service_root, path.currentIo()) catch |err| {
-                    return mapFsError(err);
+                    return fsFailure(ctx, err, backup, "restore the service tree from its copy");
                 };
                 self.allocator.free(backup);
                 self.backup_root = null;
@@ -102,12 +105,12 @@ pub const StagedDinit = struct {
         }
         path.deleteTreeAbsolute(self.service_root) catch |err| switch (err) {
             error.FileNotFound => {},
-            else => return mapFsError(err),
+            else => return fsFailure(ctx, err, self.service_root, "remove the new service tree"),
         };
         if (self.had_old_tree) {
-            const backup = self.backup_root orelse return error.FileSystem;
+            const backup = self.backup_root orelse return ctx.fail(error.FileSystem, self.service_root, "the earlier service tree has no copy to restore");
             std.Io.Dir.renameAbsolute(backup, self.service_root, path.currentIo()) catch |err| {
-                return mapFsError(err);
+                return fsFailure(ctx, err, backup, "restore the service tree from its copy");
             };
             self.allocator.free(backup);
             self.backup_root = null;
@@ -118,12 +121,12 @@ pub const StagedDinit = struct {
 
     /// Remove the retained old tree after the generation pointer commits.
     /// A failure leaves the backup in place so repair can restore it later.
-    pub fn finalize(self: *StagedDinit) ReconcileError!void {
+    pub fn finalize(self: *StagedDinit, ctx: *mere.Context) ReconcileError!void {
         if (!self.committed) return;
         if (self.backup_root) |backup| {
             path.deleteTreeAbsolute(backup) catch |err| switch (err) {
                 error.FileNotFound => {},
-                else => return mapFsError(err),
+                else => return fsFailure(ctx, err, backup, "remove the copy of the earlier service tree"),
             };
             self.allocator.free(backup);
             self.backup_root = null;
@@ -152,7 +155,8 @@ pub const StagedDinit = struct {
 /// Remove a retained replacement backup after the generation pointer has
 /// selected this generation. Refuse to delete the backup if the replacement
 /// tree is absent, because the backup may be the only recoverable tree.
-pub fn finalizeDinitBackup(allocator: std.mem.Allocator, generation_root: []const u8) ReconcileError!void {
+pub fn finalizeDinitBackup(ctx: *mere.Context, generation_root: []const u8) ReconcileError!void {
+    const allocator = ctx.allocator;
     const service_root = std.fs.path.join(allocator, &.{ generation_root, "usr", "share", "dinit.d" }) catch {
         return error.OutOfMemory;
     };
@@ -164,15 +168,15 @@ pub fn finalizeDinitBackup(allocator: std.mem.Allocator, generation_root: []cons
 
     if (std.Io.Dir.accessAbsolute(path.currentIo(), backup_root, .{})) |_| {
         if (std.Io.Dir.accessAbsolute(path.currentIo(), service_root, .{})) |_| {} else |err| {
-            return mapFsError(err);
+            return fsFailure(ctx, err, service_root, "find the service tree that replaced an earlier copy");
         }
         path.deleteTreeAbsolute(backup_root) catch |err| switch (err) {
             error.FileNotFound => {},
-            else => return mapFsError(err),
+            else => return fsFailure(ctx, err, backup_root, "remove the copy of the earlier service tree"),
         };
     } else |err| switch (err) {
         error.FileNotFound => {},
-        else => return mapFsError(err),
+        else => return fsFailure(ctx, err, backup_root, "check for an earlier copy of the service tree"),
     }
 }
 
@@ -196,9 +200,9 @@ pub fn stageDinit(
 
     path.deleteTreeAbsolute(stage_root) catch |err| switch (err) {
         error.FileNotFound => {},
-        else => return mapFsError(err),
+        else => return fsFailure(ctx, err, stage_root, "remove an unfinished service tree"),
     };
-    path.ensureDirExists(stage_root) catch |err| return mapFsError(err);
+    path.ensureDirExists(stage_root) catch |err| return fsFailure(ctx, err, stage_root, "create the service tree");
 
     var target_names = std.StringHashMap(void).init(allocator);
     defer freeNames(allocator, &target_names);
@@ -210,7 +214,7 @@ pub fn stageDinit(
     // The complete package-owned tree is built off to the side. This avoids
     // exposing a partially updated service set to dinit.
     for (packages) |pkg| {
-        var package_meta = meta.readFile(allocator, pkg.store_path) catch |err| return mapMetaError(err);
+        var package_meta = meta.readFile(ctx, pkg.store_path) catch |err| return metadataFailure(ctx, err, pkg.store_path);
         defer package_meta.deinit();
         for (package_meta.services.items) |service| {
             try writeDinitService(ctx, stage_root, &service);
@@ -229,11 +233,11 @@ pub fn reconcileDinit(
     previous_packages: []const generation.PackageEntry,
 ) ReconcileError!void {
     var staged = try stageDinit(ctx, ctx.root_path, packages, previous_packages);
-    staged.commit() catch |err| {
+    staged.commit(ctx) catch |err| {
         staged.discard(ctx);
         return err;
     };
-    staged.finalize() catch |err| {
+    staged.finalize(ctx) catch |err| {
         staged.discard(ctx);
         return err;
     };
@@ -247,15 +251,15 @@ fn collectNames(
 ) ReconcileError!void {
     const allocator = ctx.allocator;
     for (packages) |pkg| {
-        var package_meta = meta.readFile(allocator, pkg.store_path) catch |err| return mapMetaError(err);
+        var package_meta = meta.readFile(ctx, pkg.store_path) catch |err| return metadataFailure(ctx, err, pkg.store_path);
         defer package_meta.deinit();
         for (package_meta.services.items) |service| {
-            if (!validServiceName(service.name)) return error.InvalidInput;
-            if (names.contains(service.name)) return error.DuplicateService;
+            if (!validServiceName(service.name)) return ctx.failFmt(error.InvalidInput, pkg.store_path, "\"{s}\" cannot be the name of a service", .{service.name});
+            if (names.contains(service.name)) return ctx.failFmt(error.DuplicateService, pkg.store_path, "the service {s} is already defined by a package in this generation", .{service.name});
             const owned_name = allocator.dupe(u8, service.name) catch return error.OutOfMemory;
-            names.put(owned_name, {}) catch |err| {
+            names.put(owned_name, {}) catch {
                 allocator.free(owned_name);
-                return if (err == error.OutOfMemory) error.OutOfMemory else error.FileSystem;
+                return error.OutOfMemory;
             };
         }
     }
@@ -269,7 +273,7 @@ fn writeEssentialBundle(ctx: *mere.Context, root: []const u8, packages: []const 
         names.deinit(allocator);
     }
     for (packages) |pkg| {
-        var data = meta.readFile(allocator, pkg.store_path) catch |err| return mapMetaError(err);
+        var data = meta.readFile(ctx, pkg.store_path) catch |err| return metadataFailure(ctx, err, pkg.store_path);
         defer data.deinit();
         for (data.services.items) |service| {
             if (service.essential) {
@@ -296,15 +300,15 @@ fn writeEssentialBundle(ctx: *mere.Context, root: []const u8, packages: []const 
     }
     const file_path = try std.fs.path.join(allocator, &.{ root, "mere-essential" });
     defer allocator.free(file_path);
-    var file = std.Io.Dir.createFileAbsolute(path.currentIo(), file_path, .{}) catch |err| return mapFsError(err);
+    var file = std.Io.Dir.createFileAbsolute(path.currentIo(), file_path, .{}) catch |err| return fsFailure(ctx, err, file_path, "create the required boot bundle");
     defer file.close(path.currentIo());
-    file.writeStreamingAll(path.currentIo(), content.items) catch |err| return mapFsError(err);
+    file.writeStreamingAll(path.currentIo(), content.items) catch |err| return fsFailure(ctx, err, file_path, "write the required boot bundle");
     const directory = try std.fs.path.join(allocator, &.{ root, "mere-essential.d" });
     defer allocator.free(directory);
-    path.ensureDirExists(directory) catch |err| return mapFsError(err);
-    var dir = std.Io.Dir.openDirAbsolute(path.currentIo(), directory, .{}) catch |err| return mapFsError(err);
+    path.ensureDirExists(directory) catch |err| return fsFailure(ctx, err, directory, "create the directory");
+    var dir = std.Io.Dir.openDirAbsolute(path.currentIo(), directory, .{}) catch |err| return fsFailure(ctx, err, directory, "open the directory");
     defer dir.close(path.currentIo());
-    dir.symLink(path.currentIo(), "../mere-essential", "mere-essential", .{}) catch |err| return mapFsError(err);
+    dir.symLink(path.currentIo(), "../mere-essential", "mere-essential", .{}) catch |err| return fsFailure(ctx, err, directory, "link the required boot bundle into the directory");
 }
 
 fn writeDinitService(ctx: *mere.Context, service_root: []const u8, service: *const meta.Service) ReconcileError!void {
@@ -352,17 +356,17 @@ fn writeDinitService(ctx: *mere.Context, service_root: []const u8, service: *con
 
     if (service.essential) content.appendSlice(allocator, "# mere: essential = true\n") catch return error.OutOfMemory;
 
-    var file = std.Io.Dir.createFileAbsolute(io, temp_path, .{}) catch |err| return mapFsError(err);
+    var file = std.Io.Dir.createFileAbsolute(io, temp_path, .{}) catch |err| return fsFailure(ctx, err, temp_path, "create the service file");
     file.writeStreamingAll(io, content.items) catch |err| {
         file.close(io);
         ctx.ignore(std.Io.Dir.deleteFileAbsolute(io, temp_path), "removing a partial dinit service file");
-        return mapFsError(err);
+        return fsFailure(ctx, err, temp_path, "write the service file");
     };
     file.close(io);
 
     std.Io.Dir.renameAbsolute(temp_path, file_path, io) catch |err| {
         ctx.ignore(std.Io.Dir.deleteFileAbsolute(io, temp_path), "removing a partial dinit service file");
-        return mapFsError(err);
+        return fsFailure(ctx, err, file_path, "publish the service file");
     };
 }
 
@@ -442,21 +446,26 @@ fn freeNames(allocator: std.mem.Allocator, names: *std.StringHashMap(void)) void
     names.deinit();
 }
 
-fn mapFsError(err: anyerror) ReconcileError {
-    return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.AccessDenied => error.PermissionDenied,
+/// The ReconcileError for a failed file operation on `subject`, recording
+/// what was being done and why it failed.
+fn fsFailure(ctx: *mere.Context, err: anyerror, subject: []const u8, comptime doing: []const u8) ReconcileError {
+    const failure: ReconcileError = switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.AccessDenied, error.PermissionDenied => error.PermissionDenied,
         else => error.FileSystem,
     };
+    return ctx.failFmt(failure, subject, "failed to " ++ doing ++ " ({s})", .{@errorName(err)});
 }
 
-fn mapMetaError(err: anyerror) ReconcileError {
-    return switch (err) {
+/// The ReconcileError for package metadata that could not be read, keeping
+/// the record of why.
+fn metadataFailure(ctx: *mere.Context, err: meta.MetaError, store_path: []const u8) ReconcileError {
+    return ctx.remapOrFail(err, @as(ReconcileError, switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        error.AccessDenied => error.PermissionDenied,
+        error.PermissionDenied => error.PermissionDenied,
         error.InvalidInput, error.ParseError => error.InvalidInput,
-        else => error.FileSystem,
-    };
+        error.FileSystem => error.FileSystem,
+    }), store_path, "failed to read the package metadata");
 }
 
 test "reconcileDinit materializes metadata and removes stale services" {
@@ -782,4 +791,41 @@ test "reconcileDinit releases its allocations on every failure point" {
     const b = try writeEssentialFixture(&env.ctx, aa, env.path, "svc-b", false);
     // Each run replaces the tree from the previous one, so the sweep is repeatable.
     try std.testing.checkAllAllocationFailures(std.testing.allocator, sweepStage, .{ a.store_path, b.store_path, env.path });
+}
+
+test "a service tree that cannot be prepared or published says why" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx = &env.ctx;
+    const io = path.currentIo();
+
+    const bad = try writeEssentialFixture(ctx, arena.allocator(), env.path, "bad", false);
+    const again = try writeEssentialFixture(ctx, arena.allocator(), env.path, "again", false);
+    try std.testing.expectError(error.DuplicateService, reconcileDinit(ctx, &.{ again, again }, &.{}));
+    try mere.errors.expectExplained(ctx, error.DuplicateService, .{ .subject = "/again", .details = "service again" });
+
+    try env.tmp.dir.writeFile(io, .{ .sub_path = "bad/.mere/meta.kdl", .data = "services { service \"a/b\" { type \"daemon\"; }; }" });
+    try std.testing.expectError(error.InvalidInput, reconcileDinit(ctx, &.{bad}, &.{}));
+    try mere.errors.expectExplained(ctx, error.InvalidInput, .{ .subject = "/bad", .details = "a/b" });
+
+    try env.tmp.dir.writeFile(io, .{ .sub_path = "bad/.mere/meta.kdl", .data = "services {" });
+    try std.testing.expectError(error.InvalidInput, reconcileDinit(ctx, &.{bad}, &.{}));
+    try mere.errors.expectExplained(ctx, error.InvalidInput, .{ .subject = "bad/.mere/meta.kdl", .details = "not valid KDL" });
+
+    // A backup that an earlier failure left behind is never overwritten.
+    try env.tmp.dir.createDirPath(io, "usr/share/dinit.d.mere-old");
+    try std.testing.expectError(error.FileSystem, reconcileDinit(ctx, &.{again}, &.{}));
+    try mere.errors.expectExplained(ctx, error.FileSystem, .{ .subject = "dinit.d.mere-old", .details = "left" });
+    try env.tmp.dir.deleteDir(io, "usr/share/dinit.d.mere-old");
+
+    try env.tmp.dir.deleteTree(io, "usr");
+    try env.tmp.dir.writeFile(io, .{ .sub_path = "usr", .data = "" });
+    try std.testing.expectError(error.FileSystem, reconcileDinit(ctx, &.{again}, &.{}));
+    try mere.errors.expectExplained(ctx, error.FileSystem, .{ .subject = "dinit.d.mere-new", .details = "(NotDir)" });
 }

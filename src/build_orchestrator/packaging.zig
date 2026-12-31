@@ -24,7 +24,7 @@ pub const PackageError = error{
 };
 
 pub const CreatePackageArtifactFn = *const fn (*mere.Context, packaging.PackageArtifactConfig) anyerror!packaging.PackageArtifactResult;
-pub const EmitPackageMetadataReportFn = *const fn (std.mem.Allocator, *mere.Context, []const u8, usize, []const u8) void;
+pub const EmitPackageMetadataReportFn = *const fn (*mere.Context, []const u8, usize, []const u8) void;
 pub const PackageArchiveNodeRecorder = struct {
     ptr: *anyopaque,
     record_fn: *const fn (*anyopaque, build_artifacts.NodeExecutionKind, []const u8, []const u8) anyerror!void,
@@ -662,7 +662,6 @@ fn packageStagedPackage(
         };
         emit.resultSegments(ctx, .build, &segments);
         emit_package_metadata_report(
-            allocator,
             ctx,
             if (artifact.name.len > 0) artifact.name else parsed_recipe.name,
             staged.copied_files.len,
@@ -877,7 +876,6 @@ fn finalizePackageArchiveJob(
     emit.logSegmentsSeverity(ctx, .build, .info, &dedup_segments);
 
     emit_package_metadata_report(
-        allocator,
         ctx,
         if (job.artifact.name.len > 0) job.artifact.name else parsed_recipe.name,
         job.staged.copied_files.len,
@@ -1277,7 +1275,7 @@ test "packageArtifacts records archive metadata for staged packages" {
     };
 
     const NoopMetadataReport = struct {
-        pub fn emit(_: std.mem.Allocator, _: *mere.Context, _: []const u8, _: usize, _: []const u8) void {}
+        pub fn emit(_: *mere.Context, _: []const u8, _: usize, _: []const u8) void {}
     };
 
     StubPackager.calls = 0;
@@ -1354,7 +1352,7 @@ test "packageArtifacts returns error when archive creation fails under stop poli
     };
 
     const NoopMetadataReport = struct {
-        pub fn emit(_: std.mem.Allocator, _: *mere.Context, _: []const u8, _: usize, _: []const u8) void {}
+        pub fn emit(_: *mere.Context, _: []const u8, _: usize, _: []const u8) void {}
     };
 
     const err = packageArtifacts(
@@ -1448,7 +1446,7 @@ test "packageArtifacts compresses man pages by default before packaging" {
     };
 
     const NoopMetadataReport = struct {
-        pub fn emit(_: std.mem.Allocator, _: *mere.Context, _: []const u8, _: usize, _: []const u8) void {}
+        pub fn emit(_: *mere.Context, _: []const u8, _: usize, _: []const u8) void {}
     };
 
     try packageArtifacts(
@@ -1544,7 +1542,7 @@ test "packageArtifacts respects compress-manpages false" {
     };
 
     const NoopMetadataReport = struct {
-        pub fn emit(_: std.mem.Allocator, _: *mere.Context, _: []const u8, _: usize, _: []const u8) void {}
+        pub fn emit(_: *mere.Context, _: []const u8, _: usize, _: []const u8) void {}
     };
 
     try packageArtifacts(
@@ -1619,7 +1617,7 @@ test "packageArtifacts continues on archive failure under continue policy" {
     };
 
     const NoopMetadataReport = struct {
-        pub fn emit(_: std.mem.Allocator, _: *mere.Context, _: []const u8, _: usize, _: []const u8) void {}
+        pub fn emit(_: *mere.Context, _: []const u8, _: usize, _: []const u8) void {}
     };
 
     try packageArtifacts(
@@ -1711,7 +1709,7 @@ test "packageArtifacts emits per-package metadata report callback" {
         pub var files: usize = 0;
         pub var staging: []const u8 = "";
 
-        pub fn emit(_: std.mem.Allocator, _: *mere.Context, name: []const u8, file_count: usize, staging_dir_in: []const u8) void {
+        pub fn emit(_: *mere.Context, name: []const u8, file_count: usize, staging_dir_in: []const u8) void {
             calls += 1;
             pkg_name = name;
             files = file_count;
@@ -1848,7 +1846,7 @@ test "packageArtifacts creates package archives concurrently and preserves outpu
     };
 
     const NoopMetadataReport = struct {
-        pub fn emit(_: std.mem.Allocator, _: *mere.Context, _: []const u8, _: usize, _: []const u8) void {}
+        pub fn emit(_: *mere.Context, _: []const u8, _: usize, _: []const u8) void {}
     };
 
     StubPackager.tracker = .{};
