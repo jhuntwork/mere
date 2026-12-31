@@ -109,8 +109,7 @@ pub fn clear(
     defer allocator.free(cache_root);
 
     ctx.acquireBuildCacheLock(cache_root) catch |err| {
-        ctx.setDiagnosticContextFmt(cache_root, "failed to acquire build cache lock ({s})", .{@errorName(err)});
-        return mapFsError(err);
+        return ctx.failFmt(mapFsError(err), cache_root, "failed to acquire build cache lock ({s})", .{@errorName(err)});
     };
     defer ctx.releaseBuildCacheLock();
 
@@ -389,64 +388,47 @@ pub fn storeDirectoryForKey(
     actual_path: ?[]const u8,
 ) CacheError!CacheRecord {
     const cache_root = buildCacheRoot(allocator, ctx) catch |err| {
-        ctx.setDiagnosticContextFmt(src_dir, "failed to resolve build cache root ({s})", .{@errorName(err)});
-        return err;
+        return ctx.failFmt(err, src_dir, "failed to resolve build cache root ({s})", .{@errorName(err)});
     };
     defer allocator.free(cache_root);
 
     ctx.acquireBuildCacheLock(cache_root) catch |err| {
-        ctx.setDiagnosticContextFmt(cache_root, "failed to acquire build cache lock ({s})", .{@errorName(err)});
-        return mapFsError(err);
+        return ctx.failFmt(mapFsError(err), cache_root, "failed to acquire build cache lock ({s})", .{@errorName(err)});
     };
     defer ctx.releaseBuildCacheLock();
 
     const artifacts_root = std.fs.path.join(allocator, &.{ cache_root, "artifacts" }) catch |err| {
-        ctx.setDiagnosticContextFmt(cache_root, "failed to build cache artifacts path ({s})", .{@errorName(err)});
-        return mapFsError(err);
+        return ctx.failFmt(mapFsError(err), cache_root, "failed to build cache artifacts path ({s})", .{@errorName(err)});
     };
     defer allocator.free(artifacts_root);
     const keys_root = std.fs.path.join(allocator, &.{ cache_root, "keys", kind.asString() }) catch |err| {
-        ctx.setDiagnosticContextFmt(cache_root, "failed to build cache keys path for {s} ({s})", .{ kind.asString(), @errorName(err) });
-        return mapFsError(err);
+        return ctx.failFmt(mapFsError(err), cache_root, "failed to build cache keys path for {s} ({s})", .{ kind.asString(), @errorName(err) });
     };
     defer allocator.free(keys_root);
-    ensurePath(artifacts_root) catch |err| {
-        ctx.setDiagnosticContextFmt(artifacts_root, "failed to create cache artifacts root ({s})", .{@errorName(err)});
-        return err;
-    };
-    ensurePath(keys_root) catch |err| {
-        ctx.setDiagnosticContextFmt(keys_root, "failed to create cache keys root ({s})", .{@errorName(err)});
-        return err;
-    };
+    try ensurePath(ctx, artifacts_root);
+    try ensurePath(ctx, keys_root);
 
     const artifact_digest_hex = hash.calculateBuildSnapshotHash(allocator, src_dir, null) catch |err| {
-        ctx.setDiagnosticContextFmt(src_dir, "failed to hash source tree for cache storage ({s})", .{@errorName(err)});
-        return mapHashError(err);
+        return ctx.failFmt(mapHashError(err), src_dir, "failed to hash source tree for cache storage ({s})", .{@errorName(err)});
     };
     errdefer allocator.free(artifact_digest_hex);
 
     const artifact_dir = std.fs.path.join(allocator, &.{ artifacts_root, artifact_digest_hex }) catch |err| {
-        ctx.setDiagnosticContextFmt(artifacts_root, "failed to build artifact cache dir for {s} ({s})", .{ artifact_digest_hex, @errorName(err) });
-        return mapFsError(err);
+        return ctx.failFmt(mapFsError(err), artifacts_root, "failed to build artifact cache dir for {s} ({s})", .{ artifact_digest_hex, @errorName(err) });
     };
     defer allocator.free(artifact_dir);
     const payload_dir = std.fs.path.join(allocator, &.{ artifact_dir, "payload" }) catch |err| {
-        ctx.setDiagnosticContextFmt(artifact_dir, "failed to build cache payload dir ({s})", .{@errorName(err)});
-        return mapFsError(err);
+        return ctx.failFmt(mapFsError(err), artifact_dir, "failed to build cache payload dir ({s})", .{@errorName(err)});
     };
     defer allocator.free(payload_dir);
     const metadata_path = std.fs.path.join(allocator, &.{ artifact_dir, "meta.kdl" }) catch |err| {
-        ctx.setDiagnosticContextFmt(artifact_dir, "failed to build cache metadata path ({s})", .{@errorName(err)});
-        return mapFsError(err);
+        return ctx.failFmt(mapFsError(err), artifact_dir, "failed to build cache metadata path ({s})", .{@errorName(err)});
     };
     defer allocator.free(metadata_path);
 
-    const payload_exists = dirExists(payload_dir);
+    const payload_exists = try isStored(ctx, payload_dir);
     if (!payload_exists) {
-        ensurePath(artifact_dir) catch |err| {
-            ctx.setDiagnosticContextFmt(artifact_dir, "failed to create artifact cache dir ({s})", .{@errorName(err)});
-            return err;
-        };
+        try ensurePath(ctx, artifact_dir);
         copyTreeAtomic(allocator, ctx, src_dir, payload_dir) catch |err| {
             if (ctx.getDiagnosticContext().details == null) {
                 ctx.setDiagnosticContextFmt(payload_dir, "failed to copy source tree into cache payload ({s})", .{@errorName(err)});
@@ -454,25 +436,21 @@ pub fn storeDirectoryForKey(
             return err;
         };
         writeArtifactMetadata(ctx, metadata_path, kind, artifact_digest_hex) catch |err| {
-            ctx.setDiagnosticContextFmt(metadata_path, "failed to write cache artifact metadata ({s})", .{@errorName(err)});
-            return err;
+            return ctx.failFmt(err, metadata_path, "failed to write cache artifact metadata ({s})", .{@errorName(err)});
         };
     }
 
     const actual_subpath = computeActualSubpath(allocator, src_dir, actual_path) catch |err| {
-        ctx.setDiagnosticContextFmt(src_dir, "failed to compute cached actual subpath ({s})", .{@errorName(err)});
-        return err;
+        return ctx.failFmt(err, src_dir, "failed to compute cached actual subpath ({s})", .{@errorName(err)});
     };
     errdefer if (actual_subpath) |subpath| allocator.free(subpath);
 
     const key_path = std.fs.path.join(allocator, &.{ keys_root, keyHexFilename(key_hex) }) catch |err| {
-        ctx.setDiagnosticContextFmt(keys_root, "failed to build cache key record path for {s} ({s})", .{ key_hex, @errorName(err) });
-        return mapFsError(err);
+        return ctx.failFmt(mapFsError(err), keys_root, "failed to build cache key record path for {s} ({s})", .{ key_hex, @errorName(err) });
     };
     defer allocator.free(key_path);
     writeKeyRecord(ctx, allocator, key_path, kind, key_hex, artifact_digest_hex, actual_subpath) catch |err| {
-        ctx.setDiagnosticContextFmt(key_path, "failed to write cache key record ({s})", .{@errorName(err)});
-        return err;
+        return ctx.failFmt(err, key_path, "failed to write cache key record ({s})", .{@errorName(err)});
     };
 
     return CacheRecord{
@@ -495,13 +473,11 @@ pub fn restoreDirectoryForKey(
     defer allocator.free(cache_root);
 
     const keys_root = std.fs.path.join(allocator, &.{ cache_root, "keys", kind.asString() }) catch |err| {
-        ctx.setDiagnosticContextFmt(cache_root, "failed to build cache keys path ({s})", .{@errorName(err)});
-        return err;
+        return ctx.failFmt(err, cache_root, "failed to build cache keys path ({s})", .{@errorName(err)});
     };
     defer allocator.free(keys_root);
     const key_path = std.fs.path.join(allocator, &.{ keys_root, keyHexFilename(key_hex) }) catch |err| {
-        ctx.setDiagnosticContextFmt(keys_root, "failed to build cache key path for {s} ({s})", .{ key_hex, @errorName(err) });
-        return err;
+        return ctx.failFmt(err, keys_root, "failed to build cache key path for {s} ({s})", .{ key_hex, @errorName(err) });
     };
     defer allocator.free(key_path);
 
@@ -509,30 +485,26 @@ pub fn restoreDirectoryForKey(
     errdefer record.deinit();
 
     const payload_dir = std.fs.path.join(allocator, &.{ cache_root, "artifacts", record.artifact_digest_hex, "payload" }) catch |err| {
-        ctx.setDiagnosticContextFmt(cache_root, "failed to build cache payload path for artifact {s} ({s})", .{ record.artifact_digest_hex, @errorName(err) });
-        return err;
+        return ctx.failFmt(err, cache_root, "failed to build cache payload path for artifact {s} ({s})", .{ record.artifact_digest_hex, @errorName(err) });
     };
     defer allocator.free(payload_dir);
-    if (!dirExists(payload_dir)) {
+    if (!try isStored(ctx, payload_dir)) {
         record.deinit();
         return null;
     }
 
     replaceTreeFromCache(allocator, ctx, payload_dir, dest_dir) catch |err| {
-        ctx.setDiagnosticContextFmt(dest_dir, "failed to restore cached {s} tree from {s} ({s})", .{ kind.asString(), payload_dir, @errorName(err) });
-        return err;
+        return ctx.addContext(err, "restoring the cached {s} tree to {s}", .{ kind.asString(), dest_dir });
     };
 
     const restored_root = allocator.dupe(u8, dest_dir) catch |err| {
-        ctx.setDiagnosticContextFmt(dest_dir, "failed to copy restored cache root ({s})", .{@errorName(err)});
-        return err;
+        return ctx.failFmt(err, dest_dir, "failed to copy restored cache root ({s})", .{@errorName(err)});
     };
     errdefer allocator.free(restored_root);
 
     const actual_path = if (record.actual_subpath) |subpath|
         std.fs.path.join(allocator, &.{ dest_dir, subpath }) catch |err| {
-            ctx.setDiagnosticContextFmt(dest_dir, "failed to build restored cache subpath '{s}' ({s})", .{ subpath, @errorName(err) });
-            return err;
+            return ctx.failFmt(err, dest_dir, "failed to build restored cache subpath '{s}' ({s})", .{ subpath, @errorName(err) });
         }
     else
         null;
@@ -555,28 +527,24 @@ pub fn invalidateKey(
     defer allocator.free(cache_root);
 
     ctx.acquireBuildCacheLock(cache_root) catch |err| {
-        ctx.setDiagnosticContextFmt(cache_root, "failed to acquire build cache lock ({s})", .{@errorName(err)});
-        return mapFsError(err);
+        return ctx.failFmt(mapFsError(err), cache_root, "failed to acquire build cache lock ({s})", .{@errorName(err)});
     };
     defer ctx.releaseBuildCacheLock();
 
     const keys_root = std.fs.path.join(allocator, &.{ cache_root, "keys", kind.asString() }) catch |err| {
-        ctx.setDiagnosticContextFmt(cache_root, "failed to build cache keys path for {s} ({s})", .{ kind.asString(), @errorName(err) });
-        return mapFsError(err);
+        return ctx.failFmt(mapFsError(err), cache_root, "failed to build cache keys path for {s} ({s})", .{ kind.asString(), @errorName(err) });
     };
     defer allocator.free(keys_root);
 
     const key_path = std.fs.path.join(allocator, &.{ keys_root, keyHexFilename(key_hex) }) catch |err| {
-        ctx.setDiagnosticContextFmt(keys_root, "failed to build cache key path for {s} ({s})", .{ key_hex, @errorName(err) });
-        return mapFsError(err);
+        return ctx.failFmt(mapFsError(err), keys_root, "failed to build cache key path for {s} ({s})", .{ key_hex, @errorName(err) });
     };
     defer allocator.free(key_path);
 
     std.Io.Dir.deleteFileAbsolute(path_mod.currentIo(), key_path) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => {
-            ctx.setDiagnosticContextFmt(key_path, "failed to invalidate cache key record ({s})", .{@errorName(err)});
-            return mapFsError(err);
+            return ctx.failFmt(mapFsError(err), key_path, "failed to invalidate cache key record ({s})", .{@errorName(err)});
         },
     };
 
@@ -687,8 +655,7 @@ pub fn gc(
     if (!dirExists(cache_root)) return .{};
 
     ctx.acquireBuildCacheLock(cache_root) catch |err| {
-        ctx.setDiagnosticContextFmt(cache_root, "failed to acquire build cache lock ({s})", .{@errorName(err)});
-        return mapFsError(err);
+        return ctx.failFmt(mapFsError(err), cache_root, "failed to acquire build cache lock ({s})", .{@errorName(err)});
     };
     defer ctx.releaseBuildCacheLock();
 
@@ -824,8 +791,7 @@ pub fn storeSplitStagingForKey(
     defer allocator.free(cache_root);
 
     ctx.acquireBuildCacheLock(cache_root) catch |err| {
-        ctx.setDiagnosticContextFmt(cache_root, "failed to acquire build cache lock ({s})", .{@errorName(err)});
-        return mapFsError(err);
+        return ctx.failFmt(mapFsError(err), cache_root, "failed to acquire build cache lock ({s})", .{@errorName(err)});
     };
     defer ctx.releaseBuildCacheLock();
 
@@ -846,8 +812,7 @@ pub fn restoreSplitStagingForKey(
     staged_packages: *std.ArrayList(split_staging.StagedPackage),
 ) CacheError!?CacheRecord {
     const pkg_root = std.fs.path.join(allocator, &.{ workspace_recipe_root, "pkg" }) catch |err| {
-        ctx.setDiagnosticContextFmt(workspace_recipe_root, "failed to build split-stage package root ({s})", .{@errorName(err)});
-        return err;
+        return ctx.failFmt(err, workspace_recipe_root, "failed to build split-stage package root ({s})", .{@errorName(err)});
     };
     defer allocator.free(pkg_root);
 
@@ -860,21 +825,27 @@ pub fn restoreSplitStagingForKey(
     const cache_root = try buildCacheRoot(allocator, ctx);
     defer allocator.free(cache_root);
     const metadata_path = std.fs.path.join(allocator, &.{ cache_root, "artifacts", restored.?.record.artifact_digest_hex, "split-stage.kdl" }) catch |err| {
-        ctx.setDiagnosticContextFmt(cache_root, "failed to build split-stage metadata path for artifact {s} ({s})", .{ restored.?.record.artifact_digest_hex, @errorName(err) });
-        return err;
+        return ctx.failFmt(err, cache_root, "failed to build split-stage metadata path for artifact {s} ({s})", .{ restored.?.record.artifact_digest_hex, @errorName(err) });
     };
     defer allocator.free(metadata_path);
-    readSplitStageMetadata(allocator, ctx, metadata_path, workspace_recipe_root, packages, staged_packages) catch |err| {
-        const diag = ctx.getDiagnosticContext();
-        if (diag.subject == null and diag.details == null) {
-            ctx.setDiagnosticContextFmt(metadata_path, "failed to read split-stage metadata ({s})", .{@errorName(err)});
-        }
-        return err;
+    const prior_record = ctx.diagnostic_context;
+    readSplitStageMetadata(allocator, ctx, metadata_path, workspace_recipe_root, packages, staged_packages) catch |err| switch (err) {
+        // The packages are staged again after a miss, which replaces both the
+        // tree restored above and the damaged metadata.
+        error.InvalidInput, error.FileSystem => {
+            ctx.debug("ignoring cached split packages whose metadata is damaged: {s} ({s})", .{ metadata_path, ctx.reasonFor(err) });
+            ctx.diagnostic_context = prior_record;
+            split_staging.clearStagedPackages(allocator, staged_packages);
+            return null;
+        },
+        else => return err,
     };
 
+    const key_copy = try allocator.dupe(u8, restored.?.record.key_hex);
+    errdefer allocator.free(key_copy);
     return CacheRecord{
         .kind = restored.?.record.kind,
-        .key_hex = try allocator.dupe(u8, restored.?.record.key_hex),
+        .key_hex = key_copy,
         .artifact_digest_hex = try allocator.dupe(u8, restored.?.record.artifact_digest_hex),
         .actual_subpath = null,
         .allocator = allocator,
@@ -895,8 +866,7 @@ pub fn storePackageArchiveForKey(
     defer allocator.free(cache_root);
 
     ctx.acquireBuildCacheLock(cache_root) catch |err| {
-        ctx.setDiagnosticContextFmt(cache_root, "failed to acquire build cache lock ({s})", .{@errorName(err)});
-        return mapFsError(err);
+        return ctx.failFmt(mapFsError(err), cache_root, "failed to acquire build cache lock ({s})", .{@errorName(err)});
     };
     defer ctx.releaseBuildCacheLock();
 
@@ -904,10 +874,10 @@ pub fn storePackageArchiveForKey(
     defer allocator.free(artifacts_root);
     const keys_root = try std.fs.path.join(allocator, &.{ cache_root, "keys", ArtifactKind.package_archive.asString() });
     defer allocator.free(keys_root);
-    try ensurePath(artifacts_root);
-    try ensurePath(keys_root);
+    try ensurePath(ctx, artifacts_root);
+    try ensurePath(ctx, keys_root);
 
-    const artifact_digest_hex = hash.calculateFileHash(ctx, archive_path) catch |err| return mapHashError(err);
+    const artifact_digest_hex = hash.calculateFileHash(ctx, archive_path) catch |err| return ctx.remap(err, mapHashError(err));
     errdefer allocator.free(artifact_digest_hex);
     if (!std.mem.eql(u8, artifact_digest_hex, archive_hash)) {
         return error.InvalidInput;
@@ -926,10 +896,10 @@ pub fn storePackageArchiveForKey(
 
     // An interrupted build can leave any part missing or cut short, so each
     // is checked, and the small metadata is always written.
-    try ensurePath(artifact_dir);
+    try ensurePath(ctx, artifact_dir);
     try writeArtifactMetadata(ctx, metadata_path, .package_archive, artifact_digest_hex);
-    if (!dirExists(staging_cache_dir)) try copyTreeAtomic(allocator, ctx, staging_dir, staging_cache_dir);
-    if (!try fileHasHash(ctx, archive_cache_path, archive_hash)) try copyFileReplace(archive_path, archive_cache_path);
+    if (!try isStored(ctx, staging_cache_dir)) try copyTreeAtomic(allocator, ctx, staging_dir, staging_cache_dir);
+    if (!try fileHasHash(ctx, archive_cache_path, archive_hash)) try copyFileReplace(allocator, ctx, archive_path, archive_cache_path);
     try writePackageArchiveMetadata(ctx, allocator, package_meta_path, std.fs.path.basename(archive_path), content_hash, archive_hash, signature);
 
     const key_path = try std.fs.path.join(allocator, &.{ keys_root, keyHexFilename(key_hex) });
@@ -972,7 +942,7 @@ pub fn restorePackageArchiveForKey(
     const package_meta_path = try std.fs.path.join(allocator, &.{ artifact_dir, "package-archive.kdl" });
     defer allocator.free(package_meta_path);
 
-    if (!dirExists(staging_cache_dir) or !fileExists(archive_cache_path)) return null;
+    if (!try isStored(ctx, staging_cache_dir) or !try isStored(ctx, archive_cache_path)) return null;
 
     const meta = readPackageArchiveMetadata(allocator, package_meta_path) catch |err| switch (err) {
         error.InvalidInput, error.FileSystem => {
@@ -991,13 +961,13 @@ pub fn restorePackageArchiveForKey(
     try replaceTreeFromCache(allocator, ctx, staging_cache_dir, staging_dir);
     const archive_path = try std.fs.path.join(allocator, &.{ output_dir, meta.archive_basename });
     defer if (!hit) allocator.free(archive_path);
-    try copyFileReplace(archive_cache_path, archive_path);
+    try copyFileReplace(allocator, ctx, archive_cache_path, archive_path);
 
     // The cached archive can bit-rot or otherwise diverge from the metadata
     // recorded when it was stored. Re-verify before handing back a
     // hash/signature pair that might not match the bytes just restored,
     // mirroring the check storePackageArchiveForKey already does on write.
-    const actual_hash = hash.calculateFileHash(ctx, archive_path) catch |err| return mapHashError(err);
+    const actual_hash = hash.calculateFileHash(ctx, archive_path) catch |err| return ctx.remap(err, mapHashError(err));
     defer allocator.free(actual_hash);
     // Treat a corrupted/stale cache entry as a miss so the caller rebuilds it
     // fresh instead of trusting a mismatched hash/signature pair. The stale
@@ -1016,8 +986,8 @@ pub fn restorePackageArchiveForKey(
 }
 
 fn fileHasHash(ctx: *mere.Context, path: []const u8, expected: []const u8) CacheError!bool {
-    if (!fileExists(path)) return false;
-    const actual = hash.calculateFileHash(ctx, path) catch |err| return mapHashError(err);
+    if (!try isStored(ctx, path)) return false;
+    const actual = hash.calculateFileHash(ctx, path) catch |err| return ctx.remap(err, mapHashError(err));
     defer ctx.allocator.free(actual);
     return std.mem.eql(u8, actual, expected);
 }
@@ -1149,13 +1119,24 @@ fn computeActualSubpath(
     return allocator.dupe(u8, ap[src_dir.len + 1 ..]) catch error.OutOfMemory;
 }
 
-fn ensurePath(path: []const u8) CacheError!void {
-    var dir = path_mod.makePathAndOpenDir(path) catch |err| return mapFsError(err);
+fn ensurePath(ctx: *mere.Context, path: []const u8) CacheError!void {
+    var dir = path_mod.makePathAndOpenDir(path) catch |err|
+        return ctx.failFmt(mapFsError(err), path, "failed to create or open directory ({s})", .{@errorName(err)});
     dir.close(path_mod.currentIo());
 }
 
 fn dirExists(path: []const u8) bool {
     std.Io.Dir.accessAbsolute(path_mod.currentIo(), path, .{}) catch return false;
+    return true;
+}
+
+/// Whether the cache holds `path`. Not being able to tell is a failure, since
+/// taking it for a miss would hide why the entry cannot be used.
+fn isStored(ctx: *mere.Context, path: []const u8) CacheError!bool {
+    std.Io.Dir.accessAbsolute(path_mod.currentIo(), path, .{}) catch |err| {
+        if (err == error.FileNotFound) return false;
+        return ctx.failFmt(mapFsError(err), path, "failed to look in the build cache ({s})", .{@errorName(err)});
+    };
     return true;
 }
 
@@ -1167,9 +1148,11 @@ fn fileExists(path: []const u8) bool {
 /// Replace a small cache file whole, so that an interrupted build never
 /// leaves one cut short.
 fn writeCacheFile(ctx: *mere.Context, file_path: []const u8, content: []const u8) CacheError!void {
-    var parent = publish.openParent(file_path) catch |err| return mapFsError(err);
+    var parent = publish.openParent(file_path) catch |err|
+        return ctx.failFmt(mapFsError(err), file_path, "failed to open its directory ({s})", .{@errorName(err)});
     defer parent.close();
-    _ = publish.replaceFile(ctx, parent.dir, parent.name, content, .{}) catch |err| return mapFsError(err);
+    _ = publish.replaceFile(ctx, parent.dir, parent.name, content, .{}) catch |err|
+        return ctx.failFmt(mapFsError(err), file_path, "failed to write cache file ({s})", .{@errorName(err)});
 }
 
 fn writeArtifactMetadata(
@@ -1190,6 +1173,10 @@ fn writeArtifactMetadata(
     try writeCacheFile(ctx, metadata_path, content);
 }
 
+/// The last line of split-stage metadata. Metadata without it was cut short, or
+/// written by an earlier release that could cut it short.
+const split_stage_end = "end\n";
+
 fn writeSplitStageMetadata(
     ctx: *mere.Context,
     allocator: std.mem.Allocator,
@@ -1202,11 +1189,14 @@ fn writeSplitStageMetadata(
     const out = &out_buf.writer;
 
     for (staged_packages) |staged| {
-        out.print("package {d}\n", .{staged.pkg_index}) catch return error.OutOfMemory;
+        // Recipes that list the same packages in another order share this file,
+        // so each is recorded by name, which is that of its directory.
+        out.print("package \"{s}\"\n", .{std.fs.path.basename(staged.staging_dir)}) catch return error.OutOfMemory;
         for (staged.copied_files) |rel_path| {
             out.print("file \"{s}\"\n", .{rel_path}) catch return error.OutOfMemory;
         }
     }
+    out.writeAll(split_stage_end) catch return error.OutOfMemory;
 
     buf = out_buf.toArrayList();
     try writeCacheFile(ctx, metadata_path, buf.items);
@@ -1240,6 +1230,12 @@ fn writePackageArchiveMetadata(
     try writeCacheFile(ctx, metadata_path, buf.items);
 }
 
+/// Whether a record of `kind` always has an `actual_subpath`, which is empty
+/// when the whole tree is meant. One without it was cut short.
+fn recordsSubpath(kind: ArtifactKind) bool {
+    return kind == .source_unpack;
+}
+
 fn writeKeyRecord(
     ctx: *mere.Context,
     allocator: std.mem.Allocator,
@@ -1257,10 +1253,10 @@ fn writeKeyRecord(
     out.print("kind \"{s}\"\n", .{kind.asString()}) catch return error.OutOfMemory;
     out.print("key \"{s}\"\n", .{key_hex}) catch return error.OutOfMemory;
     out.print("artifact_digest \"{s}\"\n", .{artifact_digest_hex}) catch return error.OutOfMemory;
-    out.print("recorded_at_unix {d}\n", .{std.Io.Clock.real.now(io).toSeconds()}) catch return error.OutOfMemory;
-    if (actual_subpath) |subpath| {
-        out.print("actual_subpath \"{s}\"\n", .{subpath}) catch return error.OutOfMemory;
+    if (recordsSubpath(kind)) {
+        out.print("actual_subpath \"{s}\"\n", .{actual_subpath orelse ""}) catch return error.OutOfMemory;
     }
+    out.print("recorded_at_unix {d}\n", .{std.Io.Clock.real.now(io).toSeconds()}) catch return error.OutOfMemory;
     buf = out_buf.toArrayList();
     try writeCacheFile(ctx, key_path, buf.items);
 }
@@ -1269,7 +1265,7 @@ fn writeKeyRecord(
 /// interrupted build can leave one cut short; it is removed, and the rebuild
 /// that follows a miss writes it again.
 fn usableKeyRecord(allocator: std.mem.Allocator, ctx: *mere.Context, kind: ArtifactKind, key_hex: []const u8, key_path: []const u8) CacheError!?CacheRecord {
-    if (!fileExists(key_path)) return null;
+    if (!try isStored(ctx, key_path)) return null;
     return readKeyRecord(allocator, kind, key_path) catch |err| switch (err) {
         error.InvalidInput, error.FileSystem => {
             ctx.debug("removing a damaged cache key record: {s} ({s})", .{ key_path, @errorName(err) });
@@ -1291,6 +1287,9 @@ fn readKeyRecord(
     var reader = file.reader(io, &.{});
     const content = reader.interface.allocRemaining(allocator, .limited(4096)) catch |err| return mapFsError(err);
     defer allocator.free(content);
+
+    // A record ends with a whole line unless it was cut short.
+    if (!std.mem.endsWith(u8, content, "\n")) return error.InvalidInput;
 
     var file_kind: ?[]const u8 = null;
     var key_hex: ?[]const u8 = null;
@@ -1318,6 +1317,13 @@ fn readKeyRecord(
 
     const parsed_kind = file_kind orelse return error.InvalidInput;
     if (!std.mem.eql(u8, parsed_kind, kind.asString())) return error.InvalidInput;
+    if (recordsSubpath(kind)) {
+        const subpath = actual_subpath orelse return error.InvalidInput;
+        if (subpath.len == 0) {
+            allocator.free(subpath);
+            actual_subpath = null;
+        }
+    }
 
     const record = CacheRecord{
         .kind = kind,
@@ -1330,6 +1336,9 @@ fn readKeyRecord(
     return record;
 }
 
+/// Add the packages in the split-stage metadata at `metadata_path` to
+/// `staged_packages`. Metadata that is missing, cut short or otherwise damaged
+/// gives InvalidInput or FileSystem, and may have added some of them.
 fn readSplitStageMetadata(
     allocator: std.mem.Allocator,
     ctx: *mere.Context,
@@ -1339,63 +1348,44 @@ fn readSplitStageMetadata(
     staged_packages: *std.ArrayList(split_staging.StagedPackage),
 ) CacheError!void {
     const io = path_mod.currentIo();
-    var file = std.Io.Dir.openFileAbsolute(io, metadata_path, .{}) catch |err| {
-        ctx.setDiagnosticContextFmt(metadata_path, "failed to read split-stage metadata ({s})", .{@errorName(err)});
-        return mapFsError(err);
+    const content = std.Io.Dir.cwd().readFileAlloc(io, metadata_path, allocator, .limited(max_split_stage_metadata)) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return ctx.failFmt(mapFsError(err), metadata_path, "failed to read split-stage metadata ({s})", .{@errorName(err)});
     };
-    defer file.close(io);
+    defer allocator.free(content);
 
-    var read_buffer: [1024 * 1024]u8 = undefined;
-    var reader = file.reader(io, &read_buffer);
+    const complete = std.mem.eql(u8, content, split_stage_end) or std.mem.endsWith(u8, content, "\n" ++ split_stage_end);
+    if (!complete) return ctx.fail(error.InvalidInput, metadata_path, "it was cut short");
 
-    var current_pkg_index: ?usize = null;
-    var current_copied: std.ArrayList([]const u8) = .empty;
+    var pkg_index: ?usize = null;
+    var copied: std.ArrayList([]const u8) = .empty;
     defer {
-        for (current_copied.items) |item| allocator.free(item);
-        current_copied.deinit(allocator);
+        for (copied.items) |item| allocator.free(item);
+        copied.deinit(allocator);
     }
 
-    while (true) {
-        const line = reader.interface.takeDelimiter('\n') catch |err| {
-            ctx.setDiagnosticContextFmt(metadata_path, "failed to read split-stage metadata line ({s})", .{@errorName(err)});
-            return mapFsError(err);
-        };
-        if (line == null) break;
-        const trimmed = std.mem.trimEnd(u8, line.?, "\r");
-        if (trimmed.len == 0) continue;
-        if (std.mem.startsWith(u8, trimmed, "package ")) {
-            if (current_pkg_index) |pkg_index| {
-                appendRestoredStagedPackage(allocator, ctx, metadata_path, workspace_recipe_root, packages, pkg_index, &current_copied, staged_packages) catch |err| {
-                    return err;
-                };
-                freeCopiedFileList(allocator, &current_copied);
-            }
-            current_pkg_index = parsePackageIndex(trimmed["package ".len..]) catch |err| {
-                ctx.setDiagnosticContextFmt(metadata_path, "failed to parse split-stage package index from line '{s}' ({s})", .{ trimmed, @errorName(err) });
-                return err;
+    var lines = std.mem.tokenizeScalar(u8, content[0 .. content.len - split_stage_end.len], '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "package ")) {
+            if (pkg_index) |index| try appendRestoredStagedPackage(allocator, workspace_recipe_root, packages, index, &copied, staged_packages);
+            pkg_index = for (packages, 0..) |package, index| {
+                if (namesPackage(line, stagedName(package))) break index;
+            } else return ctx.failFmt(error.InvalidInput, metadata_path, "the recipe has no package of '{s}'", .{line});
+        } else if (pkg_index != null and std.mem.startsWith(u8, line, "file ")) {
+            const rel_path = parseQuotedValue(allocator, line) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                return ctx.failFmt(err, metadata_path, "'{s}' names no file", .{line});
             };
-            continue;
-        }
-        if (std.mem.startsWith(u8, trimmed, "file ")) {
-            const rel_path = parseQuotedValue(allocator, trimmed) catch |err| {
-                ctx.setDiagnosticContextFmt(metadata_path, "failed to parse split-stage file entry from line '{s}' ({s})", .{ trimmed, @errorName(err) });
-                return err;
-            };
-            current_copied.append(allocator, rel_path) catch |err| {
-                allocator.free(rel_path);
-                ctx.setDiagnosticContextFmt(metadata_path, "failed to append split-stage file entry '{s}' ({s})", .{ rel_path, @errorName(err) });
-                return err;
-            };
+            errdefer allocator.free(rel_path);
+            try copied.append(allocator, rel_path);
+        } else {
+            return ctx.failFmt(error.InvalidInput, metadata_path, "unexpected line '{s}'", .{line});
         }
     }
-
-    if (current_pkg_index) |pkg_index| {
-        appendRestoredStagedPackage(allocator, ctx, metadata_path, workspace_recipe_root, packages, pkg_index, &current_copied, staged_packages) catch |err| {
-            return err;
-        };
-        freeCopiedFileList(allocator, &current_copied);
-    }
+    if (pkg_index) |index| try appendRestoredStagedPackage(allocator, workspace_recipe_root, packages, index, &copied, staged_packages);
 }
+
+const max_split_stage_metadata = 64 * 1024 * 1024;
 
 const PackageArchiveMetadata = struct {
     archive_basename: []const u8,
@@ -1457,63 +1447,37 @@ fn readPackageArchiveMetadata(
     return metadata;
 }
 
+/// The name of the directory `package` is staged in.
+fn stagedName(package: recipe.BuildArtifact) []const u8 {
+    return if (package.name.len > 0) package.name else "pkg";
+}
+
+/// Whether `line` is `package "<name>"`.
+fn namesPackage(line: []const u8, name: []const u8) bool {
+    const rest = std.mem.cutPrefix(u8, line, "package \"") orelse return false;
+    const found = std.mem.cutSuffix(u8, rest, "\"") orelse return false;
+    return std.mem.eql(u8, found, name);
+}
+
+/// Add the package at `pkg_index` with the files in `copied`, which is left
+/// empty.
 fn appendRestoredStagedPackage(
     allocator: std.mem.Allocator,
-    ctx: *mere.Context,
-    metadata_path: []const u8,
     workspace_recipe_root: []const u8,
     packages: []const recipe.BuildArtifact,
     pkg_index: usize,
-    current_copied: *std.ArrayList([]const u8),
+    copied: *std.ArrayList([]const u8),
     staged_packages: *std.ArrayList(split_staging.StagedPackage),
 ) CacheError!void {
-    if (pkg_index >= packages.len) {
-        ctx.setDiagnosticContextFmt(metadata_path, "split-stage metadata references missing package index {d}", .{pkg_index});
-        return error.InvalidInput;
-    }
-
-    const pkg_name = if (packages[pkg_index].name.len > 0) packages[pkg_index].name else "pkg";
-    const staging_dir = std.fs.path.join(allocator, &.{ workspace_recipe_root, "pkg", pkg_name }) catch |err| {
-        ctx.setDiagnosticContextFmt(workspace_recipe_root, "failed to build restored staging dir for package '{s}' ({s})", .{ pkg_name, @errorName(err) });
-        return err;
-    };
+    const staging_dir = try std.fs.path.join(allocator, &.{ workspace_recipe_root, "pkg", stagedName(packages[pkg_index]) });
     errdefer allocator.free(staging_dir);
 
-    const copied_files = allocator.alloc([]const u8, current_copied.items.len) catch |err| {
-        ctx.setDiagnosticContextFmt(metadata_path, "failed to allocate restored copied-file list for package '{s}' ({s})", .{ pkg_name, @errorName(err) });
-        return err;
-    };
-    var copied_count: usize = 0;
-    errdefer {
-        var i: usize = 0;
-        while (i < copied_count) : (i += 1) allocator.free(copied_files[i]);
-        allocator.free(copied_files);
-    }
-    for (current_copied.items, 0..) |rel_path, idx| {
-        copied_files[idx] = allocator.dupe(u8, rel_path) catch |err| {
-            ctx.setDiagnosticContextFmt(metadata_path, "failed to copy restored file entry '{s}' for package '{s}' ({s})", .{ rel_path, pkg_name, @errorName(err) });
-            return err;
-        };
-        copied_count += 1;
-    }
-
-    staged_packages.append(allocator, .{
+    try staged_packages.ensureUnusedCapacity(allocator, 1);
+    staged_packages.appendAssumeCapacity(.{
         .pkg_index = pkg_index,
         .staging_dir = staging_dir,
-        .copied_files = copied_files,
-    }) catch |err| {
-        ctx.setDiagnosticContextFmt(metadata_path, "failed to append restored staged package '{s}' ({s})", .{ pkg_name, @errorName(err) });
-        return err;
-    };
-}
-
-fn parsePackageIndex(value: []const u8) CacheError!usize {
-    return std.fmt.parseInt(usize, value, 10) catch error.InvalidInput;
-}
-
-fn freeCopiedFileList(allocator: std.mem.Allocator, copied: *std.ArrayList([]const u8)) void {
-    for (copied.items) |item| allocator.free(item);
-    copied.clearRetainingCapacity();
+        .copied_files = try copied.toOwnedSlice(allocator),
+    });
 }
 
 fn computeSigningKeyHash(ctx: *mere.Context) CacheError![]const u8 {
@@ -1525,20 +1489,11 @@ fn computeSigningKeyHash(ctx: *mere.Context) CacheError![]const u8 {
     defer if (owns_key_path) ctx.allocator.free(key_path);
 
     std.Io.Dir.accessAbsolute(path_mod.currentIo(), key_path, .{}) catch |err| switch (err) {
-        error.FileNotFound => {
-            ctx.setDiagnosticContextFmt(
-                key_path,
-                "development signing key is missing; generate it with `mere dev key generate`",
-                .{},
-            );
-            return error.MissingSigningKey;
-        },
-        else => return mapFsError(err),
+        error.FileNotFound => return ctx.fail(error.MissingSigningKey, key_path, "development signing key is missing; generate it with `mere dev key generate`"),
+        else => return ctx.failFmt(mapFsError(err), key_path, "failed to look for the development signing key ({s})", .{@errorName(err)}),
     };
 
-    return hash.calculateFileHash(ctx, key_path) catch |err| {
-        return mapHashError(err);
-    };
+    return hash.calculateFileHash(ctx, key_path) catch |err| return ctx.remap(err, mapHashError(err));
 }
 
 test "computePhaseStepKey separates phases run with and without network access" {
@@ -1598,18 +1553,48 @@ test "computePackageArchiveKey reports a missing signing key distinctly" {
     try std.testing.expect(std.mem.indexOf(u8, diagnostic.details.?, "mere dev key generate") != null);
 }
 
-fn copyFileReplace(src_path: []const u8, dest_path: []const u8) CacheError!void {
+fn copyFileReplace(allocator: std.mem.Allocator, ctx: *mere.Context, src_path: []const u8, dest_path: []const u8) CacheError!void {
     const dest_parent = std.fs.path.dirname(dest_path) orelse return error.InvalidInput;
     const io = path_mod.currentIo();
-    try ensurePath(dest_parent);
+    try ensurePath(ctx, dest_parent);
     std.Io.Dir.deleteFileAbsolute(io, dest_path) catch |err| switch (err) {
         error.FileNotFound => {},
-        else => return mapFsError(err),
+        else => return ctx.failFmt(mapFsError(err), dest_path, "failed to remove the file being replaced ({s})", .{@errorName(err)}),
     };
     std.Io.Dir.copyFileAbsolute(src_path, dest_path, io, .{}) catch |err| {
-        return mapFsError(err);
+        try expectReadable(allocator, ctx, src_path, .file);
+        return ctx.failFmt(mapFsError(err), dest_path, "failed to copy {s} ({s})", .{ src_path, @errorName(err) });
     };
-    try copyFileTimes(src_path, dest_path);
+    copyFileTimes(src_path, dest_path) catch |err|
+        return ctx.failFmt(err, dest_path, "failed to copy the timestamps of {s} ({s})", .{ src_path, @errorName(err) });
+}
+
+/// Fail naming the first path in the tree at `path` that cannot be read. A
+/// failed copy does not say which path it stopped at, or why.
+fn expectReadable(allocator: std.mem.Allocator, ctx: *mere.Context, path: []const u8, kind: std.Io.File.Kind) CacheError!void {
+    const io = path_mod.currentIo();
+    switch (kind) {
+        .file => {
+            var file = path_mod.openExistingFile(path) catch |err|
+                return ctx.failFmt(mapFsError(err), path, "failed to read it ({s})", .{@errorName(err)});
+            file.close(io);
+        },
+        .directory => {
+            var dir = path_mod.openExistingDir(path) catch |err|
+                return ctx.failFmt(mapFsError(err), path, "failed to read it ({s})", .{@errorName(err)});
+            defer dir.close(io);
+            var entries = dir.iterate();
+            while (entries.next(io) catch |err|
+                return ctx.failFmt(mapFsError(err), path, "failed to list it ({s})", .{@errorName(err)})) |entry|
+            {
+                const entry_path = try std.fs.path.join(allocator, &.{ path, entry.name });
+                defer allocator.free(entry_path);
+                try expectReadable(allocator, ctx, entry_path, entry.kind);
+            }
+        },
+        else => _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err|
+            return ctx.failFmt(mapFsError(err), path, "failed to inspect it ({s})", .{@errorName(err)}),
+    }
 }
 
 /// Set `slot` to the quoted value in `line`, freeing one it already holds.
@@ -1619,10 +1604,12 @@ fn setQuotedValue(allocator: std.mem.Allocator, slot: *?[]const u8, line: []cons
     slot.* = value;
 }
 
+/// The value between the first and last quotes in `line`. Quotes inside it are
+/// written as they are, so it may hold some.
 fn parseQuotedValue(allocator: std.mem.Allocator, line: []const u8) CacheError![]const u8 {
     const first = std.mem.indexOfScalar(u8, line, '"') orelse return error.InvalidInput;
     const rest = line[first + 1 ..];
-    const last = std.mem.indexOfScalar(u8, rest, '"') orelse return error.InvalidInput;
+    const last = std.mem.lastIndexOfScalar(u8, rest, '"') orelse return error.InvalidInput;
     return allocator.dupe(u8, rest[0..last]) catch error.OutOfMemory;
 }
 
@@ -1634,17 +1621,13 @@ fn replaceTreeFromCache(
 ) CacheError!void {
     const parent_dir = std.fs.path.dirname(dest_dir) orelse return error.InvalidInput;
     const io = path_mod.currentIo();
-    ensurePath(parent_dir) catch |err| {
-        ctx.setDiagnosticContextFmt(parent_dir, "failed to create parent dir for cache restore ({s})", .{@errorName(err)});
-        return err;
-    };
+    try ensurePath(ctx, parent_dir);
 
     var rand_bytes: [8]u8 = undefined;
     io.random(&rand_bytes);
     const rand_hex = std.fmt.bytesToHex(rand_bytes[0..], .lower);
     const tmp_dir = allocator.print("{s}.tmp-{s}", .{ dest_dir, rand_hex }) catch |err| {
-        ctx.setDiagnosticContextFmt(dest_dir, "failed to allocate temporary cache restore dir path ({s})", .{@errorName(err)});
-        return error.OutOfMemory;
+        return ctx.failFmt(error.OutOfMemory, dest_dir, "failed to allocate temporary cache restore dir path ({s})", .{@errorName(err)});
     };
     defer allocator.free(tmp_dir);
     errdefer {
@@ -1667,20 +1650,15 @@ fn replaceTreeFromCache(
         };
         defer parent.close(io);
         parent.deleteTree(io, tmp_base) catch |err| {
-            ctx.setDiagnosticContextFmt(tmp_dir, "failed to clear stale temporary cache restore dir ({s})", .{@errorName(err)});
-            return mapFsError(err);
+            return ctx.failFmt(mapFsError(err), tmp_dir, "failed to clear stale temporary cache restore dir ({s})", .{@errorName(err)});
         };
     }
-    ensurePath(tmp_dir) catch |err| {
-        ctx.setDiagnosticContextFmt(tmp_dir, "failed to create temporary cache restore dir ({s})", .{@errorName(err)});
-        return err;
-    };
+    try ensurePath(ctx, tmp_dir);
     try copyTreeContents(allocator, ctx, src_dir, tmp_dir);
 
     if (!dirExists(dest_dir)) {
         std.Io.Dir.renameAbsolute(tmp_dir, dest_dir, io) catch |err| {
-            ctx.setDiagnosticContextFmt(dest_dir, "failed to publish restored cache dir ({s})", .{@errorName(err)});
-            return mapFsError(err);
+            return ctx.failFmt(mapFsError(err), dest_dir, "failed to publish restored cache dir ({s})", .{@errorName(err)});
         };
         return;
     }
@@ -1692,8 +1670,7 @@ fn replaceTreeFromCache(
         var parent = path_mod.openExistingDir(tmp_parent) catch |err| return mapFsError(err);
         defer parent.close(io);
         parent.deleteTree(io, tmp_base) catch |err| {
-            ctx.setDiagnosticContextFmt(tmp_dir, "failed to clean replaced cache restore temp dir ({s})", .{@errorName(err)});
-            return mapFsError(err);
+            return ctx.failFmt(mapFsError(err), tmp_dir, "failed to clean replaced cache restore temp dir ({s})", .{@errorName(err)});
         };
     }
 }
@@ -1706,17 +1683,13 @@ fn copyTreeAtomic(
 ) CacheError!void {
     const parent_dir = std.fs.path.dirname(dest_dir) orelse return error.InvalidInput;
     const io = path_mod.currentIo();
-    ensurePath(parent_dir) catch |err| {
-        ctx.setDiagnosticContextFmt(parent_dir, "failed to create parent dir for cache tree copy ({s})", .{@errorName(err)});
-        return err;
-    };
+    try ensurePath(ctx, parent_dir);
 
     var rand_bytes: [8]u8 = undefined;
     io.random(&rand_bytes);
     const rand_hex = std.fmt.bytesToHex(rand_bytes[0..], .lower);
     const tmp_dir = allocator.print("{s}.tmp-{s}", .{ dest_dir, rand_hex }) catch |err| {
-        ctx.setDiagnosticContextFmt(dest_dir, "failed to allocate temporary cache dir path ({s})", .{@errorName(err)});
-        return error.OutOfMemory;
+        return ctx.failFmt(error.OutOfMemory, dest_dir, "failed to allocate temporary cache dir path ({s})", .{@errorName(err)});
     };
     defer allocator.free(tmp_dir);
     errdefer {
@@ -1739,20 +1712,15 @@ fn copyTreeAtomic(
         };
         defer parent.close(io);
         parent.deleteTree(io, tmp_base) catch |err| {
-            ctx.setDiagnosticContextFmt(tmp_dir, "failed to clear stale temporary cache dir ({s})", .{@errorName(err)});
-            return mapFsError(err);
+            return ctx.failFmt(mapFsError(err), tmp_dir, "failed to clear stale temporary cache dir ({s})", .{@errorName(err)});
         };
     }
-    ensurePath(tmp_dir) catch |err| {
-        ctx.setDiagnosticContextFmt(tmp_dir, "failed to create temporary cache dir ({s})", .{@errorName(err)});
-        return err;
-    };
+    try ensurePath(ctx, tmp_dir);
     copyTreeContents(allocator, ctx, src_dir, tmp_dir) catch |err| {
         return err;
     };
     std.Io.Dir.renameAbsolute(tmp_dir, dest_dir, io) catch |err| {
-        ctx.setDiagnosticContextFmt(dest_dir, "failed to publish temporary cache dir ({s})", .{@errorName(err)});
-        return mapFsError(err);
+        return ctx.failFmt(mapFsError(err), dest_dir, "failed to publish temporary cache dir ({s})", .{@errorName(err)});
     };
 }
 
@@ -1762,14 +1730,10 @@ fn copyTreeContents(
     src_dir: []const u8,
     dest_dir: []const u8,
 ) CacheError!void {
-    ensurePath(dest_dir) catch |err| {
-        ctx.setDiagnosticContextFmt(dest_dir, "failed to create destination dir for cache tree copy ({s})", .{@errorName(err)});
-        return err;
-    };
+    try ensurePath(ctx, dest_dir);
 
     const src_contents = std.fs.path.join(allocator, &.{ src_dir, "." }) catch |err| {
-        ctx.setDiagnosticContextFmt(src_dir, "failed to build source path for cache tree copy ({s})", .{@errorName(err)});
-        return error.OutOfMemory;
+        return ctx.failFmt(error.OutOfMemory, src_dir, "failed to build source path for cache tree copy ({s})", .{@errorName(err)});
     };
     defer allocator.free(src_contents);
 
@@ -1780,31 +1744,27 @@ fn copyTreeContents(
         .stderr = .inherit,
     }) catch |err| switch (err) {
         error.OutOfMemory => {
-            ctx.setDiagnosticContextFmt(src_dir, "failed to spawn cache tree copy process ({s})", .{@errorName(err)});
-            return error.OutOfMemory;
+            return ctx.failFmt(error.OutOfMemory, src_dir, "failed to spawn cache tree copy process ({s})", .{@errorName(err)});
         },
         else => {
-            ctx.setDiagnosticContextFmt(src_dir, "failed to spawn cache tree copy process ({s})", .{@errorName(err)});
-            return error.FileSystem;
+            return ctx.failFmt(error.FileSystem, src_dir, "failed to spawn cache tree copy process ({s})", .{@errorName(err)});
         },
     };
     defer child.kill(path_mod.currentIo());
 
     switch (child.wait(path_mod.currentIo()) catch |err| switch (err) {
         else => {
-            ctx.setDiagnosticContextFmt(src_dir, "failed while waiting for cache tree copy process ({s})", .{@errorName(err)});
-            return error.FileSystem;
+            return ctx.failFmt(error.FileSystem, src_dir, "failed while waiting for cache tree copy process ({s})", .{@errorName(err)});
         },
     }) {
         .exited => |code| {
             if (code != 0) {
-                ctx.setDiagnosticContextFmt(src_dir, "cache tree copy process exited with status {d}", .{code});
-                return error.FileSystem;
+                try expectReadable(allocator, ctx, src_dir, .directory);
+                return ctx.failFmt(error.FileSystem, src_dir, "cache tree copy process exited with status {d}", .{code});
             }
         },
         else => |term| {
-            ctx.setDiagnosticContextFmt(src_dir, "cache tree copy process terminated abnormally: {any} (dest {s})", .{ term, dest_dir });
-            return error.FileSystem;
+            return ctx.failFmt(error.FileSystem, src_dir, "cache tree copy process terminated abnormally: {any} (dest {s})", .{ term, dest_dir });
         },
     }
 }
@@ -2502,4 +2462,286 @@ test "storing a package again completes a cache entry left half stored" {
         var restored = (try restorePackageArchiveForKey(allocator, ctx, "ab", staging_dir, output_dir)) orelse return error.TestExpectedHit;
         restored.deinit();
     }
+}
+
+test "a cache key record cut short at any byte is never used without its subpath" {
+    var env = try test_helpers.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const ctx = &env.ctx;
+    const io = path_mod.currentIo();
+    const sub_path = "mere/dev/cache/build/keys/source_unpack/ab";
+    try env.tmp.dir.createDirPath(io, std.fs.path.dirname(sub_path).?);
+    const key_path = try std.fs.path.join(ctx.allocator, &.{ env.path, sub_path });
+    defer ctx.allocator.free(key_path);
+
+    try writeKeyRecord(ctx, ctx.allocator, key_path, .source_unpack, "ab", "cd", "pkg-\"1\"");
+    const written = try env.tmp.dir.readFileAlloc(io, sub_path, ctx.allocator, .limited(4096));
+    defer ctx.allocator.free(written);
+    // Earlier releases wrote the subpath last, and not atomically.
+    const earlier = "kind \"source_unpack\"\nkey \"ab\"\nartifact_digest \"cd\"\nrecorded_at_unix 1767000000\nactual_subpath \"pkg-\"1\"\"\n";
+    for ([_][]const u8{ written, earlier }) |whole| {
+        for (0..whole.len + 1) |len| {
+            try env.tmp.dir.writeFile(io, .{ .sub_path = sub_path, .data = whole[0..len] });
+            var record = (try usableKeyRecord(ctx.allocator, ctx, .source_unpack, "ab", key_path)) orelse {
+                try std.testing.expect(len < whole.len);
+                continue;
+            };
+            defer record.deinit();
+            try std.testing.expectEqualStrings("cd", record.artifact_digest_hex);
+            try std.testing.expectEqualStrings("pkg-\"1\"", record.actual_subpath orelse return error.TestExpectedSubpath);
+        }
+    }
+
+    // Having no subpath is recorded, so it is not taken for a missing one.
+    try writeKeyRecord(ctx, ctx.allocator, key_path, .source_unpack, "ab", "cd", null);
+    var record = (try usableKeyRecord(ctx.allocator, ctx, .source_unpack, "ab", key_path)) orelse return error.TestExpectedHit;
+    defer record.deinit();
+    try std.testing.expect(record.actual_subpath == null);
+    try std.testing.expect(ctx.diagnostic_context == null);
+}
+
+/// A recipe split into two packages, staged below `<env.path>/work`.
+const SplitFixture = struct {
+    env: *test_helpers.TestEnv,
+    parsed: recipe.Recipe,
+    work: []u8,
+
+    const metadata_name = "split-stage.kdl";
+    const files = [_][]const u8{ "usr/bin/tool", "usr/share/a \"quoted\" name" };
+
+    fn init() !SplitFixture {
+        const env = try test_helpers.createTestEnv();
+        errdefer {
+            env.cleanup();
+            std.testing.allocator.destroy(env);
+        }
+        try env.tmp.dir.createDirPath(path_mod.currentIo(), "work/pkg/one/usr/bin");
+        try env.tmp.dir.writeFile(path_mod.currentIo(), .{ .sub_path = "work/pkg/one/usr/bin/tool", .data = "tool" });
+        var parsed = try recipe.parse(&env.ctx,
+            \\recipe { name "one"; version "1.0"; release 1; }
+            \\build { script "true"; }
+            \\package "one" { files "usr/bin/*"; }
+            \\package "two" { files "usr/share/*"; }
+        );
+        errdefer parsed.deinit();
+        return .{ .env = env, .parsed = parsed, .work = try std.fs.path.join(env.ctx.allocator, &.{ env.path, "work" }) };
+    }
+
+    fn deinit(self: *SplitFixture) void {
+        self.env.ctx.allocator.free(self.work);
+        self.parsed.deinit();
+        self.env.cleanup();
+        std.testing.allocator.destroy(self.env);
+    }
+
+    /// Store both packages, and give the metadata's path below the test root.
+    fn store(self: *SplitFixture) ![]const u8 {
+        const allocator = self.env.ctx.allocator;
+        var staged: [2]split_staging.StagedPackage = undefined;
+        var copied: [2][1][]const u8 = .{ .{files[0]}, .{files[1]} };
+        for (&staged, 0..) |*package, index| {
+            package.* = .{
+                .pkg_index = index,
+                .staging_dir = try std.fs.path.join(allocator, &.{ self.work, "pkg", self.parsed.packages.items[index].name }),
+                .copied_files = &copied[index],
+            };
+        }
+        defer for (staged) |package| allocator.free(package.staging_dir);
+        var record = try storeSplitStagingForKey(allocator, &self.env.ctx, "ab", self.work, &staged);
+        defer record.deinit();
+        return std.fs.path.join(allocator, &.{ "mere/dev/cache/build/artifacts", record.artifact_digest_hex, metadata_name });
+    }
+
+    /// Whether restoring gives both packages with their files. Anything but
+    /// that or a miss that restores no package fails.
+    fn restores(self: *SplitFixture) !bool {
+        const allocator = self.env.ctx.allocator;
+        var staged: std.ArrayList(split_staging.StagedPackage) = .empty;
+        defer {
+            split_staging.clearStagedPackages(allocator, &staged);
+            staged.deinit(allocator);
+        }
+        var record = (try restoreSplitStagingForKey(allocator, &self.env.ctx, "ab", self.work, self.parsed.packages.items, &staged)) orelse {
+            try std.testing.expectEqual(@as(usize, 0), staged.items.len);
+            return false;
+        };
+        defer record.deinit();
+        try std.testing.expectEqual(files.len, staged.items.len);
+        for (staged.items, files, [_][]const u8{ "one", "two" }) |package, name, package_name| {
+            try std.testing.expectEqualStrings(package_name, self.parsed.packages.items[package.pkg_index].name);
+            try std.testing.expectEqualStrings(package_name, std.fs.path.basename(package.staging_dir));
+            try std.testing.expectEqual(@as(usize, 1), package.copied_files.len);
+            try std.testing.expectEqualStrings(name, package.copied_files[0]);
+        }
+        return true;
+    }
+};
+
+test "damaged split-stage metadata is a miss, and storing the packages again repairs it" {
+    var fx = try SplitFixture.init();
+    defer fx.deinit();
+    const ctx = &fx.env.ctx;
+    const io = path_mod.currentIo();
+    const metadata = try fx.store();
+    defer ctx.allocator.free(metadata);
+    try std.testing.expect(try fx.restores());
+
+    const whole = try fx.env.tmp.dir.readFileAlloc(io, metadata, ctx.allocator, .limited(4096));
+    defer ctx.allocator.free(whole);
+    for (0..whole.len) |len| {
+        try fx.env.tmp.dir.writeFile(io, .{ .sub_path = metadata, .data = whole[0..len] });
+        try std.testing.expect(!try fx.restores());
+    }
+    for ([_][]const u8{ "package \"three\"\nend\n", "package 0\nend\n", "file \"a\"\nend\n", "package \"one\"\nother\nend\n", "package \"one\"\nend\npackage \"two\"\nend\n" }) |damaged| {
+        try fx.env.tmp.dir.writeFile(io, .{ .sub_path = metadata, .data = damaged });
+        try std.testing.expect(!try fx.restores());
+    }
+    try fx.env.tmp.dir.deleteFile(io, metadata);
+    try std.testing.expect(!try fx.restores());
+    try std.testing.expect(ctx.diagnostic_context == null);
+
+    ctx.allocator.free(try fx.store());
+    try std.testing.expect(try fx.restores());
+}
+
+/// Take away all permissions on `path`, expect `run` to report that naming
+/// `subject`, and give them back.
+fn expectDenied(env: *test_helpers.TestEnv, path: []const u8, subject: []const u8, context: anytype, run: anytype) !void {
+    const io = path_mod.currentIo();
+    const before = try env.tmp.dir.statFile(io, path, .{});
+    env.ctx.resetDiagnostics();
+    try env.tmp.dir.setFilePermissions(io, path, .fromMode(0), .{});
+    const outcome = run(context);
+    try env.tmp.dir.setFilePermissions(io, path, before.permissions, .{});
+    errdefer std.log.err("with {s} unreadable", .{path});
+    try std.testing.expectError(error.PermissionDenied, outcome);
+    try mere.errors.expectExplained(&env.ctx, error.PermissionDenied, .{ .subject = subject, .details = "Denied" });
+}
+
+test "cached split packages keep their files when the recipe lists its packages in another order" {
+    var fx = try SplitFixture.init();
+    defer fx.deinit();
+    fx.env.ctx.allocator.free(try fx.store());
+    std.mem.reverse(recipe.BuildArtifact, fx.parsed.packages.items);
+    try std.testing.expect(try fx.restores());
+}
+
+test "a cached tree that may not be read is reported, not rebuilt" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    var fx = try SplitFixture.init();
+    defer fx.deinit();
+    const allocator = fx.env.ctx.allocator;
+    const metadata = try fx.store();
+    defer allocator.free(metadata);
+
+    const keys = "mere/dev/cache/build/keys/split_stage";
+    const key = try std.fs.path.join(allocator, &.{ keys, keyHexFilename("ab") });
+    defer allocator.free(key);
+    const artifact = std.fs.path.dirname(metadata).?;
+    const payload = try std.fs.path.join(allocator, &.{ artifact, "payload" });
+    defer allocator.free(payload);
+    const directory = try std.fs.path.join(allocator, &.{ payload, "one/usr" });
+    defer allocator.free(directory);
+    const file = try std.fs.path.join(allocator, &.{ directory, "bin/tool" });
+    defer allocator.free(file);
+
+    // Restoring replaces the stored tree with a copy that is another artifact,
+    // so storing comes first.
+    for ([_][]const u8{ keys, artifact }) |private| {
+        try expectDenied(fx.env, private, private, &fx, SplitFixture.store);
+    }
+    for ([_][2][]const u8{
+        .{ metadata, metadata },
+        .{ key, key },
+        .{ keys, key },
+        .{ artifact, payload },
+        .{ payload, payload },
+        .{ directory, directory },
+        .{ file, file },
+    }) |case| try expectDenied(fx.env, case[0], case[1], &fx, SplitFixture.restores);
+
+    try std.testing.expect(try fx.restores());
+}
+
+test "a cached package that may not be read is reported, not rebuilt" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    var env = try test_helpers.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const allocator = env.ctx.allocator;
+    const io = path_mod.currentIo();
+    try env.tmp.dir.createDirPath(io, "staging");
+    try env.tmp.dir.writeFile(io, .{ .sub_path = "staging/file", .data = "payload" });
+    try env.tmp.dir.createDirPath(io, "output");
+    try env.tmp.dir.writeFile(io, .{ .sub_path = "output/demo.pkg.tar.zst", .data = "archive bytes" });
+
+    const Package = struct {
+        ctx: *mere.Context,
+        staging: []const u8,
+        output: []const u8,
+        archive: []const u8,
+        hash: []const u8,
+
+        fn store(self: *const @This()) !void {
+            var record = try storePackageArchiveForKey(self.ctx.allocator, self.ctx, "ab", self.staging, self.archive, "content", self.hash, "signature");
+            record.deinit();
+        }
+
+        fn restore(self: *const @This()) !void {
+            var restored = (try restorePackageArchiveForKey(self.ctx.allocator, self.ctx, "ab", self.staging, self.output)) orelse return error.TestExpectedHit;
+            restored.deinit();
+        }
+    };
+    const staging = try std.fs.path.join(allocator, &.{ env.path, "staging" });
+    defer allocator.free(staging);
+    const output = try std.fs.path.join(allocator, &.{ env.path, "output" });
+    defer allocator.free(output);
+    const archive = try std.fs.path.join(allocator, &.{ output, "demo.pkg.tar.zst" });
+    defer allocator.free(archive);
+    const archive_hash = try hash.calculateFileHash(&env.ctx, archive);
+    defer allocator.free(archive_hash);
+    const package: Package = .{ .ctx = &env.ctx, .staging = staging, .output = output, .archive = archive, .hash = archive_hash };
+    try package.store();
+
+    const keys = "mere/dev/cache/build/keys/package_archive";
+    const artifact = try std.fs.path.join(allocator, &.{ "mere/dev/cache/build/artifacts", archive_hash });
+    defer allocator.free(artifact);
+    const cached_archive = try std.fs.path.join(allocator, &.{ artifact, "archive.pkg.tar.zst" });
+    defer allocator.free(cached_archive);
+    const cached_file = try std.fs.path.join(allocator, &.{ artifact, "staging/file" });
+    defer allocator.free(cached_file);
+    for ([_][]const u8{ keys, artifact, cached_archive }) |private| {
+        try expectDenied(env, private, private, &package, Package.store);
+        try expectDenied(env, private, private, &package, Package.restore);
+    }
+    try expectDenied(env, cached_file, cached_file, &package, Package.restore);
+    try package.restore();
+}
+
+test "a failed copy names a link in a directory that may be listed but not searched" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    var env = try test_helpers.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const ctx = &env.ctx;
+    const io = path_mod.currentIo();
+    try env.tmp.dir.createDirPath(io, "tree/lib");
+    try env.tmp.dir.symLink(io, "liba.so.1", "tree/lib/liba.so", .{});
+    const tree = try std.fs.path.join(ctx.allocator, &.{ env.path, "tree" });
+    defer ctx.allocator.free(tree);
+    // A dangling link is not a reason to fail.
+    try expectReadable(ctx.allocator, ctx, tree, .directory);
+
+    try env.tmp.dir.setFilePermissions(io, "tree/lib", .fromMode(0o444), .{});
+    const outcome = expectReadable(ctx.allocator, ctx, tree, .directory);
+    try env.tmp.dir.setFilePermissions(io, "tree/lib", .fromMode(0o755), .{});
+    try std.testing.expectError(error.PermissionDenied, outcome);
+    try mere.errors.expectExplained(ctx, error.PermissionDenied, .{ .subject = "tree/lib/liba.so", .details = "Denied" });
 }

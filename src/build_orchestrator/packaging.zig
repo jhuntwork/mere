@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_cache = @import("../build_cache.zig");
 const build_artifacts = @import("artifact_model.zig");
 const cache_solver = @import("cache_solver.zig");
 const manpage_compress = @import("../manpage_compress.zig");
@@ -624,13 +625,7 @@ fn packageStagedPackage(
         ),
     ) catch |err| {
         packaging_errors_encountered.* = true;
-        return switch (err) {
-            error.OutOfMemory => ctx.fail(error.OutOfMemory, artifact.name, "failed to resolve package cache; out of memory"),
-            error.PermissionDenied => ctx.fail(error.PermissionDenied, artifact.name, "failed to resolve package cache; permission denied on staging_dir or output_dir"),
-            error.MissingSigningKey => error.PackageCreationFailed,
-            error.FileSystem => ctx.fail(error.PackageCreationFailed, artifact.name, "failed to resolve package cache; filesystem error reading staging or output directory"),
-            error.InvalidInput => ctx.fail(error.PackageCreationFailed, artifact.name, "failed to resolve package cache; invalid input computing archive key"),
-        };
+        return packageCacheFailure(ctx, artifact.name, "restoring", err);
     };
     if (restored) |*result| {
         defer result.deinit();
@@ -695,12 +690,7 @@ fn packageStagedPackage(
             injected_by_pkg[staged.pkg_index].items.items,
         ) catch |err| {
             packaging_errors_encountered.* = true;
-            return switch (err) {
-                error.OutOfMemory => ctx.fail(error.OutOfMemory, artifact.name, "failed to compute package cache key"),
-                error.PermissionDenied => ctx.fail(error.PermissionDenied, artifact.name, "failed to compute package cache key"),
-                error.MissingSigningKey => error.PackageCreationFailed,
-                else => ctx.fail(error.PackageCreationFailed, artifact.name, "failed to compute package cache key"),
-            };
+            return packageCacheFailure(ctx, artifact.name, "looking up", err);
         };
         job_state.job.package_cache_key = package_key;
         job_state.job.has_package_cache_key = true;
@@ -822,12 +812,7 @@ fn finalizePackageArchiveJob(
             job.injected_dependencies,
         ) catch |err| {
             packaging_errors_encountered.* = true;
-            return switch (err) {
-                error.OutOfMemory => ctx.fail(error.OutOfMemory, job.artifact.name, "failed to compute package cache key"),
-                error.PermissionDenied => ctx.fail(error.PermissionDenied, job.artifact.name, "failed to compute package cache key"),
-                error.MissingSigningKey => error.PackageCreationFailed,
-                else => ctx.fail(error.PackageCreationFailed, job.artifact.name, "failed to compute package cache key"),
-            };
+            return packageCacheFailure(ctx, job.artifact.name, "looking up", err);
         };
         owned_package_cache_key = key;
         break :blk key;
@@ -901,13 +886,20 @@ fn finalizePackageArchiveJob(
         ),
     ) catch |err| {
         packaging_errors_encountered.* = true;
-        return switch (err) {
-            error.OutOfMemory => ctx.fail(error.OutOfMemory, job.artifact.name, "failed to persist package cache"),
-            error.PermissionDenied => ctx.fail(error.PermissionDenied, job.artifact.name, "failed to persist package cache"),
-            else => ctx.fail(error.PackageCreationFailed, job.artifact.name, "failed to persist package cache"),
-        };
+        return packageCacheFailure(ctx, job.artifact.name, "storing", err);
     };
     stored.deinit();
+}
+
+/// The error for a package whose cache entry could not be used or stored. It
+/// keeps the reason the cache recorded, and names the package without one.
+fn packageCacheFailure(ctx: *mere.Context, name: []const u8, comptime doing: []const u8, err: build_cache.CacheError) PackageError {
+    const failure: PackageError = switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.PermissionDenied => error.PermissionDenied,
+        error.MissingSigningKey, error.FileSystem, error.InvalidInput => error.PackageCreationFailed,
+    };
+    return ctx.addContext(ctx.remapOrFail(err, failure, name, @errorName(err)), doing ++ " the package cache entry of {s}", .{name});
 }
 
 fn buildInjectedDependenciesForSplit(
@@ -2423,4 +2415,56 @@ fn readTestFile(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8)
     errdefer allocator.free(buf);
     const read = try file.readPositionalAll(io, buf, 0);
     return buf[0..read];
+}
+
+test "a package cache failure keeps the reason the cache gave" {
+    const th = @import("../test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const ctx = &env.ctx;
+    const cases = [_]struct { build_cache.CacheError, PackageError }{
+        .{ error.PermissionDenied, error.PermissionDenied },
+        .{ error.FileSystem, error.PackageCreationFailed },
+        .{ error.InvalidInput, error.PackageCreationFailed },
+    };
+    for (cases) |case| {
+        const cause, const reported = case;
+        ctx.resetDiagnostics();
+        try std.testing.expectEqual(reported, packageCacheFailure(ctx, "demo", "restoring", ctx.failFmt(cause, "/cache/entry", "cannot read it", .{})));
+        try mere.errors.expectExplained(ctx, reported, .{ .subject = "/cache/entry", .details = "cannot read it", .frame = "demo" });
+
+        // Without a reason from the cache, the package is named.
+        ctx.resetDiagnostics();
+        try std.testing.expectEqual(reported, packageCacheFailure(ctx, "demo", "restoring", cause));
+        try mere.errors.expectExplained(ctx, reported, .{ .subject = "demo" });
+    }
+}
+
+test "packaging without a signing key says how to make one" {
+    const th = @import("../test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const ctx = &env.ctx;
+    const key_path = try std.fs.path.join(ctx.allocator, &.{ env.path, "missing.key" });
+    defer ctx.allocator.free(key_path);
+    const prior_key = ctx.signing_key_path;
+    ctx.signing_key_path = key_path;
+    defer ctx.signing_key_path = prior_key;
+    var parsed = try recipe.parse(ctx,
+        \\recipe { name "demo"; version "1.0"; release 1; }
+        \\build { script "true"; }
+        \\package "demo" { files "usr/*"; }
+    );
+    defer parsed.deinit();
+
+    const key = build_cache.computePackageArchiveKey(ctx.allocator, ctx, &parsed, &parsed.packages.items[0], "tree", &.{});
+    try std.testing.expectError(error.MissingSigningKey, key);
+    try std.testing.expectEqual(error.PackageCreationFailed, packageCacheFailure(ctx, "demo", "restoring", error.MissingSigningKey));
+    try mere.errors.expectExplained(ctx, error.PackageCreationFailed, .{ .subject = key_path, .details = "mere dev key generate", .frame = "demo" });
 }
