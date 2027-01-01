@@ -362,11 +362,13 @@ const ChildLog = struct {
     }
 };
 
+const EnterFn = *const fn (*Context, EnvMode, EnvOptions) EnvError!void;
+
 pub fn forkAndEnterEnv(ctx: *Context, mode: EnvMode, opts: EnvOptions) EnvError!u8 {
     return forkAndEnterEnvWith(ctx, mode, opts, enterEnv);
 }
 
-fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn: *const fn (*Context, EnvMode, EnvOptions) EnvError!void) EnvError!u8 {
+fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn: EnterFn) EnvError!u8 {
     var stdout_pipe: [2]posix.fd_t = undefined;
     if (linux.errno(linux.pipe(&stdout_pipe)) != .SUCCESS) return EnvError.ForkError;
     var child_started = false;
@@ -405,29 +407,7 @@ fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn:
         _ = linux.close(stdout_pipe[1]);
         _ = linux.close(stderr_pipe[1]);
 
-        // The child inherited the parent's diagnostics. Clear them so only what
-        // setup itself reports is sent back, not stale context from before the fork.
-        ctx.resetDiagnostics();
-        var child_log: ChildLog = .{};
-        ctx.setEmitter(&child_log.emitter);
-        enter_fn(ctx, mode, opts) catch |err| {
-            const diag = ctx.getDiagnosticContext();
-            var report_buf: [setup_report_max]u8 = undefined;
-            const report = encodeSetupFailure(&report_buf, @errorName(err), diag.subject, diag.details);
-            var offset: usize = 0;
-            while (offset < report.len) {
-                const n = linux.write(setup_pipe[1], report.ptr + offset, report.len - offset);
-                switch (linux.errno(n)) {
-                    .SUCCESS => {},
-                    .INTR => continue,
-                    else => break,
-                }
-                if (n == 0) break;
-                offset += n;
-            }
-            std.process.exit(1);
-        };
-        unreachable;
+        enterInChild(ctx, mode, opts, enter_fn, setup_pipe[1]);
     }
 
     child_started = true;
@@ -497,10 +477,83 @@ fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn:
     // The output descriptors have already been closed above. The remaining
     // failure path must not run their pre-fork cleanup a second time.
     const status = waitForExitStatus(pid);
+    try takeSetupFailure(ctx, setup_pipe[0]);
+    return status;
+}
+
+/// Enter a shell environment in a forked child that keeps this process's
+/// stdin, stdout and stderr, so an interactive shell still has its terminal.
+/// Returns the command's exit status, or the error that stopped the setup.
+///
+/// The fork is what makes the user namespace possible: the kernel refuses
+/// unshare(CLONE_NEWUSER) to a process with more than one thread, and the
+/// threads that download packages stay around after the work is done. Only
+/// the calling thread exists in the child.
+pub fn forkAndEnterShell(ctx: *Context, opts: EnvOptions) EnvError!u8 {
+    return forkAndEnterShellWith(ctx, opts, enterEnv);
+}
+
+fn forkAndEnterShellWith(ctx: *Context, opts: EnvOptions, enter_fn: EnterFn) EnvError!u8 {
+    // Close on exec, so the command cannot keep or write this channel.
+    var setup_pipe: [2]posix.fd_t = undefined;
+    const pipe_errno = linux.errno(linux.pipe2(&setup_pipe, .{ .CLOEXEC = true }));
+    if (pipe_errno != .SUCCESS) return ctx.failFmt(EnvError.ForkError, "shell", "pipe2 failed: {s}", .{errnoName(pipe_errno)});
+    defer _ = linux.close(setup_pipe[0]);
+
+    // libc's fork, for the reason given in forkAndEnterEnvWith.
+    const pid = std.c.fork();
+    if (pid < 0) {
+        const fork_errno = std.c.errno(pid);
+        _ = linux.close(setup_pipe[1]);
+        return ctx.failFmt(EnvError.ForkError, "shell", "fork failed: {s}", .{errnoName(fork_errno)});
+    }
+    if (pid == 0) {
+        _ = linux.close(setup_pipe[0]);
+        enterInChild(ctx, .shell, opts, enter_fn, setup_pipe[1]);
+    }
+    _ = linux.close(setup_pipe[1]);
+
+    // A report always fits in the pipe, so the child never blocks on it.
+    const status = waitForExitStatus(pid);
+    try takeSetupFailure(ctx, setup_pipe[0]);
+    return status;
+}
+
+/// Run `enter_fn` in a forked child. It only returns when setup fails; the
+/// failure goes to the parent over `setup_fd`.
+fn enterInChild(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn: EnterFn, setup_fd: posix.fd_t) noreturn {
+    // The child inherited the parent's diagnostics. Clear them so only what
+    // setup itself reports is sent back, not stale context from before the fork.
+    ctx.resetDiagnostics();
+    var child_log: ChildLog = .{};
+    ctx.setEmitter(&child_log.emitter);
+    enter_fn(ctx, mode, opts) catch |err| {
+        const diag = ctx.getDiagnosticContext();
+        var report_buf: [setup_report_max]u8 = undefined;
+        const report = encodeSetupFailure(&report_buf, @errorName(err), diag.subject, diag.details);
+        var offset: usize = 0;
+        while (offset < report.len) {
+            const n = linux.write(setup_fd, report.ptr + offset, report.len - offset);
+            switch (linux.errno(n)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => break,
+            }
+            if (n == 0) break;
+            offset += n;
+        }
+        std.process.exit(1);
+    };
+    unreachable;
+}
+
+/// Return the setup failure a finished child sent over `setup_fd`, with its
+/// diagnostics restored in `ctx`. Does nothing when it sent none.
+fn takeSetupFailure(ctx: *Context, setup_fd: posix.fd_t) EnvError!void {
     var error_buf: [setup_report_max]u8 = undefined;
     var error_len: usize = 0;
     while (error_len < error_buf.len) {
-        const n = linux.read(setup_pipe[0], error_buf[error_len..].ptr, error_buf.len - error_len);
+        const n = linux.read(setup_fd, error_buf[error_len..].ptr, error_buf.len - error_len);
         switch (linux.errno(n)) {
             .SUCCESS => {},
             .INTR => continue,
@@ -509,20 +562,19 @@ fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn:
         if (n == 0) break;
         error_len += n;
     }
-    if (error_len != 0) {
-        const failure = decodeSetupFailure(error_buf[0..error_len]);
-        inline for (@typeInfo(EnvError).error_set.error_names.?) |error_name| {
-            if (std.mem.eql(u8, failure.name, error_name)) {
-                // The child's context did not survive the fork; restore what it reported.
-                if (failure.subject != null or failure.details != null) {
-                    ctx.setDiagnosticContext(failure.subject orelse "namespace", failure.details);
-                }
-                return @field(EnvError, error_name);
+    if (error_len == 0) return;
+
+    const failure = decodeSetupFailure(error_buf[0..error_len]);
+    inline for (@typeInfo(EnvError).error_set.error_names.?) |error_name| {
+        if (std.mem.eql(u8, failure.name, error_name)) {
+            // The child's context did not survive the fork; restore what it reported.
+            if (failure.subject != null or failure.details != null) {
+                ctx.setDiagnosticContext(failure.subject orelse "namespace", failure.details);
             }
+            return @field(EnvError, error_name);
         }
-        return EnvError.FileSystem;
     }
-    return status;
+    return EnvError.FileSystem;
 }
 
 fn validateInputs(ctx: *Context, opts: EnvOptions, mode: EnvMode) EnvError!void {
@@ -2075,6 +2127,87 @@ test "forkAndEnterEnv leaves the parent context alone when the child reports not
     const diag = ctx.getDiagnosticContext();
     try std.testing.expectEqualStrings("parent-subject", diag.subject.?);
     try std.testing.expectEqualStrings("parent details", diag.details.?);
+}
+
+test "forkAndEnterShell enters from one thread while another is alive" {
+    const Parked = struct {
+        fn run(release: *std.atomic.Value(u32)) void {
+            while (release.load(.acquire) == 0) _ = linux.sched_yield();
+        }
+    };
+    const Runner = struct {
+        fn enter(_: *Context, mode: EnvMode, _: EnvOptions) EnvError!void {
+            if (mode != .shell) linux.exit_group(2);
+            // unshare(CLONE_NEWUSER) needs exactly one thread. Count them
+            // rather than call it: a container may refuse unshare outright.
+            const fd = linux.open("/proc/self/status", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+            if (linux.errno(fd) != .SUCCESS) linux.exit_group(3);
+            var buf: [4096]u8 = undefined;
+            const n = linux.read(@intCast(fd), &buf, buf.len);
+            if (linux.errno(n) != .SUCCESS) linux.exit_group(4);
+            if (std.mem.find(u8, buf[0..n], "\nThreads:\t1\n") == null) linux.exit_group(5);
+            linux.exit_group(7);
+        }
+    };
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+
+    var release: std.atomic.Value(u32) = .init(0);
+    const thread = try std.Thread.spawn(.{}, Parked.run, .{&release});
+    defer {
+        release.store(1, .release);
+        thread.join();
+    }
+
+    const status = try forkAndEnterShellWith(&ctx, .{ .profile_root = "/" }, Runner.enter);
+    try std.testing.expectEqual(@as(u8, 7), status);
+}
+
+test "forkAndEnterShell returns the child's setup failure to the parent context" {
+    const Runner = struct {
+        fn enter(enter_ctx: *Context, _: EnvMode, _: EnvOptions) EnvError!void {
+            return enter_ctx.failFmt(EnvError.MountBindError, "/some/path", "bind mount failed: {s}", .{"INVAL"});
+        }
+    };
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    ctx.setDiagnosticContext("stale-subject", "stale details");
+
+    try std.testing.expectError(EnvError.MountBindError, forkAndEnterShellWith(&ctx, .{ .profile_root = "/" }, Runner.enter));
+    const diag = ctx.getDiagnosticContext();
+    try std.testing.expectEqualStrings("/some/path", diag.subject.?);
+    try std.testing.expectEqualStrings("bind mount failed: INVAL", diag.details.?);
+}
+
+test "forkAndEnterShell keeps the standard streams and returns the command's status" {
+    const Streams = struct {
+        var parent: [3][64]u8 = undefined;
+        var parent_len: [3]usize = undefined;
+
+        /// What descriptor `fd` is open on, such as `pipe:[1234]`.
+        fn target(fd: usize, buf: *[64]u8) usize {
+            const paths = [_][*:0]const u8{ "/proc/self/fd/0", "/proc/self/fd/1", "/proc/self/fd/2" };
+            const n = linux.readlink(paths[fd], buf, buf.len);
+            return if (linux.errno(n) == .SUCCESS) n else 0;
+        }
+
+        fn enter(enter_ctx: *Context, _: EnvMode, _: EnvOptions) EnvError!void {
+            for (0..3) |fd| {
+                var buf: [64]u8 = undefined;
+                const len = target(fd, &buf);
+                if (!std.mem.eql(u8, buf[0..len], parent[fd][0..parent_len[fd]])) linux.exit_group(2);
+            }
+            try execCommand(enter_ctx, &.{ "/bin/sh", "-c", "exit 7" }, null);
+        }
+    };
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    for (0..3) |fd| {
+        Streams.parent_len[fd] = Streams.target(fd, &Streams.parent[fd]);
+        try std.testing.expect(Streams.parent_len[fd] > 0);
+    }
+
+    try std.testing.expectEqual(@as(u8, 7), try forkAndEnterShellWith(&ctx, .{ .profile_root = "/" }, Streams.enter));
 }
 
 test "reportedDetails tells new details from the ones held before" {

@@ -124,7 +124,7 @@ fn handleShell(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!type
     };
 
     // Error boundary: catch all errors and map them to user-friendly messages at CLI boundary
-    namespace.enterEnv(ctx, .shell, opts) catch |err| {
+    const status = namespace.forkAndEnterShell(ctx, opts) catch |err| {
         // Get specific error details for namespace errors
         const details: []const u8 = switch (err) {
             namespace.EnvError.UserNamespacesDisabled => "enable with: sysctl -w kernel.unprivileged_userns_clone=1",
@@ -160,7 +160,8 @@ fn handleShell(ctx: *mere.Context, args: *const types.ParsedArgs) MereError!type
         return try command.errorResult(ctx, err, null);
     };
 
-    unreachable;
+    // The command's own exit status becomes mere's, with nothing printed.
+    std.process.exit(status);
 }
 
 // Resolve profile name according to spec §15.12 precedence
