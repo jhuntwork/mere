@@ -1686,7 +1686,9 @@ Build execution uses the following namespace setup:
 
 Step 5 is required by step 10, not incidental: `unshare(CLONE_NEWPID)` moves only *children* into the new PID namespace, and mounting procfs requires the mounter to be inside the namespace the procfs will describe. The process that performs the unshare therefore cannot mount it. The forking process reaps its child and exits with the child's status, so callers observe the command's result unchanged.
 
-Because the environment's command runs as PID 1, it does not receive default-action signals sent from inside the namespace, and its exit tears down anything else still running there.
+A build's command runs as PID 1, so it does not receive default-action signals sent from inside the namespace, and its exit tears down anything else still running there.
+
+In `mere shell`, PID 1 is Mere, and the command runs as its child, so Ctrl-C reaches the command with its usual effect. PID 1 reaps orphaned processes and exits with the command, which tears down the rest. The Mere processes that wait for the command ignore `SIGINT`, `SIGQUIT` and `SIGHUP`, and the environment is killed if Mere is. A command ended by a signal is reported as 128 plus the signal number; if that signal was `SIGINT`, Mere ends itself with it too.
 
 #### 14.1.5 Build Mode Mounts
 

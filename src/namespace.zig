@@ -95,6 +95,9 @@ pub const EnvOptions = struct {
     // Run the command in its own network namespace, which has only a loopback
     // interface. Outbound connections fail with ENETUNREACH. Build mode only.
     no_network: bool = false,
+    /// Where a shell's PID 1 reports to the process that waits for it. Set
+    /// by `forkAndEnterShell`.
+    report_fd: ?posix.fd_t = null,
 };
 
 pub const OutputHandler = struct {
@@ -218,6 +221,7 @@ pub const EnvError = Std.OutOfMemory || Std.FileSystem || Std.PermissionDenied |
 };
 
 pub fn enterEnv(ctx: *Context, mode: EnvMode, opts: EnvOptions) EnvError!void {
+    const caller_pid = linux.getppid();
     try validateInputs(ctx, opts, mode);
     try checkCapabilities(ctx, mode, opts.no_etc_overlay);
 
@@ -248,12 +252,17 @@ pub fn enterEnv(ctx: *Context, mode: EnvMode, opts: EnvOptions) EnvError!void {
     // processes outside it - but a build or shell has no business enumerating
     // what else is running on the machine, and a procfs that reflects this PID
     // namespace is what "isolated build" is supposed to mean.
+    const held = if (mode == .shell) TerminalSignals.ignore() else null;
+    const lifeline: ?Lifeline = if (mode == .shell) try Lifeline.open(ctx) else null;
     const child_pid = try forkPidNamespaceInit();
     if (child_pid != 0) {
         // Not in the new PID namespace; the child is its init. Reap it and
         // mirror its status so callers still observe the command's result.
+        if (mode == .shell) dieWithParent(caller_pid);
         std.process.exit(waitForExitStatus(child_pid));
     }
+    if (held) |signals| signals.restore();
+    if (lifeline) |line| line.follow();
 
     var session = try createSession(ctx, mode);
     defer session.deinit();
@@ -269,6 +278,7 @@ pub fn enterEnv(ctx: *Context, mode: EnvMode, opts: EnvOptions) EnvError!void {
     try mountTmpfsInRoot(ctx, session.root_path, "tmp");
     try chrootAndChdir(ctx, session.root_path, opts.cwd);
     try dropPrivileges(ctx, identity.uid, identity.gid);
+    if (lifeline) |line| try becomeInit(ctx, line, opts.report_fd);
     try execCommand(ctx, opts.command, opts.env);
 }
 
@@ -477,28 +487,32 @@ fn forkAndEnterEnvWith(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn:
     // The output descriptors have already been closed above. The remaining
     // failure path must not run their pre-fork cleanup a second time.
     const status = waitForExitStatus(pid);
-    try takeSetupFailure(ctx, setup_pipe[0]);
+    _ = try takeSetupFailure(ctx, setup_pipe[0]);
     return status;
 }
 
 /// Enter a shell environment in a forked child that keeps this process's
 /// stdin, stdout and stderr, so an interactive shell still has its terminal.
-/// Returns the command's exit status, or the error that stopped the setup.
+/// Returns how the command ended, or the error that stopped the setup.
 ///
 /// The fork is what makes the user namespace possible: the kernel refuses
 /// unshare(CLONE_NEWUSER) to a process with more than one thread, and the
 /// threads that download packages stay around after the work is done. Only
 /// the calling thread exists in the child.
-pub fn forkAndEnterShell(ctx: *Context, opts: EnvOptions) EnvError!u8 {
+pub fn forkAndEnterShell(ctx: *Context, opts: EnvOptions) EnvError!ShellExit {
     return forkAndEnterShellWith(ctx, opts, enterEnv);
 }
 
-fn forkAndEnterShellWith(ctx: *Context, opts: EnvOptions, enter_fn: EnterFn) EnvError!u8 {
+fn forkAndEnterShellWith(ctx: *Context, opts: EnvOptions, enter_fn: EnterFn) EnvError!ShellExit {
     // Close on exec, so the command cannot keep or write this channel.
     var setup_pipe: [2]posix.fd_t = undefined;
     const pipe_errno = linux.errno(linux.pipe2(&setup_pipe, .{ .CLOEXEC = true }));
     if (pipe_errno != .SUCCESS) return ctx.failFmt(EnvError.ForkError, "shell", "pipe2 failed: {s}", .{errnoName(pipe_errno)});
     defer _ = linux.close(setup_pipe[0]);
+
+    const held = TerminalSignals.ignore();
+    defer held.restore();
+    const caller_pid = linux.getpid();
 
     // libc's fork, for the reason given in forkAndEnterEnvWith.
     const pid = std.c.fork();
@@ -509,14 +523,150 @@ fn forkAndEnterShellWith(ctx: *Context, opts: EnvOptions, enter_fn: EnterFn) Env
     }
     if (pid == 0) {
         _ = linux.close(setup_pipe[0]);
-        enterInChild(ctx, .shell, opts, enter_fn, setup_pipe[1]);
+        held.restore();
+        dieWithParent(caller_pid);
+        var child_opts = opts;
+        child_opts.report_fd = setup_pipe[1];
+        enterInChild(ctx, .shell, child_opts, enter_fn, setup_pipe[1]);
     }
     _ = linux.close(setup_pipe[1]);
 
     // A report always fits in the pipe, so the child never blocks on it.
     const status = waitForExitStatus(pid);
-    try takeSetupFailure(ctx, setup_pipe[0]);
-    return status;
+    const interrupted = try takeSetupFailure(ctx, setup_pipe[0]);
+    return .{ .status = status, .interrupted = interrupted };
+}
+
+/// How the shell's command ended.
+pub const ShellExit = struct {
+    /// Its exit status, or 128 plus the signal that killed it.
+    status: u8,
+    /// Whether SIGINT killed it, as Ctrl-C does.
+    interrupted: bool = false,
+};
+
+/// End this process the way the shell's command ended. After Ctrl-C that means
+/// dying of SIGINT, not exiting 130: a script running `mere shell` in a loop
+/// stops only when it sees that its command was interrupted.
+pub fn exitLikeCommand(exit: ShellExit) noreturn {
+    if (exit.interrupted) {
+        const default: posix.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
+        posix.sigaction(.INT, &default, null);
+        _ = linux.kill(linux.getpid(), .INT);
+    }
+    std.process.exit(exit.status);
+}
+
+/// The signals a terminal sends to every process in the foreground. They are
+/// meant for the shell's command. A process that only waits for the command
+/// ignores them; if it died, the caller would take the terminal back while
+/// the command was still using it.
+const TerminalSignals = struct {
+    const all = [_]linux.SIG{ .INT, .QUIT, .HUP };
+    previous: [all.len]posix.Sigaction,
+
+    /// Call before forking, and `restore` in the child, so that no signal
+    /// arrives in between and the command does not inherit the ignoring.
+    fn ignore() TerminalSignals {
+        var saved: TerminalSignals = undefined;
+        const ignored: posix.Sigaction = .{ .handler = .{ .handler = linux.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 };
+        for (all, &saved.previous) |sig, *previous| posix.sigaction(sig, &ignored, previous);
+        return saved;
+    }
+
+    fn restore(self: TerminalSignals) void {
+        for (all, self.previous) |sig, previous| posix.sigaction(sig, &previous, null);
+    }
+};
+
+/// Have the kernel kill this process when its parent dies, so that killing
+/// mere does not leave its shell running. Changing credentials can clear
+/// this, so call it again after such a change.
+fn armParentDeath() void {
+    _ = linux.prctl(@backingInt(linux.PR.SET_PDEATHSIG), @backingInt(linux.SIG.KILL), 0, 0, 0);
+}
+
+/// `armParentDeath`, and exit if the parent, `parent_pid`, is dead already:
+/// the kernel says nothing about a death before the call.
+fn dieWithParent(parent_pid: linux.pid_t) void {
+    armParentDeath();
+    if (linux.getppid() != parent_pid) std.process.exit(128);
+}
+
+/// Tells PID 1 whether its parent is still alive. `getppid` cannot: it is 0
+/// when the parent is outside the PID namespace. Only the parent keeps the
+/// write end, so the pipe hangs up when the parent dies.
+const Lifeline = struct {
+    read_fd: posix.fd_t,
+    write_fd: posix.fd_t,
+
+    fn open(ctx: *Context) EnvError!Lifeline {
+        var fds: [2]posix.fd_t = undefined;
+        const pipe_errno = linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true }));
+        if (pipe_errno != .SUCCESS) return ctx.failFmt(EnvError.ForkError, "shell", "pipe2 failed: {s}", .{errnoName(pipe_errno)});
+        return .{ .read_fd = fds[0], .write_fd = fds[1] };
+    }
+
+    /// Call in the child, which watches the parent's end.
+    fn follow(self: Lifeline) void {
+        _ = linux.close(self.write_fd);
+    }
+
+    fn parentIsDead(self: Lifeline) bool {
+        var fds = [_]linux.pollfd{.{ .fd = self.read_fd, .events = 0, .revents = 0 }};
+        while (true) switch (linux.errno(linux.poll(&fds, fds.len, 0))) {
+            .SUCCESS => return fds[0].revents & linux.POLL.HUP != 0,
+            .INTR => {},
+            else => return false,
+        };
+    }
+};
+
+/// Stay behind as PID 1 and return in a child that goes on to run the command.
+/// The kernel drops a signal sent to PID 1 unless it has a handler, so a
+/// command running as PID 1, such as `sleep`, could not be stopped with
+/// Ctrl-C. PID 1 also reaps what the command leaves behind, and its exit
+/// ends whatever is still running.
+fn becomeInit(ctx: *Context, lifeline: Lifeline, report_fd: ?posix.fd_t) EnvError!void {
+    armParentDeath();
+    if (lifeline.parentIsDead()) std.process.exit(128);
+
+    const command_pid = std.c.fork();
+    if (command_pid < 0) return ctx.failFmt(EnvError.ForkError, "shell", "fork failed: {s}", .{errnoName(std.c.errno(command_pid))});
+    if (command_pid == 0) return;
+
+    while (true) {
+        var wait_status: i32 = 0;
+        const reaped = linux.waitpid(-1, &wait_status, 0);
+        switch (linux.errno(reaped)) {
+            .SUCCESS => if (reaped == @as(usize, @intCast(command_pid))) {
+                const interrupted = wait_status & 0x7f == @backingInt(linux.SIG.INT);
+                if (interrupted) if (report_fd) |fd| sendReport(fd, interrupted_report);
+                std.process.exit(decodeWaitStatus(wait_status));
+            },
+            .INTR => {},
+            else => std.process.exit(128),
+        }
+    }
+}
+
+/// Sent in place of a setup failure when SIGINT killed the command, which an
+/// exit status of 130 alone does not show. A setup failure starts with an
+/// error name, never with NUL.
+const interrupted_report = "\x00interrupted";
+
+fn sendReport(fd: posix.fd_t, report: []const u8) void {
+    var offset: usize = 0;
+    while (offset < report.len) {
+        const n = linux.write(fd, report.ptr + offset, report.len - offset);
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return,
+        }
+        if (n == 0) return;
+        offset += n;
+    }
 }
 
 /// Run `enter_fn` in a forked child. It only returns when setup fails; the
@@ -531,25 +681,16 @@ fn enterInChild(ctx: *Context, mode: EnvMode, opts: EnvOptions, enter_fn: EnterF
         const diag = ctx.getDiagnosticContext();
         var report_buf: [setup_report_max]u8 = undefined;
         const report = encodeSetupFailure(&report_buf, @errorName(err), diag.subject, diag.details);
-        var offset: usize = 0;
-        while (offset < report.len) {
-            const n = linux.write(setup_fd, report.ptr + offset, report.len - offset);
-            switch (linux.errno(n)) {
-                .SUCCESS => {},
-                .INTR => continue,
-                else => break,
-            }
-            if (n == 0) break;
-            offset += n;
-        }
+        sendReport(setup_fd, report);
         std.process.exit(1);
     };
     unreachable;
 }
 
 /// Return the setup failure a finished child sent over `setup_fd`, with its
-/// diagnostics restored in `ctx`. Does nothing when it sent none.
-fn takeSetupFailure(ctx: *Context, setup_fd: posix.fd_t) EnvError!void {
+/// diagnostics restored in `ctx`. When it sent none, return whether it said
+/// that SIGINT killed the command.
+fn takeSetupFailure(ctx: *Context, setup_fd: posix.fd_t) EnvError!bool {
     var error_buf: [setup_report_max]u8 = undefined;
     var error_len: usize = 0;
     while (error_len < error_buf.len) {
@@ -562,7 +703,8 @@ fn takeSetupFailure(ctx: *Context, setup_fd: posix.fd_t) EnvError!void {
         if (n == 0) break;
         error_len += n;
     }
-    if (error_len == 0) return;
+    if (error_len == 0) return false;
+    if (std.mem.eql(u8, error_buf[0..error_len], interrupted_report)) return true;
 
     const failure = decodeSetupFailure(error_buf[0..error_len]);
     inline for (@typeInfo(EnvError).error_set.error_names.?) |error_name| {
@@ -789,7 +931,7 @@ fn forkPidNamespaceInit() EnvError!linux.pid_t {
 }
 
 /// Wait for `pid` and translate its wait status into an exit code, retrying
-/// across EINTR. Signal deaths are reported as 128.
+/// across EINTR. Returns 128 if it cannot be waited for.
 fn waitForExitStatus(pid: linux.pid_t) u8 {
     var wait_status: i32 = 0;
     while (true) {
@@ -803,11 +945,13 @@ fn waitForExitStatus(pid: linux.pid_t) u8 {
 }
 
 /// Translate a `waitpid` status into an exit code. The exit code lives in bits
-/// 8-15 when the low 7 bits indicate a normal exit; a signal death reports 128.
+/// 8-15 when the low 7 bits indicate a normal exit; a signal death reports
+/// 128 plus the signal, as a shell does.
 fn decodeWaitStatus(wait_status: i32) u8 {
     const status: u32 = @bitCast(wait_status);
-    if (status & 0x7f == 0) return @truncate(status >> 8);
-    return 128;
+    const signal: u8 = @intCast(status & 0x7f);
+    if (signal == 0) return @truncate(status >> 8);
+    return 128 + signal;
 }
 
 fn makeMountsPrivate(ctx: *Context) EnvError!void {
@@ -2159,8 +2303,8 @@ test "forkAndEnterShell enters from one thread while another is alive" {
         thread.join();
     }
 
-    const status = try forkAndEnterShellWith(&ctx, .{ .profile_root = "/" }, Runner.enter);
-    try std.testing.expectEqual(@as(u8, 7), status);
+    const exit = try forkAndEnterShellWith(&ctx, .{ .profile_root = "/" }, Runner.enter);
+    try std.testing.expectEqual(ShellExit{ .status = 7 }, exit);
 }
 
 test "forkAndEnterShell returns the child's setup failure to the parent context" {
@@ -2207,7 +2351,115 @@ test "forkAndEnterShell keeps the standard streams and returns the command's sta
         try std.testing.expect(Streams.parent_len[fd] > 0);
     }
 
-    try std.testing.expectEqual(@as(u8, 7), try forkAndEnterShellWith(&ctx, .{ .profile_root = "/" }, Streams.enter));
+    try std.testing.expectEqual(ShellExit{ .status = 7 }, try forkAndEnterShellWith(&ctx, .{ .profile_root = "/" }, Streams.enter));
+}
+
+test "forkAndEnterShell survives terminal signals the command handles" {
+    const Runner = struct {
+        fn enter(_: *Context, _: EnvMode, _: EnvOptions) EnvError!void {
+            // The command must not inherit the ignoring.
+            for (TerminalSignals.all) |sig| {
+                var current: posix.Sigaction = undefined;
+                posix.sigaction(sig, null, &current);
+                if (current.handler.handler == linux.SIG.IGN) linux.exit_group(2);
+                _ = linux.kill(linux.getppid(), sig);
+            }
+            linux.exit_group(7);
+        }
+    };
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+
+    // Start from the default, whatever the test runner was started with.
+    const default: posix.Sigaction = .{ .handler = .{ .handler = linux.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
+    var before: [TerminalSignals.all.len]posix.Sigaction = undefined;
+    for (TerminalSignals.all, &before) |sig, *previous| posix.sigaction(sig, &default, previous);
+    defer for (TerminalSignals.all, before) |sig, previous| posix.sigaction(sig, &previous, null);
+
+    try std.testing.expectEqual(ShellExit{ .status = 7 }, try forkAndEnterShellWith(&ctx, .{ .profile_root = "/" }, Runner.enter));
+    for (TerminalSignals.all) |sig| {
+        var current: posix.Sigaction = undefined;
+        posix.sigaction(sig, null, &current);
+        try std.testing.expect(current.handler.handler == linux.SIG.DFL);
+    }
+}
+
+test "becomeInit runs the command in a child and returns how it ended" {
+    const Runner = struct {
+        fn exits(enter_ctx: *Context, _: EnvMode, opts: EnvOptions) EnvError!void {
+            const init_pid = linux.getpid();
+            try becomeInit(enter_ctx, try Lifeline.open(enter_ctx), opts.report_fd);
+            if (linux.getppid() != init_pid) linux.exit_group(2);
+            linux.exit_group(130);
+        }
+
+        fn interrupted(enter_ctx: *Context, _: EnvMode, opts: EnvOptions) EnvError!void {
+            try becomeInit(enter_ctx, try Lifeline.open(enter_ctx), opts.report_fd);
+            exitLikeCommand(.{ .status = 2, .interrupted = true });
+        }
+
+        fn fails(enter_ctx: *Context, _: EnvMode, opts: EnvOptions) EnvError!void {
+            try becomeInit(enter_ctx, try Lifeline.open(enter_ctx), opts.report_fd);
+            return enter_ctx.failFmt(EnvError.ExecError, "/no/such", "could not run it: {s}", .{"NOENT"});
+        }
+
+        fn orphaned(enter_ctx: *Context, _: EnvMode, opts: EnvOptions) EnvError!void {
+            const lifeline = try Lifeline.open(enter_ctx);
+            lifeline.follow();
+            try becomeInit(enter_ctx, lifeline, opts.report_fd);
+            linux.exit_group(7);
+        }
+    };
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    const opts: EnvOptions = .{ .profile_root = "/" };
+
+    // A command that exits 130 by itself was not killed by SIGINT.
+    try std.testing.expectEqual(ShellExit{ .status = 130 }, try forkAndEnterShellWith(&ctx, opts, Runner.exits));
+    try std.testing.expectEqual(ShellExit{ .status = 130, .interrupted = true }, try forkAndEnterShellWith(&ctx, opts, Runner.interrupted));
+    // A command that cannot be started still reports why through PID 1.
+    try std.testing.expectError(EnvError.ExecError, forkAndEnterShellWith(&ctx, opts, Runner.fails));
+    try std.testing.expectEqualStrings("/no/such", ctx.getDiagnosticContext().subject.?);
+    // With the parent already dead, the command is never started.
+    try std.testing.expectEqual(ShellExit{ .status = 128 }, try forkAndEnterShellWith(&ctx, opts, Runner.orphaned));
+}
+
+test "forkAndEnterShell leaves nothing waiting when its process is killed" {
+    const Runner = struct {
+        var held: [2]posix.fd_t = undefined;
+
+        fn enter(enter_ctx: *Context, _: EnvMode, opts: EnvOptions) EnvError!void {
+            const init_pid = linux.getpid();
+            try becomeInit(enter_ctx, try Lifeline.open(enter_ctx), opts.report_fd);
+            // The command. Here there is no PID namespace to end it with its
+            // init, so it leaves by itself. Only the init holds the pipe.
+            _ = linux.write(held[1], "r", 1);
+            _ = linux.close(held[1]);
+            while (linux.getppid() == init_pid) _ = linux.sched_yield();
+            linux.exit_group(0);
+        }
+    };
+    var ctx = Context.init(std.testing.allocator, "/test");
+    defer ctx.deinit();
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&Runner.held, .{ .CLOEXEC = true })));
+    defer _ = linux.close(Runner.held[0]);
+
+    const pid = std.c.fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        _ = forkAndEnterShellWith(&ctx, .{ .profile_root = "/" }, Runner.enter) catch linux.exit_group(2);
+        linux.exit_group(3);
+    }
+    _ = linux.close(Runner.held[1]);
+
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), linux.read(Runner.held[0], &byte, 1));
+    _ = linux.kill(pid, .KILL);
+    try std.testing.expectEqual(@as(u8, 137), waitForExitStatus(pid));
+
+    // The pipe hangs up once no process holds it.
+    var fds = [_]linux.pollfd{.{ .fd = Runner.held[0], .events = 0, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), linux.poll(&fds, fds.len, 10_000));
 }
 
 test "reportedDetails tells new details from the ones held before" {
@@ -2424,8 +2676,8 @@ test "waitForExitStatus decodes a normal exit code" {
     // 0x0500 is the wait status for exit(5): low 7 bits clear, code in 8-15.
     try std.testing.expectEqual(@as(u8, 5), decodeWaitStatus(0x0500));
     try std.testing.expectEqual(@as(u8, 0), decodeWaitStatus(0x0000));
-    // Killed by SIGKILL (9): low bits non-zero, reported as 128.
-    try std.testing.expectEqual(@as(u8, 128), decodeWaitStatus(9));
+    // Killed by SIGKILL (9): the low bits hold the signal.
+    try std.testing.expectEqual(@as(u8, 137), decodeWaitStatus(9));
 }
 
 // Regression: the session base used to be a shared "/tmp/mere/env" created
