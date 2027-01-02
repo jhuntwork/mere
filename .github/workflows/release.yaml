@@ -26,7 +26,7 @@ jobs:
   detect:
     runs-on: ubuntu-24.04-arm
     container:
-      image: mere/ci:v0.30.0@sha256:74f8a61be36b0aec47eb3297ace1e7616fe26784e8c5ce554a48ebd6c5cd8f8b
+      image: mere/ci:v0.31.0@sha256:1dfbb8adb3a656eb1de83396d58ca357c3b44d9d7b23c5d922f73dd28dcebb87
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     outputs:
@@ -97,7 +97,7 @@ jobs:
             runs-on: ubuntu-24.04-arm
     runs-on: ${{ matrix.runs-on }}
     container:
-      image: mere/ci:v0.30.0@sha256:74f8a61be36b0aec47eb3297ace1e7616fe26784e8c5ce554a48ebd6c5cd8f8b
+      image: mere/ci:v0.31.0@sha256:1dfbb8adb3a656eb1de83396d58ca357c3b44d9d7b23c5d922f73dd28dcebb87
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
@@ -123,7 +123,7 @@ jobs:
       upload_url: ${{ steps.release.outputs.upload_url }}
     runs-on: ubuntu-24.04
     container:
-      image: mere/ci:v0.30.0@sha256:74f8a61be36b0aec47eb3297ace1e7616fe26784e8c5ce554a48ebd6c5cd8f8b
+      image: mere/ci:v0.31.0@sha256:1dfbb8adb3a656eb1de83396d58ca357c3b44d9d7b23c5d922f73dd28dcebb87
     permissions:
       contents: write
     env:
@@ -245,7 +245,7 @@ jobs:
     if: needs.detect.outputs.version_changed == 'true'
     runs-on: ubuntu-24.04
     container:
-      image: mere/ci:v0.30.0@sha256:74f8a61be36b0aec47eb3297ace1e7616fe26784e8c5ce554a48ebd6c5cd8f8b
+      image: mere/ci:v0.31.0@sha256:1dfbb8adb3a656eb1de83396d58ca357c3b44d9d7b23c5d922f73dd28dcebb87
     permissions:
       contents: write
     env:
@@ -327,7 +327,7 @@ jobs:
     if: needs.detect.outputs.version_changed == 'true'
     runs-on: ubuntu-24.04-arm
     container:
-      image: mere/ci:v0.30.0@sha256:74f8a61be36b0aec47eb3297ace1e7616fe26784e8c5ce554a48ebd6c5cd8f8b
+      image: mere/ci:v0.31.0@sha256:1dfbb8adb3a656eb1de83396d58ca357c3b44d9d7b23c5d922f73dd28dcebb87
     permissions:
       contents: write
     env:
@@ -409,7 +409,7 @@ jobs:
     if: needs.detect.outputs.version_changed == 'true'
     runs-on: ubuntu-24.04-arm
     container:
-      image: mere/ci:v0.30.0@sha256:74f8a61be36b0aec47eb3297ace1e7616fe26784e8c5ce554a48ebd6c5cd8f8b
+      image: mere/ci:v0.31.0@sha256:1dfbb8adb3a656eb1de83396d58ca357c3b44d9d7b23c5d922f73dd28dcebb87
     permissions:
       contents: write
     env:
@@ -464,7 +464,7 @@ jobs:
     if: needs.detect.outputs.version_changed == 'true'
     runs-on: ubuntu-24.04-arm
     container:
-      image: mere/ci:v0.30.0@sha256:74f8a61be36b0aec47eb3297ace1e7616fe26784e8c5ce554a48ebd6c5cd8f8b
+      image: mere/ci:v0.31.0@sha256:1dfbb8adb3a656eb1de83396d58ca357c3b44d9d7b23c5d922f73dd28dcebb87
     permissions:
       contents: write
     env:
