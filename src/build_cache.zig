@@ -348,7 +348,10 @@ pub fn computePackageArchiveKey(
         out.print("service[{d}].type={s}\n", .{ index, @tagName(service.service_type) }) catch return error.OutOfMemory;
         out.print("service[{d}].essential={}\n", .{ index, service.essential }) catch return error.OutOfMemory;
         out.print("service[{d}].log={s}\n", .{ index, logKey(service.service_type, service.log) }) catch return error.OutOfMemory;
-        out.print("service[{d}].ready-notification={d}\n", .{ index, service.ready_notification orelse -1 }) catch return error.OutOfMemory;
+        switch (service.ready_notification orelse recipe.Readiness{ .fd = -1 }) {
+            .fd => |fd| out.print("service[{d}].ready-notification={d}\n", .{ index, fd }) catch return error.OutOfMemory,
+            .variable => |name| out.print("service[{d}].ready-notification={s}\n", .{ index, name }) catch return error.OutOfMemory,
+        }
         for (service.command.items) |value| out.print("service[{d}].command={s}\n", .{ index, value }) catch return error.OutOfMemory;
         for (service.up.items) |value| out.print("service[{d}].up={s}\n", .{ index, value }) catch return error.OutOfMemory;
         for (service.down.items) |value| out.print("service[{d}].down={s}\n", .{ index, value }) catch return error.OutOfMemory;

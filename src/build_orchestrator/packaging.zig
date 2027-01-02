@@ -389,12 +389,7 @@ fn generateDinitServiceFile(
                 }
                 buf.append(allocator, '\n') catch return error.OutOfMemory;
             }
-            if (svc.ready_notification) |fd| {
-                var fd_buf: [64]u8 = undefined;
-                const fd_line = std.mem.print(&fd_buf, "ready-notification = pipefd:{d}\n", .{fd}) catch
-                    return error.OutOfMemory;
-                buf.appendSlice(allocator, fd_line) catch return error.OutOfMemory;
-            }
+            if (svc.ready_notification) |readiness| try dinit.appendReadiness(allocator, &buf, readiness);
         },
         .oneshot => {
             if (svc.up.items.len > 0) {
@@ -466,6 +461,16 @@ fn generateS6RcServiceSourceDir(
             var run_buf: std.ArrayList(u8) = .empty;
             defer run_buf.deinit(allocator);
             run_buf.appendSlice(allocator, "#!/bin/execlineb -P\nfdmove -c 2 1\n") catch return error.OutOfMemory;
+            // s6 only knows a fixed descriptor, so the variable gets its number.
+            const ready_fd: ?i64 = if (svc.ready_notification) |readiness| switch (readiness) {
+                .fd => |fd| fd,
+                .variable => |name| blk: {
+                    const line = allocator.print("export {s} 3\n", .{name}) catch return error.OutOfMemory;
+                    defer allocator.free(line);
+                    run_buf.appendSlice(allocator, line) catch return error.OutOfMemory;
+                    break :blk 3;
+                },
+            } else null;
             for (svc.command.items, 0..) |arg, i| {
                 if (i > 0) run_buf.append(allocator, ' ') catch return error.OutOfMemory;
                 run_buf.appendSlice(allocator, arg) catch return error.OutOfMemory;
@@ -483,7 +488,7 @@ fn generateS6RcServiceSourceDir(
                     return ctx.fail(err, svc_dir, "failed to write producer-for");
             }
 
-            if (svc.ready_notification) |fd| {
+            if (ready_fd) |fd| {
                 var fd_buf: [20]u8 = undefined;
                 const fd_str = std.mem.print(&fd_buf, "{d}\n", .{fd}) catch return error.OutOfMemory;
                 writeServiceFile(ctx, dir, io, "notification-fd", fd_str) catch |err|
@@ -2354,7 +2359,7 @@ test "generateS6RcServiceSourceDir creates notification-fd for ready daemons" {
     svc.name = try allocator.dupe(u8, "greetd");
     svc.service_type = .daemon;
     try svc.command.append(allocator, try allocator.dupe(u8, "/usr/bin/greetd"));
-    svc.ready_notification = 3;
+    svc.ready_notification = .{ .fd = 3 };
 
     try generateS6RcServiceSourceDir(allocator, &test_env.ctx, staging_dir, &svc);
 
@@ -2366,6 +2371,38 @@ test "generateS6RcServiceSourceDir creates notification-fd for ready daemons" {
     const nfd_content = try readTestFile(allocator, io, nfd_path);
     defer allocator.free(nfd_content);
     try std.testing.expectEqualStrings("3\n", nfd_content);
+}
+
+test "packaged service files carry a readiness variable" {
+    const th = @import("../test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const allocator = test_env.ctx.allocator;
+    const io = path_mod.currentIo();
+
+    var svc = try recipe.ServiceDef.init(allocator);
+    defer svc.deinit(allocator);
+    svc.name = try allocator.dupe(u8, "worker");
+    svc.log = .none;
+    svc.ready_notification = .{ .variable = try allocator.dupe(u8, "READY_FD") };
+    try svc.command.append(allocator, try allocator.dupe(u8, "/bin/worker"));
+
+    try generateDinitServiceFile(allocator, &test_env.ctx, test_env.path, &svc);
+    try generateS6RcServiceSourceDir(allocator, &test_env.ctx, test_env.path, &svc);
+    for ([_]struct { file: []const u8, want: []const u8 }{
+        .{ .file = "usr/share/dinit.d/worker", .want = "type = process\ncommand = /bin/worker\nready-notification = pipevar:READY_FD\n" },
+        .{ .file = "usr/share/s6-rc/sources/worker/run", .want = "#!/bin/execlineb -P\nfdmove -c 2 1\nexport READY_FD 3\n/bin/worker\n" },
+        .{ .file = "usr/share/s6-rc/sources/worker/notification-fd", .want = "3\n" },
+    }) |case| {
+        const file = try std.fs.path.join(allocator, &.{ test_env.path, case.file });
+        defer allocator.free(file);
+        const content = try readTestFile(allocator, io, file);
+        defer allocator.free(content);
+        try std.testing.expectEqualStrings(case.want, content);
+    }
 }
 
 test "generateServiceArtifactsForActiveProvider writes dinit service file when provider is dinit" {

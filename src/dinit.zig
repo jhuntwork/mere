@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const mere = @import("mere.zig");
 const path_mod = @import("path.zig");
 const LogTarget = @import("meta.zig").LogTarget;
+const Readiness = @import("meta.zig").Readiness;
 
 fn io() std.Io {
     return path_mod.currentIo();
@@ -361,6 +362,29 @@ pub fn appendLogSetting(
         .console => try content.appendSlice(allocator, "options = shares-console\n"),
         .none => {},
     }
+}
+
+/// Append the dinit setting for how a daemon says that it is ready.
+pub fn appendReadiness(
+    allocator: std.mem.Allocator,
+    content: *std.ArrayList(u8),
+    readiness: Readiness,
+) error{OutOfMemory}!void {
+    const line = switch (readiness) {
+        .fd => |fd| try allocator.print("ready-notification = pipefd:{d}\n", .{fd}),
+        .variable => |name| try allocator.print("ready-notification = pipevar:{s}\n", .{name}),
+    };
+    defer allocator.free(line);
+    try content.appendSlice(allocator, line);
+}
+
+test "appendReadiness names the descriptor or the variable" {
+    const allocator = std.testing.allocator;
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(allocator);
+    try appendReadiness(allocator, &content, .{ .fd = 3 });
+    try appendReadiness(allocator, &content, .{ .variable = "READY_FD" });
+    try std.testing.expectEqualStrings("ready-notification = pipefd:3\nready-notification = pipevar:READY_FD\n", content.items);
 }
 
 /// Return buffered dinit output. This is distinct from a configured logfile;
