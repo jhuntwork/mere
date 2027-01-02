@@ -10,6 +10,7 @@ const generation = @import("generation.zig");
 const meta = @import("meta.zig");
 const mere = @import("mere.zig");
 const path = @import("path.zig");
+const dinit = @import("dinit.zig");
 const fault_injection = @import("fault_injection.zig");
 
 pub const ReconcileError = error{
@@ -336,17 +337,14 @@ fn writeDinitService(ctx: *mere.Context, service_root: []const u8, service: *con
                 defer allocator.free(line);
                 content.appendSlice(allocator, line) catch return error.OutOfMemory;
             }
-            if (service.log) {
-                const line = allocator.print("logfile = /var/log/{s}.log\n", .{service.name}) catch return error.OutOfMemory;
-                defer allocator.free(line);
-                content.appendSlice(allocator, line) catch return error.OutOfMemory;
-            }
         },
         .oneshot => {
             try appendCommand(ctx, &content, service.name, "command = ", service.up.items);
             try appendCommand(ctx, &content, service.name, "stop-command = ", service.down.items);
         },
     }
+
+    try dinit.appendLogSetting(allocator, &content, service.name, service.log);
 
     for (service.depends_on.items) |dependency| {
         const line = allocator.print("depends-on = {s}\n", .{dependency}) catch return error.OutOfMemory;
@@ -562,6 +560,45 @@ test "reconcileDinit materializes metadata and removes stale services" {
     const empty = try std.Io.Dir.cwd().readFileAlloc(path.currentIo(), bundle, allocator, .limited(4096));
     defer allocator.free(empty);
     try std.testing.expect(std.mem.indexOf(u8, empty, "depends-on") == null);
+}
+
+test "a service's log target becomes dinit settings for daemons and oneshots" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const allocator = env.ctx.allocator;
+
+    for ([_]struct { target: meta.LogTarget, setting: []const u8 }{
+        .{ .target = .file, .setting = "logfile = /var/log/worker.log\n" },
+        .{ .target = .buffer, .setting = "log-type = buffer\n" },
+        .{ .target = .console, .setting = "options = shares-console\n" },
+        .{ .target = .none, .setting = "" },
+    }) |case| {
+        for ([_]meta.ServiceType{ .daemon, .oneshot }) |service_type| {
+            var service = meta.Service.init(allocator);
+            defer service.deinit(allocator);
+            service.name = try allocator.dupe(u8, "worker");
+            service.service_type = service_type;
+            service.log = case.target;
+            const command = if (service_type == .daemon) &service.command else &service.up;
+            try command.append(allocator, try allocator.dupe(u8, "/bin/worker"));
+            try service.depends_on.append(allocator, try allocator.dupe(u8, "sysinit"));
+            try writeDinitService(&env.ctx, env.path, &service);
+
+            const file = try std.fs.path.join(allocator, &.{ env.path, "worker" });
+            defer allocator.free(file);
+            const content = try std.Io.Dir.cwd().readFileAlloc(path.currentIo(), file, allocator, .limited(4096));
+            defer allocator.free(content);
+            const expected = try allocator.print("type = {s}\ncommand = /bin/worker\n{s}depends-on = sysinit\n", .{
+                if (service_type == .daemon) "process" else "scripted", case.setting,
+            });
+            defer allocator.free(expected);
+            try std.testing.expectEqualStrings(expected, content);
+        }
+    }
 }
 
 fn writeEssentialFixture(ctx: *mere.Context, arena: std.mem.Allocator, root: []const u8, name: []const u8, essential: bool) !generation.PackageEntry {

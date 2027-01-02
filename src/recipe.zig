@@ -7,6 +7,7 @@ const package = @import("package.zig");
 const errors = @import("errors.zig");
 const version_mod = @import("version.zig");
 const kdl_schema = @import("kdl_schema.zig");
+const LogTarget = @import("meta.zig").LogTarget;
 
 const Std = errors.StandardErrors;
 pub const RecipeError = Std.OutOfMemory || Std.FileSystem || Std.InvalidInput || Std.CorruptData || error{
@@ -471,8 +472,10 @@ fn parseKdlPackageNode(
                 svc.essential = b;
             }
 
-            if (child.getChildBool("log")) |log_val| {
-                svc.log = log_val;
+            if (child.findChild("log")) |log| {
+                if (log.arguments.items.len != 1) return RecipeError.InvalidInput;
+                svc.log = LogTarget.fromValue(&log.arguments.items[0]) orelse
+                    return ctx.failFmt(RecipeError.InvalidInput, "service node", "the log setting of service '{s}' must be \"file\", \"buffer\", \"console\" or \"none\"", .{svc.name});
             }
 
             try artifact.services.append(allocator, svc);
@@ -606,7 +609,7 @@ pub const ServiceDef = struct {
     depends_on: std.ArrayList([]const u8),
     ready_notification: ?i64,
     essential: bool,
-    log: bool, // true = auto logging pipeline (default), false = no logging
+    log: LogTarget, // where the output goes; a file by default
 
     pub fn init(allocator: std.mem.Allocator) !ServiceDef {
         return .{
@@ -618,7 +621,7 @@ pub const ServiceDef = struct {
             .depends_on = try std.ArrayList([]const u8).initCapacity(allocator, 0),
             .ready_notification = null,
             .essential = false,
-            .log = true,
+            .log = .file,
         };
     }
 
@@ -1838,4 +1841,52 @@ test "parse: a package name that is empty or used twice is refused" {
     var parsed = try parse(&env.ctx, head ++ "package \"demo-dev\" { files \"usr/include/*\"; }\n");
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 2), parsed.packages.items.len);
+}
+
+test "parse: a service's log target" {
+    const th = @import("test_helpers.zig");
+    for ([_]struct { setting: []const u8, want: ?LogTarget, details: []const u8 = "" }{
+        .{ .setting = "", .want = .file },
+        .{ .setting = "log \"file\"", .want = .file },
+        .{ .setting = "log \"buffer\"", .want = .buffer },
+        .{ .setting = "log \"console\"", .want = .console },
+        .{ .setting = "log \"none\"", .want = .none },
+        .{ .setting = "log true", .want = .file },
+        .{ .setting = "log false", .want = .none },
+        .{ .setting = "log \"syslog\"", .want = null, .details = "the log setting of service 'worker' must be" },
+        .{ .setting = "log 3", .want = null, .details = "expected string, got integer" },
+    }) |case| {
+        var test_env = try th.createTestEnv();
+        defer {
+            test_env.cleanup();
+            std.testing.allocator.destroy(test_env);
+        }
+        const allocator = test_env.ctx.allocator;
+        const content = try allocator.print(
+            \\recipe {{
+            \\    name "test"
+            \\    version "1.0"
+            \\    release 1
+            \\}}
+            \\build {{ script "true"; }}
+            \\package "test" {{
+            \\    files "usr/"
+            \\    service "worker" {{
+            \\        type "oneshot"
+            \\        up "/bin/worker"
+            \\        {s}
+            \\    }}
+            \\}}
+        , .{case.setting});
+        defer allocator.free(content);
+
+        if (case.want) |want| {
+            var parsed = try parse(&test_env.ctx, content);
+            defer parsed.deinit();
+            try std.testing.expectEqual(want, parsed.packages.items[0].services.items[0].log);
+        } else {
+            try std.testing.expectError(RecipeError.InvalidInput, parse(&test_env.ctx, content));
+            try mere.errors.expectExplained(&test_env.ctx, RecipeError.InvalidInput, .{ .details = case.details });
+        }
+    }
 }

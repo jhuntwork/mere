@@ -7,6 +7,7 @@ const mere = @import("../mere.zig");
 const meta = @import("../meta.zig");
 const hash = @import("../hash.zig");
 const path_mod = @import("../path.zig");
+const dinit = @import("../dinit.zig");
 const recipe = @import("../recipe.zig");
 const packaging = @import("../packaging.zig");
 const strip = @import("../strip.zig");
@@ -394,12 +395,6 @@ fn generateDinitServiceFile(
                     return error.OutOfMemory;
                 buf.appendSlice(allocator, fd_line) catch return error.OutOfMemory;
             }
-            if (svc.log) {
-                var line_buf: [512]u8 = undefined;
-                const log_line = std.mem.print(&line_buf, "logfile = /var/log/{s}.log\n", .{svc.name}) catch
-                    return error.OutOfMemory;
-                buf.appendSlice(allocator, log_line) catch return error.OutOfMemory;
-            }
         },
         .oneshot => {
             if (svc.up.items.len > 0) {
@@ -420,6 +415,8 @@ fn generateDinitServiceFile(
             }
         },
     }
+
+    try dinit.appendLogSetting(allocator, &buf, svc.name, svc.log);
 
     for (svc.depends_on.items) |dep| {
         buf.appendSlice(allocator, "depends-on = ") catch return error.OutOfMemory;
@@ -472,9 +469,11 @@ fn generateS6RcServiceSourceDir(
             writeServiceFile(ctx, dir, io, "run", run_buf.items) catch |err|
                 return ctx.fail(err, svc_dir, "failed to write service run script");
 
+            // s6-rc has no memory buffer, so that output is logged to a file too.
+            const has_logger = svc.log == .file or svc.log == .buffer;
             const log_name = allocator.print("{s}-log\n", .{svc.name}) catch return error.OutOfMemory;
             defer allocator.free(log_name);
-            if (svc.log) {
+            if (has_logger) {
                 writeServiceFile(ctx, dir, io, "producer-for", log_name) catch |err|
                     return ctx.fail(err, svc_dir, "failed to write producer-for");
             }
@@ -486,7 +485,7 @@ fn generateS6RcServiceSourceDir(
                     return ctx.fail(err, svc_dir, "failed to write notification-fd");
             }
 
-            if (svc.log) {
+            if (has_logger) {
                 try generateS6RcLogServiceDir(allocator, ctx, staging_dir, svc.name);
             }
         },
@@ -2404,6 +2403,48 @@ test "generateServiceArtifactsForActiveProvider writes dinit service file when p
     try std.testing.expect(std.mem.indexOf(u8, content, "command = /usr/bin/ntpd -n") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "depends-on = network") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "logfile = /var/log/ntpd.log") != null);
+}
+
+test "packaged service files follow the log target" {
+    const th = @import("../test_helpers.zig");
+    for ([_]struct { target: meta.LogTarget, setting: []const u8, s6_logger: bool }{
+        .{ .target = .file, .setting = "logfile = /var/log/worker.log\n", .s6_logger = true },
+        .{ .target = .buffer, .setting = "log-type = buffer\n", .s6_logger = true },
+        .{ .target = .console, .setting = "options = shares-console\n", .s6_logger = false },
+        .{ .target = .none, .setting = "", .s6_logger = false },
+    }) |case| {
+        var test_env = try th.createTestEnv();
+        defer {
+            test_env.cleanup();
+            std.testing.allocator.destroy(test_env);
+        }
+        const allocator = test_env.ctx.allocator;
+        const io = path_mod.currentIo();
+
+        var svc = try recipe.ServiceDef.init(allocator);
+        defer svc.deinit(allocator);
+        svc.name = try allocator.dupe(u8, "worker");
+        svc.log = case.target;
+        try svc.command.append(allocator, try allocator.dupe(u8, "/bin/worker"));
+
+        try generateDinitServiceFile(allocator, &test_env.ctx, test_env.path, &svc);
+        const dinit_file = try std.fs.path.join(allocator, &.{ test_env.path, "usr", "share", "dinit.d", "worker" });
+        defer allocator.free(dinit_file);
+        const content = try readTestFile(allocator, io, dinit_file);
+        defer allocator.free(content);
+        const expected = try allocator.print("type = process\ncommand = /bin/worker\n{s}", .{case.setting});
+        defer allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, content);
+
+        try generateS6RcServiceSourceDir(allocator, &test_env.ctx, test_env.path, &svc);
+        const logger = try std.fs.path.join(allocator, &.{ test_env.path, "usr", "share", "s6-rc", "sources", "worker-log", "run" });
+        defer allocator.free(logger);
+        if (case.s6_logger) {
+            try std.Io.Dir.accessAbsolute(io, logger, .{});
+        } else {
+            try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, logger, .{}));
+        }
+    }
 }
 
 fn readTestFile(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) ![]const u8 {

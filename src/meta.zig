@@ -90,6 +90,29 @@ pub const ServiceType = enum {
     }
 };
 
+/// Where a service's output goes.
+pub const LogTarget = enum {
+    /// Appended to the service's own file under /var/log.
+    file,
+    /// Kept in memory by the service manager.
+    buffer,
+    /// Shown on the system console.
+    console,
+    /// Discarded.
+    none,
+
+    pub fn fromString(value: []const u8) ?LogTarget {
+        return std.meta.stringToEnum(LogTarget, value);
+    }
+
+    /// The target in a `log` node: a name, or the older true (file) and
+    /// false (none). Null if the value is neither.
+    pub fn fromValue(value: *const kdl.Value) ?LogTarget {
+        if (value.getBoolean()) |enabled| return if (enabled) .file else .none;
+        return fromString(value.getString() orelse return null);
+    }
+};
+
 pub const Service = struct {
     name: []const u8,
     service_type: ServiceType,
@@ -99,7 +122,7 @@ pub const Service = struct {
     depends_on: std.ArrayList([]const u8),
     ready_notification: ?i64 = null,
     essential: bool = false,
-    log: bool = true,
+    log: LogTarget = .file,
 
     pub fn init(allocator: std.mem.Allocator) Service {
         _ = allocator;
@@ -436,7 +459,14 @@ pub const Data = struct {
                     buffer.appendSlice(allocator, fd_line) catch return MetaError.OutOfMemory;
                 }
                 if (service.essential) buffer.appendSlice(allocator, "        essential true\n") catch return MetaError.OutOfMemory;
-                if (!service.log) buffer.appendSlice(allocator, "        log false\n") catch return MetaError.OutOfMemory;
+                // true and false are what older releases read. A oneshot says
+                // that it logs to a file, because one that says nothing does not.
+                buffer.appendSlice(allocator, switch (service.log) {
+                    .file => if (service.service_type == .oneshot) "        log true\n" else "",
+                    .buffer => "        log \"buffer\"\n",
+                    .console => "        log \"console\"\n",
+                    .none => "        log false\n",
+                }) catch return MetaError.OutOfMemory;
                 buffer.appendSlice(allocator, "    }\n") catch return MetaError.OutOfMemory;
             }
             buffer.appendSlice(allocator, "}\n") catch return MetaError.OutOfMemory;
@@ -514,7 +544,14 @@ pub const Data = struct {
                     service.service_type = ServiceType.fromString(type_name) orelse return invalid(problem, "a service has no known type");
                     service.ready_notification = child.getChildInt("ready-notification");
                     service.essential = child.getChildBool("essential") orelse false;
-                    service.log = child.getChildBool("log") orelse true;
+                    // Older releases recorded nothing for a oneshot that did not
+                    // turn logging off, but never logged its output. It must not
+                    // start to need a log file without being rebuilt.
+                    if (service.service_type == .oneshot) service.log = .none;
+                    if (child.findChild("log")) |log| {
+                        if (log.arguments.items.len != 1) return invalid(problem, "a service has no known log target");
+                        service.log = LogTarget.fromValue(&log.arguments.items[0]) orelse return invalid(problem, "a service has no known log target");
+                    }
                     try parseServiceArgs(allocator, child, "command", &service.command, problem);
                     try parseServiceArgs(allocator, child, "up", &service.up, problem);
                     try parseServiceArgs(allocator, child, "down", &service.down, problem);
@@ -829,6 +866,42 @@ test "Data parse roundtrip" {
     try std.testing.expectEqualStrings("myprogram", meta.provisions.items[1].value);
 }
 
+test "service log targets survive a metadata roundtrip" {
+    const allocator = std.testing.allocator;
+    for (std.enums.values(ServiceType)) |service_type| for (std.enums.values(LogTarget)) |target| {
+        var meta = Data.init(allocator);
+        defer meta.deinit();
+        var service = Service.init(allocator);
+        service.name = try allocator.dupe(u8, "worker");
+        service.service_type = service_type;
+        service.log = target;
+        try meta.services.append(allocator, service);
+
+        const encoded = try meta.encode(allocator);
+        defer allocator.free(encoded);
+        var parsed = try Data.parse(allocator, encoded);
+        defer parsed.deinit();
+        try std.testing.expectEqual(target, parsed.services.items[0].log);
+    };
+}
+
+test "service metadata from older releases keeps its log meaning" {
+    const allocator = std.testing.allocator;
+    var parsed = try Data.parse(allocator,
+        \\services {
+        \\    service "a" { type "daemon"; log true; }
+        \\    service "b" { type "daemon"; log false; }
+        \\    service "c" { type "daemon"; }
+        \\    service "d" { type "oneshot"; }
+        \\}
+    );
+    defer parsed.deinit();
+    try std.testing.expectEqual(LogTarget.file, parsed.services.items[0].log);
+    try std.testing.expectEqual(LogTarget.none, parsed.services.items[1].log);
+    try std.testing.expectEqual(LogTarget.file, parsed.services.items[2].log);
+    try std.testing.expectEqual(LogTarget.none, parsed.services.items[3].log);
+}
+
 test "Data service metadata roundtrip" {
     const allocator = std.testing.allocator;
 
@@ -840,7 +913,7 @@ test "Data service metadata roundtrip" {
     service.service_type = .daemon;
     service.ready_notification = 3;
     service.essential = true;
-    service.log = false;
+    service.log = .none;
     try service.command.append(allocator, try allocator.dupe(u8, "/usr/bin/ntpd"));
     try service.command.append(allocator, try allocator.dupe(u8, "-n"));
     try service.depends_on.append(allocator, try allocator.dupe(u8, "network"));
@@ -858,7 +931,7 @@ test "Data service metadata roundtrip" {
     try std.testing.expectEqual(ServiceType.daemon, parsed_service.service_type);
     try std.testing.expectEqual(@as(?i64, 3), parsed_service.ready_notification);
     try std.testing.expect(parsed_service.essential);
-    try std.testing.expect(!parsed_service.log);
+    try std.testing.expectEqual(LogTarget.none, parsed_service.log);
     try std.testing.expectEqual(@as(usize, 2), parsed_service.command.items.len);
     try std.testing.expectEqualStrings("/usr/bin/ntpd", parsed_service.command.items[0]);
     try std.testing.expectEqualStrings("-n", parsed_service.command.items[1]);
@@ -1073,6 +1146,7 @@ test "package metadata that cannot be used says why" {
         .{ .data = "services { service { type \"daemon\"; }; }", .err = MetaError.InvalidInput, .details = "a service has no name" },
         .{ .data = "services { service \"a\"; }", .err = MetaError.InvalidInput, .details = "a service has no known type" },
         .{ .data = "services { service \"a\" { type \"cron\"; }; }", .err = MetaError.InvalidInput, .details = "a service has no known type" },
+        .{ .data = "services { service \"a\" { type \"daemon\"; log \"syslog\"; }; }", .err = MetaError.InvalidInput, .details = "a service has no known log target" },
         .{ .data = "services { service \"a\" { type \"daemon\"; command 7; }; }", .err = MetaError.InvalidInput, .details = "command has an argument that is not a string" },
         .{ .data = "realizers { realizer; }", .err = MetaError.InvalidInput, .details = "a realizer has no name" },
         .{ .data = "realizers { realizer \"r\"; }", .err = MetaError.InvalidInput, .details = "a realizer needs inputs and a command" },

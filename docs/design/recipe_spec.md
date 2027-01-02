@@ -364,8 +364,21 @@ package "ntpd" {
 | `depends-on` | string(s) | no | Service names this service depends on |
 | `ready-notification` | integer | no | File descriptor for readiness notification (daemon only) |
 | `essential` | boolean | no | Mark as required boot infrastructure (default: `false`). With dinit, services enter the required `mere-essential` bundle, remain visible as essential in status, and cannot be disabled normally. This does not start them during installation. Legacy s6-rc uses its `always` bundle. |
-| `log` | boolean | no | Generate logging pipeline (default: `true`). Set to `false` for services that feed another logger (e.g., klogd → syslogd). |
+| `log` | string | no | Where the output of a daemon or oneshot goes: `"file"` (default), `"buffer"`, `"console"` or `"none"`. See below. |
 | `env` | properties | no | Environment variables to set (e.g., `env { XDG_RUNTIME_DIR "/run/xdg/greeter" }`) |
+
+**Log targets:**
+
+| Target | With dinit | Use it for |
+|--------|------------|------------|
+| `"file"` | Appended to `/var/log/<name>.log` | Most services. dinit does not start a service whose log file it cannot open, so the service must depend on whatever makes `/var/log` exist and writable. |
+| `"buffer"` | Kept in memory, shown by `mere logs` | Oneshots, above all those that run before `/var/log` is ready. dinit keeps about the first 4 KiB and drops what follows, so it does not suit a daemon that keeps logging. |
+| `"console"` | Shown on the system console | Messages the operator must see during boot. |
+| `"none"` | Discarded | Services that feed another logger, such as klogd. |
+
+`log true` and `log false` are the older names of `"file"` and `"none"`, and
+still work. Legacy s6-rc logs a daemon's output to a file for both `"file"` and
+`"buffer"`, and does not log oneshots.
 
 **Generated s6-rc source directory:**
 

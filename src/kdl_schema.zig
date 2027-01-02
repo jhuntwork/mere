@@ -18,6 +18,8 @@ const ValueKind = enum {
 
 const ArgSpec = struct {
     kind: ValueKind,
+    /// A second kind that is accepted too.
+    or_kind: ?ValueKind = null,
     min: usize,
     max: ?usize = null,
     label: ?[]const u8 = null,
@@ -224,7 +226,7 @@ fn validateArgs(
         const kind = valueKind(&arg) orelse {
             return failArgAt(ctx, subject, path, spec, idx, "unsupported argument type", error_value);
         };
-        if (kind != spec.kind) {
+        if (kind != spec.kind and kind != spec.or_kind) {
             return failArgAt(
                 ctx,
                 subject,
@@ -499,7 +501,7 @@ const recipe_service_children = [_]NodeSpec{
     .{ .name = "depends-on", .args = .{ .kind = .string, .min = 1, .label = "value" } },
     .{ .name = "ready-notification", .args = .{ .kind = .integer, .min = 1, .max = 1, .label = "value" } },
     .{ .name = "essential", .args = .{ .kind = .boolean, .min = 1, .max = 1, .label = "value" } },
-    .{ .name = "log", .args = .{ .kind = .boolean, .min = 1, .max = 1, .label = "value" } },
+    .{ .name = "log", .args = .{ .kind = .string, .or_kind = .boolean, .min = 1, .max = 1, .label = "value" } },
     .{ .name = "env", .any_child_args = .{ .kind = .string, .min = 1, .max = 1, .label = "value" } },
 };
 
