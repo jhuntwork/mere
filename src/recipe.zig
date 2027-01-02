@@ -466,6 +466,11 @@ fn parseKdlPackageNode(
                     if (arg.getString()) |s| try svc.depends_on.append(allocator, try allocator.dupe(u8, s));
                 }
             }
+            if (child.findChild("waits-for")) |deps| {
+                for (deps.arguments.items) |arg| {
+                    if (arg.getString()) |s| try svc.waits_for.append(allocator, try allocator.dupe(u8, s));
+                }
+            }
             svc.ready_notification = child.getChildInt("ready-notification");
 
             if (child.getChildBool("essential")) |b| {
@@ -607,6 +612,7 @@ pub const ServiceDef = struct {
     up: std.ArrayList([]const u8), // oneshot: up command
     down: std.ArrayList([]const u8), // oneshot: down command
     depends_on: std.ArrayList([]const u8),
+    waits_for: std.ArrayList([]const u8), // like depends_on, but may fail or be absent
     ready_notification: ?i64,
     essential: bool,
     log: LogTarget, // where the output goes; a file by default
@@ -619,6 +625,7 @@ pub const ServiceDef = struct {
             .up = try std.ArrayList([]const u8).initCapacity(allocator, 0),
             .down = try std.ArrayList([]const u8).initCapacity(allocator, 0),
             .depends_on = try std.ArrayList([]const u8).initCapacity(allocator, 0),
+            .waits_for = try std.ArrayList([]const u8).initCapacity(allocator, 0),
             .ready_notification = null,
             .essential = false,
             .log = .file,
@@ -635,6 +642,8 @@ pub const ServiceDef = struct {
         self.down.deinit(allocator);
         for (self.depends_on.items) |s| allocator.free(s);
         self.depends_on.deinit(allocator);
+        for (self.waits_for.items) |s| allocator.free(s);
+        self.waits_for.deinit(allocator);
     }
 };
 
@@ -1889,4 +1898,33 @@ test "parse: a service's log target" {
             try mere.errors.expectExplained(&test_env.ctx, RecipeError.InvalidInput, .{ .details = case.details });
         }
     }
+}
+
+test "parse: a service can depend on some services and wait for others" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    var parsed = try parse(&env.ctx,
+        \\recipe { name "demo"; version "1.0"; release 1; }
+        \\build { script "true"; }
+        \\package "demo" {
+        \\    files "usr/"
+        \\    service "worker" {
+        \\        type "daemon"
+        \\        command "/bin/worker"
+        \\        depends-on "sysinit"
+        \\        waits-for "network" "clock"
+        \\    }
+        \\}
+    );
+    defer parsed.deinit();
+    const service = parsed.packages.items[0].services.items[0];
+    try std.testing.expectEqual(@as(usize, 1), service.depends_on.items.len);
+    try std.testing.expectEqualStrings("sysinit", service.depends_on.items[0]);
+    try std.testing.expectEqual(@as(usize, 2), service.waits_for.items.len);
+    try std.testing.expectEqualStrings("network", service.waits_for.items[0]);
+    try std.testing.expectEqualStrings("clock", service.waits_for.items[1]);
 }

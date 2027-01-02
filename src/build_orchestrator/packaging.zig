@@ -423,6 +423,11 @@ fn generateDinitServiceFile(
         buf.appendSlice(allocator, dep) catch return error.OutOfMemory;
         buf.append(allocator, '\n') catch return error.OutOfMemory;
     }
+    for (svc.waits_for.items) |dep| {
+        buf.appendSlice(allocator, "waits-for = ") catch return error.OutOfMemory;
+        buf.appendSlice(allocator, dep) catch return error.OutOfMemory;
+        buf.append(allocator, '\n') catch return error.OutOfMemory;
+    }
 
     if (svc.essential) {
         buf.appendSlice(allocator, "# mere: essential = true\n") catch return error.OutOfMemory;
@@ -517,7 +522,7 @@ fn generateS6RcServiceSourceDir(
         },
     }
 
-    if (svc.depends_on.items.len > 0) {
+    if (svc.depends_on.items.len > 0 or svc.waits_for.items.len > 0) {
         const deps_dir = std.fs.path.join(allocator, &.{ svc_dir, "dependencies.d" }) catch return error.OutOfMemory;
         defer allocator.free(deps_dir);
         path_mod.ensureDirExists(deps_dir) catch |err|
@@ -525,11 +530,12 @@ fn generateS6RcServiceSourceDir(
         var deps_handle = std.Io.Dir.openDirAbsolute(io, deps_dir, .{}) catch |err|
             return ctx.fail(mapPackageFsError(err), deps_dir, "failed to open dependencies.d");
         defer deps_handle.close(io);
-        for (svc.depends_on.items) |dep| {
+        // s6-rc has only dependencies that must succeed, so waits-for is one too.
+        for ([_][]const []const u8{ svc.depends_on.items, svc.waits_for.items }) |names| for (names) |dep| {
             var f = deps_handle.createFile(io, dep, .{}) catch |err|
                 return ctx.fail(mapPackageFsError(err), deps_dir, "failed to create dependency file");
             f.close(io);
-        }
+        };
     }
 
     if (svc.essential) {
@@ -2445,6 +2451,36 @@ test "packaged service files follow the log target" {
             try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(io, logger, .{}));
         }
     }
+}
+
+test "packaged service files carry waits-for" {
+    const th = @import("../test_helpers.zig");
+    var test_env = try th.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const allocator = test_env.ctx.allocator;
+    const io = path_mod.currentIo();
+
+    var svc = try recipe.ServiceDef.init(allocator);
+    defer svc.deinit(allocator);
+    svc.name = try allocator.dupe(u8, "worker");
+    svc.log = .none;
+    try svc.command.append(allocator, try allocator.dupe(u8, "/bin/worker"));
+    try svc.waits_for.append(allocator, try allocator.dupe(u8, "network"));
+
+    try generateDinitServiceFile(allocator, &test_env.ctx, test_env.path, &svc);
+    const dinit_file = try std.fs.path.join(allocator, &.{ test_env.path, "usr", "share", "dinit.d", "worker" });
+    defer allocator.free(dinit_file);
+    const content = try readTestFile(allocator, io, dinit_file);
+    defer allocator.free(content);
+    try std.testing.expectEqualStrings("type = process\ncommand = /bin/worker\nwaits-for = network\n", content);
+
+    try generateS6RcServiceSourceDir(allocator, &test_env.ctx, test_env.path, &svc);
+    const dependency = try std.fs.path.join(allocator, &.{ test_env.path, "usr", "share", "s6-rc", "sources", "worker", "dependencies.d", "network" });
+    defer allocator.free(dependency);
+    try std.Io.Dir.accessAbsolute(io, dependency, .{});
 }
 
 fn readTestFile(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) ![]const u8 {

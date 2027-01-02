@@ -39,7 +39,7 @@ syn keyword merePhaseProp script contained
 syn keyword merePackageProp files strip contained
 
 " Service properties
-syn keyword mereServiceProp type command up down depends-on ready-notification essential log env contained
+syn keyword mereServiceProp type command up down depends-on waits-for ready-notification essential log env contained
 
 " Environment nodes can appear in recipe, phase, and service blocks.
 syn keyword mereEnvNode env

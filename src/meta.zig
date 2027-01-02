@@ -119,7 +119,10 @@ pub const Service = struct {
     command: std.ArrayList([]const u8),
     up: std.ArrayList([]const u8),
     down: std.ArrayList([]const u8),
+    /// Services that must be running for this one to run.
     depends_on: std.ArrayList([]const u8),
+    /// Services to start first, if they are there, whether or not they succeed.
+    waits_for: std.ArrayList([]const u8),
     ready_notification: ?i64 = null,
     essential: bool = false,
     log: LogTarget = .file,
@@ -133,6 +136,7 @@ pub const Service = struct {
             .up = .empty,
             .down = .empty,
             .depends_on = .empty,
+            .waits_for = .empty,
         };
     }
 
@@ -146,6 +150,8 @@ pub const Service = struct {
         self.down.deinit(allocator);
         for (self.depends_on.items) |value| allocator.free(value);
         self.depends_on.deinit(allocator);
+        for (self.waits_for.items) |value| allocator.free(value);
+        self.waits_for.deinit(allocator);
     }
 };
 
@@ -290,6 +296,9 @@ pub const Data = struct {
         }
         for (source.depends_on.items) |value| {
             try appendDuped(self.allocator, &service.depends_on, value);
+        }
+        for (source.waits_for.items) |value| {
+            try appendDuped(self.allocator, &service.waits_for, value);
         }
 
         try self.services.append(self.allocator, service);
@@ -452,6 +461,7 @@ pub const Data = struct {
                 try appendMetaArgs(&buffer, allocator, "up", service.up.items, 8);
                 try appendMetaArgs(&buffer, allocator, "down", service.down.items, 8);
                 try appendMetaArgs(&buffer, allocator, "depends-on", service.depends_on.items, 8);
+                try appendMetaArgs(&buffer, allocator, "waits-for", service.waits_for.items, 8);
                 if (service.ready_notification) |fd| {
                     var fd_buf: [64]u8 = undefined;
                     const fd_line = std.mem.print(&fd_buf, "        ready-notification {d}\n", .{fd}) catch
@@ -556,6 +566,7 @@ pub const Data = struct {
                     try parseServiceArgs(allocator, child, "up", &service.up, problem);
                     try parseServiceArgs(allocator, child, "down", &service.down, problem);
                     try parseServiceArgs(allocator, child, "depends-on", &service.depends_on, problem);
+                    try parseServiceArgs(allocator, child, "waits-for", &service.waits_for, problem);
                     try meta.services.append(allocator, service);
                 }
             } else if (std.mem.eql(u8, node.name, "realizers")) {
@@ -916,7 +927,8 @@ test "Data service metadata roundtrip" {
     service.log = .none;
     try service.command.append(allocator, try allocator.dupe(u8, "/usr/bin/ntpd"));
     try service.command.append(allocator, try allocator.dupe(u8, "-n"));
-    try service.depends_on.append(allocator, try allocator.dupe(u8, "network"));
+    try service.depends_on.append(allocator, try allocator.dupe(u8, "sysinit"));
+    try service.waits_for.append(allocator, try allocator.dupe(u8, "network"));
     try meta.services.append(allocator, service);
 
     const encoded = try meta.encode(allocator);
@@ -935,7 +947,10 @@ test "Data service metadata roundtrip" {
     try std.testing.expectEqual(@as(usize, 2), parsed_service.command.items.len);
     try std.testing.expectEqualStrings("/usr/bin/ntpd", parsed_service.command.items[0]);
     try std.testing.expectEqualStrings("-n", parsed_service.command.items[1]);
-    try std.testing.expectEqualStrings("network", parsed_service.depends_on.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), parsed_service.depends_on.items.len);
+    try std.testing.expectEqualStrings("sysinit", parsed_service.depends_on.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), parsed_service.waits_for.items.len);
+    try std.testing.expectEqualStrings("network", parsed_service.waits_for.items[0]);
 }
 
 test "Data parse empty input" {
@@ -1041,6 +1056,7 @@ fn sweepAddService(allocator: std.mem.Allocator) error{OutOfMemory}!void {
     try source.up.append(std.testing.allocator, try std.testing.allocator.dupe(u8, "/bin/up"));
     try source.down.append(std.testing.allocator, try std.testing.allocator.dupe(u8, "/bin/down"));
     try source.depends_on.append(std.testing.allocator, try std.testing.allocator.dupe(u8, "dep"));
+    try source.waits_for.append(std.testing.allocator, try std.testing.allocator.dupe(u8, "other"));
 
     var data = Data.init(allocator);
     defer data.deinit();

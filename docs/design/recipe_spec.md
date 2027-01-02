@@ -347,7 +347,7 @@ package "ntpd" {
     service "ntpd" {
         type "daemon"
         command "/usr/bin/ntpd" "-n" "-d"
-        depends-on "network"
+        waits-for "network"
     }
 }
 ```
@@ -361,7 +361,8 @@ package "ntpd" {
 | `command` | string(s) | yes (daemon) | Executable path and arguments |
 | `up` | string(s) | yes (oneshot) | Command to bring the service up |
 | `down` | string(s) | no (oneshot) | Command to bring the service down |
-| `depends-on` | string(s) | no | Service names this service depends on |
+| `depends-on` | string(s) | no | Services that must be running for this one to run. It does not start if one of them fails or is not installed, and stops when one of them stops. |
+| `waits-for` | string(s) | no | Services to start before this one, which starts even if they fail. One that no installed package provides is not started, and only sets the order if something else starts it. Legacy s6-rc treats these as `depends-on`. |
 | `ready-notification` | integer | no | File descriptor for readiness notification (daemon only) |
 | `essential` | boolean | no | Mark as required boot infrastructure (default: `false`). With dinit, services enter the required `mere-essential` bundle, remain visible as essential in status, and cannot be disabled normally. This does not start them during installation. Legacy s6-rc uses its `always` bundle. |
 | `log` | string | no | Where the output of a daemon or oneshot goes: `"file"` (default), `"buffer"`, `"console"` or `"none"`. See below. |
