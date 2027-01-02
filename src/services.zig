@@ -215,15 +215,15 @@ fn statusDinit(ctx: *mere.Context, name: []const u8) ServiceError!StatusDetail {
     errdefer allocator.free(state);
     const essential = dinit.isEssential(allocator, name) catch |err| return dinitQueryFailure(ctx, err, name, "whether it is essential");
     const boot_state: BootState = if (essential) .essential else if (dinit.isBootEnabled(allocator, name) catch |err| return dinitQueryFailure(ctx, err, name, "whether it is enabled at boot")) .enabled else .disabled;
-    const is_daemon = kind == .daemon;
+    const log_file = try dinitLogPath(ctx, name);
 
     return .{
         .name = name,
-        .kind = if (is_daemon) .daemon else .oneshot,
+        .kind = if (kind == .daemon) .daemon else .oneshot,
         .boot_state = boot_state,
         .state = state,
         .dependencies = .empty,
-        .log_dir = if (is_daemon) try dinitLogPath(allocator, name) else null,
+        .log_dir = log_file,
     };
 }
 
@@ -246,9 +246,14 @@ fn dinitState(allocator: std.mem.Allocator, raw: []const u8) ServiceError![]cons
     return allocator.dupe(u8, "unknown") catch error.OutOfMemory;
 }
 
-fn dinitLogPath(allocator: std.mem.Allocator, name: []const u8) ServiceError!?[]const u8 {
+/// The log file of a service that has one. A service without a definition has
+/// none.
+fn dinitLogPath(ctx: *mere.Context, name: []const u8) ServiceError!?[]const u8 {
     if (name.len == 0 or std.mem.indexOfAny(u8, name, "/\\") != null) return null;
-    return allocator.print("{s}/{s}.log", .{ logRoot(dinit.paths.log_root), name }) catch error.OutOfMemory;
+    return dinit.logFile(ctx.allocator, name) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return dinitQueryFailure(ctx, err, name, "its log setting"),
+    };
 }
 
 /// Caller owns the returned slice and each entry name; free with `freeList`.
@@ -353,7 +358,7 @@ pub fn readLogs(ctx: *mere.Context, name: []const u8) ServiceError![]const u8 {
 
 fn readDinitLogFile(ctx: *mere.Context, name: []const u8) ServiceError![]const u8 {
     const allocator = ctx.allocator;
-    const log_path = try dinitLogPath(allocator, name) orelse return error.NoLogFile;
+    const log_path = try dinitLogPath(ctx, name) orelse return error.NoLogFile;
     defer allocator.free(log_path);
     const file = path_mod.openExistingFile(log_path) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return error.NoLogFile,
@@ -776,6 +781,28 @@ test "dinit status and list report an essential service as essential" {
     try std.testing.expect(seen_essential and seen_other);
 }
 
+test "dinit status shows a log file only for a service that writes one" {
+    var fx = try DinitFixture.init();
+    defer fx.deinit();
+    for ([_]struct { definition: []const u8, logs: ?[]const u8 }{
+        .{ .definition = "type = process\nlogfile = /var/log/worker.log\n", .logs = "/var/log/worker.log" },
+        .{ .definition = "type = scripted\nlogfile = /var/log/worker.log\n", .logs = "/var/log/worker.log" },
+        .{ .definition = "type = process\nlogfile = /srv/own.log # moved\nlog-type = file\n", .logs = "/srv/own.log" },
+        .{ .definition = "type = process\nlog-type = buffer\n", .logs = null },
+        .{ .definition = "type = process\noptions = shares-console\n", .logs = null },
+        .{ .definition = "type = process\n", .logs = null },
+    }) |case| {
+        try fx.write(fx.pkg_dir, "worker", case.definition);
+        var detail = try status(&fx.env.ctx, "worker");
+        defer detail.deinit(fx.env.ctx.allocator);
+        if (case.logs) |logs| {
+            try std.testing.expectEqualStrings(logs, detail.log_dir orelse return error.TestUnexpectedResult);
+        } else {
+            try std.testing.expect(detail.log_dir == null);
+        }
+    }
+}
+
 test "dinit status names the service when dinitctl status fails" {
     var fx = try DinitFixture.init();
     defer fx.deinit();
@@ -828,16 +855,19 @@ test "dinit list fails naming a source directory it cannot read" {
 test "dinit logs tell an absent log file from one that cannot be read" {
     var fx = try DinitFixture.init();
     defer fx.deinit();
-    log_root_override = fx.env.path;
-    defer log_root_override = null;
     // dinit holds no output buffer for the service, so its log file is read.
     test_failing_prefix = "catlog";
     const a = fx.env.ctx.allocator;
 
+    // The service has no definition, and then one whose log file is missing.
     try std.testing.expectError(error.NoLogFile, readLogs(&fx.env.ctx, "worker"));
-
     const log_path = try std.fs.path.join(a, &.{ fx.env.path, "worker.log" });
     defer a.free(log_path);
+    const definition = try a.print("type = process\nlogfile = {s}\n", .{log_path});
+    defer a.free(definition);
+    try fx.write(fx.pkg_dir, "worker", definition);
+    try std.testing.expectError(error.NoLogFile, readLogs(&fx.env.ctx, "worker"));
+
     try path_mod.ensureDirExists(log_path);
     try std.testing.expectError(error.FileSystem, readLogs(&fx.env.ctx, "worker"));
     try errors.expectExplained(&fx.env.ctx, error.FileSystem, .{ .subject = log_path });
@@ -847,6 +877,10 @@ test "dinit logs tell an absent log file from one that cannot be read" {
     const content = try readLogs(&fx.env.ctx, "worker");
     defer a.free(content);
     try std.testing.expectEqualStrings("started\n", content);
+
+    // A file left from before the service logged elsewhere is not its log.
+    try fx.write(fx.pkg_dir, "worker", "type = process\noptions = shares-console\n");
+    try std.testing.expectError(error.NoLogFile, readLogs(&fx.env.ctx, "worker"));
 }
 
 test "dinit list releases every name when a query fails part way" {

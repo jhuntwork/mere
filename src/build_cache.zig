@@ -6,6 +6,7 @@ const packaging = @import("packaging.zig");
 const path_mod = @import("path.zig");
 const publish = @import("publish.zig");
 const recipe = @import("recipe.zig");
+const LogTarget = @import("meta.zig").LogTarget;
 const hash = @import("hash.zig");
 const test_helpers = @import("test_helpers.zig");
 
@@ -298,6 +299,29 @@ pub fn computeSplitStageKey(
     };
 }
 
+/// How a service's log target is named in the key of its package archive.
+/// Where nothing changed, it is named as it was when the setting was true or
+/// false, so that existing entries stay valid. Archives from that time record
+/// no log file for a oneshot, so one that has a log file needs another name.
+fn logKey(service_type: recipe.ServiceType, target: LogTarget) []const u8 {
+    return switch (target) {
+        .file => if (service_type == .daemon) "true" else "file",
+        .none => "false",
+        .buffer, .console => @tagName(target),
+    };
+}
+
+test "logKey keeps existing archives valid only where their log setting still holds" {
+    try std.testing.expectEqualStrings("true", logKey(.daemon, .file));
+    try std.testing.expectEqualStrings("false", logKey(.daemon, .none));
+    try std.testing.expectEqualStrings("false", logKey(.oneshot, .none));
+    try std.testing.expectEqualStrings("file", logKey(.oneshot, .file));
+    for (std.enums.values(recipe.ServiceType)) |service_type| {
+        try std.testing.expectEqualStrings("buffer", logKey(service_type, .buffer));
+        try std.testing.expectEqualStrings("console", logKey(service_type, .console));
+    }
+}
+
 pub fn computePackageArchiveKey(
     allocator: std.mem.Allocator,
     ctx: *mere.Context,
@@ -323,7 +347,7 @@ pub fn computePackageArchiveKey(
         out.print("service[{d}].name={s}\n", .{ index, service.name }) catch return error.OutOfMemory;
         out.print("service[{d}].type={s}\n", .{ index, @tagName(service.service_type) }) catch return error.OutOfMemory;
         out.print("service[{d}].essential={}\n", .{ index, service.essential }) catch return error.OutOfMemory;
-        out.print("service[{d}].log={}\n", .{ index, service.log }) catch return error.OutOfMemory;
+        out.print("service[{d}].log={s}\n", .{ index, logKey(service.service_type, service.log) }) catch return error.OutOfMemory;
         out.print("service[{d}].ready-notification={d}\n", .{ index, service.ready_notification orelse -1 }) catch return error.OutOfMemory;
         for (service.command.items) |value| out.print("service[{d}].command={s}\n", .{ index, value }) catch return error.OutOfMemory;
         for (service.up.items) |value| out.print("service[{d}].up={s}\n", .{ index, value }) catch return error.OutOfMemory;

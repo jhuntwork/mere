@@ -10,6 +10,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const mere = @import("mere.zig");
 const path_mod = @import("path.zig");
+const LogTarget = @import("meta.zig").LogTarget;
 
 fn io() std.Io {
     return path_mod.currentIo();
@@ -164,6 +165,28 @@ pub fn serviceKind(allocator: std.mem.Allocator, name: []const u8) !enum { daemo
     return .daemon;
 }
 
+/// The log file named in a service's definition, or null if its output does
+/// not go to a file. Caller owns the result.
+pub fn logFile(allocator: std.mem.Allocator, name: []const u8) !?[]const u8 {
+    const source = try findSourcePath(allocator, name);
+    defer if (source) |path| allocator.free(path);
+    const content = try std.Io.Dir.cwd().readFileAlloc(io(), source orelse return error.FileNotFound, allocator, .limited(1024 * 1024));
+    defer allocator.free(content);
+    var file: ?[]const u8 = null;
+    var to_file = true;
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |line| {
+        const uncommented = line[0 .. std.mem.indexOfScalar(u8, line, '#') orelse line.len];
+        const separator = std.mem.indexOfAny(u8, uncommented, "=:") orelse continue;
+        const key = std.mem.trim(u8, uncommented[0..separator], " \t");
+        const value = std.mem.trim(u8, uncommented[separator + 1 ..], " \t\r");
+        if (std.mem.eql(u8, key, "logfile")) file = value;
+        if (std.mem.eql(u8, key, "log-type")) to_file = std.mem.eql(u8, value, "file");
+    }
+    if (!to_file) return null;
+    return try allocator.dupe(u8, file orelse return null);
+}
+
 /// Read persistent boot intent, independently of dinit's loaded/live graph.
 pub fn isBootEnabled(allocator: std.mem.Allocator, name: []const u8) !bool {
     const source = try findSourcePath(allocator, paths.boot_bundle);
@@ -316,6 +339,28 @@ pub fn isStarted(allocator: std.mem.Allocator, name: []const u8) !bool {
 /// Return true when dinit reports the service as failed.
 pub fn isFailed(allocator: std.mem.Allocator, name: []const u8) !bool {
     return succeeds(allocator, &.{ "dinitctl", "is-failed", name });
+}
+
+/// Append the dinit settings that send a service's output to `target`.
+/// Nothing is written for `none`, which is dinit's default.
+pub fn appendLogSetting(
+    allocator: std.mem.Allocator,
+    content: *std.ArrayList(u8),
+    name: []const u8,
+    target: LogTarget,
+) error{OutOfMemory}!void {
+    switch (target) {
+        .file => {
+            try content.appendSlice(allocator, "logfile = " ++ paths.log_root ++ "/");
+            try content.appendSlice(allocator, name);
+            try content.appendSlice(allocator, ".log\n");
+        },
+        .buffer => try content.appendSlice(allocator, "log-type = buffer\n"),
+        // Shared, so that it neither waits for nor blocks a service that needs
+        // the console to itself, such as the recovery login.
+        .console => try content.appendSlice(allocator, "options = shares-console\n"),
+        .none => {},
+    }
 }
 
 /// Return buffered dinit output. This is distinct from a configured logfile;
