@@ -353,6 +353,7 @@ pub fn computePackageArchiveKey(
         for (service.up.items) |value| out.print("service[{d}].up={s}\n", .{ index, value }) catch return error.OutOfMemory;
         for (service.down.items) |value| out.print("service[{d}].down={s}\n", .{ index, value }) catch return error.OutOfMemory;
         for (service.depends_on.items) |value| out.print("service[{d}].depends-on={s}\n", .{ index, value }) catch return error.OutOfMemory;
+        for (service.waits_for.items) |value| out.print("service[{d}].waits-for={s}\n", .{ index, value }) catch return error.OutOfMemory;
     }
 
     const signing_key_hash = try computeSigningKeyHash(ctx);
@@ -1277,6 +1278,26 @@ test "computePhaseStepKey separates phases run with and without network access" 
     // that a no-network run cannot make.
     try std.testing.expect(!std.mem.eql(u8, allowed, denied));
     try std.testing.expectEqualStrings(denied, denied_again);
+}
+
+test "computePackageArchiveKey tells waits-for from depends-on" {
+    var test_env = try test_helpers.createTestEnv();
+    defer {
+        test_env.cleanup();
+        std.testing.allocator.destroy(test_env);
+    }
+    const ctx = &test_env.ctx;
+    var keys: [2][]const u8 = undefined;
+    var made: usize = 0;
+    defer for (keys[0..made]) |key| ctx.allocator.free(key);
+    inline for (.{ "depends-on", "waits-for" }) |relation| {
+        var parsed_recipe = try recipe.parse(ctx, "recipe { name \"demo\"; version \"1.0.0\"; release 1; }\nbuild { script \"true\"; }\n" ++
+            "package \"demo\" { files \"usr/bin/*\"; service \"worker\" { type \"daemon\"; command \"/bin/worker\"; " ++ relation ++ " \"network\"; }; }\n");
+        defer parsed_recipe.deinit();
+        keys[made] = try computePackageArchiveKey(ctx.allocator, ctx, &parsed_recipe, &parsed_recipe.packages.items[0], "staging-hash", &.{});
+        made += 1;
+    }
+    try std.testing.expect(!std.mem.eql(u8, keys[0], keys[1]));
 }
 
 test "computePackageArchiveKey reports a missing signing key distinctly" {

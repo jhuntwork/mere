@@ -218,7 +218,7 @@ pub fn stageDinit(
         var package_meta = meta.readFile(ctx, pkg.store_path) catch |err| return metadataFailure(ctx, err, pkg.store_path);
         defer package_meta.deinit();
         for (package_meta.services.items) |service| {
-            try writeDinitService(ctx, stage_root, &service);
+            try writeDinitService(ctx, stage_root, &service, &target_names);
         }
     }
 
@@ -312,7 +312,14 @@ fn writeEssentialBundle(ctx: *mere.Context, root: []const u8, packages: []const 
     dir.symLink(path.currentIo(), "../mere-essential", "mere-essential", .{}) catch |err| return fsFailure(ctx, err, directory, "link the required boot bundle into the directory");
 }
 
-fn writeDinitService(ctx: *mere.Context, service_root: []const u8, service: *const meta.Service) ReconcileError!void {
+/// Write one service file. `installed` holds the names of all services in the
+/// generation.
+fn writeDinitService(
+    ctx: *mere.Context,
+    service_root: []const u8,
+    service: *const meta.Service,
+    installed: *const std.StringHashMap(void),
+) ReconcileError!void {
     const allocator = ctx.allocator;
     const io = path.currentIo();
     const file_path = std.fs.path.join(allocator, &.{ service_root, service.name }) catch return error.OutOfMemory;
@@ -348,6 +355,18 @@ fn writeDinitService(ctx: *mere.Context, service_root: []const u8, service: *con
 
     for (service.depends_on.items) |dependency| {
         const line = allocator.print("depends-on = {s}\n", .{dependency}) catch return error.OutOfMemory;
+        defer allocator.free(line);
+        content.appendSlice(allocator, line) catch return error.OutOfMemory;
+    }
+
+    for (service.waits_for.items) |dependency| {
+        // dinit refuses to load a service that waits for one it cannot find,
+        // and with it the boot service that enables it. `after` keeps the
+        // order if the other service starts, and may name one that is absent.
+        // An instance such as getty@tty1 is there when its template is.
+        const found = installed.contains(dependency) or installed.contains(dinit.definitionName(dependency));
+        const relation = if (found) "waits-for" else "after";
+        const line = allocator.print("{s} = {s}\n", .{ relation, dependency }) catch return error.OutOfMemory;
         defer allocator.free(line);
         content.appendSlice(allocator, line) catch return error.OutOfMemory;
     }
@@ -570,6 +589,8 @@ test "a service's log target becomes dinit settings for daemons and oneshots" {
         std.testing.allocator.destroy(env);
     }
     const allocator = env.ctx.allocator;
+    var installed = std.StringHashMap(void).init(allocator);
+    defer installed.deinit();
 
     for ([_]struct { target: meta.LogTarget, setting: []const u8 }{
         .{ .target = .file, .setting = "logfile = /var/log/worker.log\n" },
@@ -586,7 +607,7 @@ test "a service's log target becomes dinit settings for daemons and oneshots" {
             const command = if (service_type == .daemon) &service.command else &service.up;
             try command.append(allocator, try allocator.dupe(u8, "/bin/worker"));
             try service.depends_on.append(allocator, try allocator.dupe(u8, "sysinit"));
-            try writeDinitService(&env.ctx, env.path, &service);
+            try writeDinitService(&env.ctx, env.path, &service, &installed);
 
             const file = try std.fs.path.join(allocator, &.{ env.path, "worker" });
             defer allocator.free(file);
@@ -599,6 +620,76 @@ test "a service's log target becomes dinit settings for daemons and oneshots" {
             try std.testing.expectEqualStrings(expected, content);
         }
     }
+}
+
+test "a service waits for an installed service and only follows an absent one" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const allocator = env.ctx.allocator;
+
+    const network = try writeEssentialFixture(&env.ctx, a, env.path, "network", false);
+    const dir = try std.fs.path.join(a, &.{ env.path, "ntpd" });
+    try path.ensureDirExists(dir);
+    var data = meta.Data.init(allocator);
+    defer data.deinit();
+    var service = meta.Service.init(allocator);
+    service.name = try allocator.dupe(u8, "ntpd");
+    service.log = .none;
+    try service.command.append(allocator, try allocator.dupe(u8, "/bin/ntpd"));
+    try service.waits_for.append(allocator, try allocator.dupe(u8, "network"));
+    try data.services.append(allocator, service);
+    try meta.writeFile(&env.ctx, dir, &data);
+    const ntpd = generation.PackageEntry{ .name = "ntpd", .version = "1", .release = 1, .arch = "any", .store_path = dir, .content_hash = repeat("1", 64) };
+    const file = try std.fs.path.join(a, &.{ env.path, "usr", "share", "dinit.d", "ntpd" });
+
+    // The order of the packages does not matter.
+    try reconcileDinit(&env.ctx, &.{ ntpd, network }, &.{});
+    try std.testing.expectEqualStrings(
+        "type = process\ncommand = /bin/ntpd\nwaits-for = network\n",
+        try std.Io.Dir.cwd().readFileAlloc(path.currentIo(), file, a, .limited(4096)),
+    );
+
+    // Removing the other package must not leave a service dinit cannot load.
+    try reconcileDinit(&env.ctx, &.{ntpd}, &.{ ntpd, network });
+    try std.testing.expectEqualStrings(
+        "type = process\ncommand = /bin/ntpd\nafter = network\n",
+        try std.Io.Dir.cwd().readFileAlloc(path.currentIo(), file, a, .limited(4096)),
+    );
+}
+
+test "a service waits for an instance of an installed template" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const allocator = env.ctx.allocator;
+    var installed = std.StringHashMap(void).init(allocator);
+    defer installed.deinit();
+    try installed.put("network@", {});
+
+    var service = meta.Service.init(allocator);
+    defer service.deinit(allocator);
+    service.name = try allocator.dupe(u8, "worker");
+    service.log = .none;
+    try service.command.append(allocator, try allocator.dupe(u8, "/bin/worker"));
+    try service.waits_for.append(allocator, try allocator.dupe(u8, "network@eth0"));
+    try service.waits_for.append(allocator, try allocator.dupe(u8, "clock@utc"));
+    try writeDinitService(&env.ctx, env.path, &service, &installed);
+
+    const file = try std.fs.path.join(allocator, &.{ env.path, "worker" });
+    defer allocator.free(file);
+    const content = try std.Io.Dir.cwd().readFileAlloc(path.currentIo(), file, allocator, .limited(4096));
+    defer allocator.free(content);
+    try std.testing.expectEqualStrings("type = process\ncommand = /bin/worker\nwaits-for = network@eth0\nafter = clock@utc\n", content);
 }
 
 fn writeEssentialFixture(ctx: *mere.Context, arena: std.mem.Allocator, root: []const u8, name: []const u8, essential: bool) !generation.PackageEntry {

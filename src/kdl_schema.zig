@@ -499,6 +499,7 @@ const recipe_service_children = [_]NodeSpec{
     .{ .name = "up", .args = .{ .kind = .string, .min = 1, .label = "value" } },
     .{ .name = "down", .args = .{ .kind = .string, .min = 1, .label = "value" } },
     .{ .name = "depends-on", .args = .{ .kind = .string, .min = 1, .label = "value" } },
+    .{ .name = "waits-for", .args = .{ .kind = .string, .min = 1, .label = "value" } },
     .{ .name = "ready-notification", .args = .{ .kind = .integer, .min = 1, .max = 1, .label = "value" } },
     .{ .name = "essential", .args = .{ .kind = .boolean, .min = 1, .max = 1, .label = "value" } },
     .{ .name = "log", .args = .{ .kind = .string, .or_kind = .boolean, .min = 1, .max = 1, .label = "value" } },
