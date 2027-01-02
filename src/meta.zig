@@ -113,6 +113,39 @@ pub const LogTarget = enum {
     }
 };
 
+/// How a daemon says that it is ready: a line written to a file descriptor.
+pub const Readiness = union(enum) {
+    /// The daemon always writes to this descriptor.
+    fd: i64,
+    /// The service manager picks the descriptor and puts its number in this
+    /// environment variable.
+    variable: []const u8,
+
+    /// The mechanism in a `ready-notification` node. Null if the value is
+    /// neither a number nor a variable name. The name is borrowed from `value`.
+    pub fn fromValue(value: *const kdl.Value) ?Readiness {
+        if (value.getInteger()) |fd| return .{ .fd = fd };
+        const name = value.getString() orelse return null;
+        if (name.len == 0 or std.ascii.isDigit(name[0])) return null;
+        for (name) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_') return null;
+        return .{ .variable = name };
+    }
+
+    pub fn dupe(self: Readiness, allocator: std.mem.Allocator) error{OutOfMemory}!Readiness {
+        return switch (self) {
+            .fd => self,
+            .variable => |name| .{ .variable = try allocator.dupe(u8, name) },
+        };
+    }
+
+    pub fn deinit(self: Readiness, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .fd => {},
+            .variable => |name| allocator.free(name),
+        }
+    }
+};
+
 pub const Service = struct {
     name: []const u8,
     service_type: ServiceType,
@@ -123,7 +156,7 @@ pub const Service = struct {
     depends_on: std.ArrayList([]const u8),
     /// Services to start first, if they are there, whether or not they succeed.
     waits_for: std.ArrayList([]const u8),
-    ready_notification: ?i64 = null,
+    ready_notification: ?Readiness = null,
     essential: bool = false,
     log: LogTarget = .file,
 
@@ -152,6 +185,7 @@ pub const Service = struct {
         self.depends_on.deinit(allocator);
         for (self.waits_for.items) |value| allocator.free(value);
         self.waits_for.deinit(allocator);
+        if (self.ready_notification) |readiness| readiness.deinit(allocator);
     }
 };
 
@@ -281,7 +315,8 @@ pub const Data = struct {
             .daemon => .daemon,
             .oneshot => .oneshot,
         };
-        service.ready_notification = source.ready_notification;
+        if (source.ready_notification) |readiness|
+            service.ready_notification = readiness.dupe(self.allocator) catch return MetaError.OutOfMemory;
         service.essential = source.essential;
         service.log = source.log;
 
@@ -462,11 +497,13 @@ pub const Data = struct {
                 try appendMetaArgs(&buffer, allocator, "down", service.down.items, 8);
                 try appendMetaArgs(&buffer, allocator, "depends-on", service.depends_on.items, 8);
                 try appendMetaArgs(&buffer, allocator, "waits-for", service.waits_for.items, 8);
-                if (service.ready_notification) |fd| {
-                    var fd_buf: [64]u8 = undefined;
-                    const fd_line = std.mem.print(&fd_buf, "        ready-notification {d}\n", .{fd}) catch
-                        return MetaError.OutOfMemory;
-                    buffer.appendSlice(allocator, fd_line) catch return MetaError.OutOfMemory;
+                if (service.ready_notification) |readiness| {
+                    const line = switch (readiness) {
+                        .fd => |fd| allocator.print("        ready-notification {d}\n", .{fd}),
+                        .variable => |name| allocator.print("        ready-notification \"{s}\"\n", .{name}),
+                    } catch return MetaError.OutOfMemory;
+                    defer allocator.free(line);
+                    buffer.appendSlice(allocator, line) catch return MetaError.OutOfMemory;
                 }
                 if (service.essential) buffer.appendSlice(allocator, "        essential true\n") catch return MetaError.OutOfMemory;
                 // true and false are what older releases read. A oneshot says
@@ -552,7 +589,11 @@ pub const Data = struct {
                     service.name = allocator.dupe(u8, child.getFirstArgString() orelse return invalid(problem, "a service has no name")) catch return MetaError.OutOfMemory;
                     const type_name = child.getChildString("type") orelse return invalid(problem, "a service has no known type");
                     service.service_type = ServiceType.fromString(type_name) orelse return invalid(problem, "a service has no known type");
-                    service.ready_notification = child.getChildInt("ready-notification");
+                    if (child.findChild("ready-notification")) |ready| {
+                        if (ready.arguments.items.len != 1) return invalid(problem, "a service has no known ready-notification");
+                        const readiness = Readiness.fromValue(&ready.arguments.items[0]) orelse return invalid(problem, "a service has no known ready-notification");
+                        service.ready_notification = readiness.dupe(allocator) catch return MetaError.OutOfMemory;
+                    }
                     service.essential = child.getChildBool("essential") orelse false;
                     // Older releases recorded nothing for a oneshot that did not
                     // turn logging off, but never logged its output. It must not
@@ -896,6 +937,23 @@ test "service log targets survive a metadata roundtrip" {
     };
 }
 
+test "a readiness variable survives a metadata roundtrip and a copy" {
+    const allocator = std.testing.allocator;
+    var source = Service.init(allocator);
+    defer source.deinit(allocator);
+    source.name = try allocator.dupe(u8, "worker");
+    source.ready_notification = try (Readiness{ .variable = "READY_FD" }).dupe(allocator);
+
+    var meta = Data.init(allocator);
+    defer meta.deinit();
+    try meta.addService(source);
+    const encoded = try meta.encode(allocator);
+    defer allocator.free(encoded);
+    var parsed = try Data.parse(allocator, encoded);
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("READY_FD", parsed.services.items[0].ready_notification.?.variable);
+}
+
 test "service metadata from older releases keeps its log meaning" {
     const allocator = std.testing.allocator;
     var parsed = try Data.parse(allocator,
@@ -922,7 +980,7 @@ test "Data service metadata roundtrip" {
     var service = Service.init(allocator);
     service.name = try allocator.dupe(u8, "ntpd");
     service.service_type = .daemon;
-    service.ready_notification = 3;
+    service.ready_notification = .{ .fd = 3 };
     service.essential = true;
     service.log = .none;
     try service.command.append(allocator, try allocator.dupe(u8, "/usr/bin/ntpd"));
@@ -941,7 +999,7 @@ test "Data service metadata roundtrip" {
     const parsed_service = parsed.services.items[0];
     try std.testing.expectEqualStrings("ntpd", parsed_service.name);
     try std.testing.expectEqual(ServiceType.daemon, parsed_service.service_type);
-    try std.testing.expectEqual(@as(?i64, 3), parsed_service.ready_notification);
+    try std.testing.expectEqual(@as(i64, 3), parsed_service.ready_notification.?.fd);
     try std.testing.expect(parsed_service.essential);
     try std.testing.expectEqual(LogTarget.none, parsed_service.log);
     try std.testing.expectEqual(@as(usize, 2), parsed_service.command.items.len);
@@ -1057,6 +1115,7 @@ fn sweepAddService(allocator: std.mem.Allocator) error{OutOfMemory}!void {
     try source.down.append(std.testing.allocator, try std.testing.allocator.dupe(u8, "/bin/down"));
     try source.depends_on.append(std.testing.allocator, try std.testing.allocator.dupe(u8, "dep"));
     try source.waits_for.append(std.testing.allocator, try std.testing.allocator.dupe(u8, "other"));
+    source.ready_notification = try (Readiness{ .variable = "READY_FD" }).dupe(std.testing.allocator);
 
     var data = Data.init(allocator);
     defer data.deinit();
@@ -1163,6 +1222,7 @@ test "package metadata that cannot be used says why" {
         .{ .data = "services { service \"a\"; }", .err = MetaError.InvalidInput, .details = "a service has no known type" },
         .{ .data = "services { service \"a\" { type \"cron\"; }; }", .err = MetaError.InvalidInput, .details = "a service has no known type" },
         .{ .data = "services { service \"a\" { type \"daemon\"; log \"syslog\"; }; }", .err = MetaError.InvalidInput, .details = "a service has no known log target" },
+        .{ .data = "services { service \"a\" { type \"daemon\"; ready-notification \"a b\"; }; }", .err = MetaError.InvalidInput, .details = "a service has no known ready-notification" },
         .{ .data = "services { service \"a\" { type \"daemon\"; command 7; }; }", .err = MetaError.InvalidInput, .details = "command has an argument that is not a string" },
         .{ .data = "realizers { realizer; }", .err = MetaError.InvalidInput, .details = "a realizer has no name" },
         .{ .data = "realizers { realizer \"r\"; }", .err = MetaError.InvalidInput, .details = "a realizer needs inputs and a command" },

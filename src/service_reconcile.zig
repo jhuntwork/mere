@@ -339,11 +339,7 @@ fn writeDinitService(
     switch (service.service_type) {
         .daemon => {
             try appendCommand(ctx, &content, service.name, "command = ", service.command.items);
-            if (service.ready_notification) |fd| {
-                const line = allocator.print("ready-notification = pipefd:{d}\n", .{fd}) catch return error.OutOfMemory;
-                defer allocator.free(line);
-                content.appendSlice(allocator, line) catch return error.OutOfMemory;
-            }
+            if (service.ready_notification) |readiness| try dinit.appendReadiness(allocator, &content, readiness);
         },
         .oneshot => {
             try appendCommand(ctx, &content, service.name, "command = ", service.up.items);
@@ -690,6 +686,39 @@ test "a service waits for an instance of an installed template" {
     const content = try std.Io.Dir.cwd().readFileAlloc(path.currentIo(), file, allocator, .limited(4096));
     defer allocator.free(content);
     try std.testing.expectEqualStrings("type = process\ncommand = /bin/worker\nwaits-for = network@eth0\nafter = clock@utc\n", content);
+}
+
+test "a daemon's readiness becomes a dinit setting" {
+    const th = @import("test_helpers.zig");
+    var env = try th.createTestEnv();
+    defer {
+        env.cleanup();
+        std.testing.allocator.destroy(env);
+    }
+    const allocator = env.ctx.allocator;
+    var installed = std.StringHashMap(void).init(allocator);
+    defer installed.deinit();
+
+    for ([_]struct { readiness: meta.Readiness, setting: []const u8 }{
+        .{ .readiness = .{ .fd = 3 }, .setting = "pipefd:3" },
+        .{ .readiness = .{ .variable = "READY_FD" }, .setting = "pipevar:READY_FD" },
+    }) |case| {
+        var service = meta.Service.init(allocator);
+        defer service.deinit(allocator);
+        service.name = try allocator.dupe(u8, "worker");
+        service.log = .none;
+        service.ready_notification = try case.readiness.dupe(allocator);
+        try service.command.append(allocator, try allocator.dupe(u8, "/bin/worker"));
+        try writeDinitService(&env.ctx, env.path, &service, &installed);
+
+        const file = try std.fs.path.join(allocator, &.{ env.path, "worker" });
+        defer allocator.free(file);
+        const content = try std.Io.Dir.cwd().readFileAlloc(path.currentIo(), file, allocator, .limited(4096));
+        defer allocator.free(content);
+        const expected = try allocator.print("type = process\ncommand = /bin/worker\nready-notification = {s}\n", .{case.setting});
+        defer allocator.free(expected);
+        try std.testing.expectEqualStrings(expected, content);
+    }
 }
 
 fn writeEssentialFixture(ctx: *mere.Context, arena: std.mem.Allocator, root: []const u8, name: []const u8, essential: bool) !generation.PackageEntry {

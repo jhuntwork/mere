@@ -8,6 +8,7 @@ const errors = @import("errors.zig");
 const version_mod = @import("version.zig");
 const kdl_schema = @import("kdl_schema.zig");
 const LogTarget = @import("meta.zig").LogTarget;
+pub const Readiness = @import("meta.zig").Readiness;
 
 const Std = errors.StandardErrors;
 pub const RecipeError = Std.OutOfMemory || Std.FileSystem || Std.InvalidInput || Std.CorruptData || error{
@@ -471,7 +472,12 @@ fn parseKdlPackageNode(
                     if (arg.getString()) |s| try svc.waits_for.append(allocator, try allocator.dupe(u8, s));
                 }
             }
-            svc.ready_notification = child.getChildInt("ready-notification");
+            if (child.findChild("ready-notification")) |ready| {
+                if (ready.arguments.items.len != 1) return RecipeError.InvalidInput;
+                const readiness = Readiness.fromValue(&ready.arguments.items[0]) orelse
+                    return ctx.failFmt(RecipeError.InvalidInput, "service node", "the ready-notification setting of service '{s}' must be a file descriptor number or the name of an environment variable", .{svc.name});
+                svc.ready_notification = try readiness.dupe(allocator);
+            }
 
             if (child.getChildBool("essential")) |b| {
                 svc.essential = b;
@@ -613,7 +619,7 @@ pub const ServiceDef = struct {
     down: std.ArrayList([]const u8), // oneshot: down command
     depends_on: std.ArrayList([]const u8),
     waits_for: std.ArrayList([]const u8), // like depends_on, but may fail or be absent
-    ready_notification: ?i64,
+    ready_notification: ?Readiness, // daemon: how it says that it is ready
     essential: bool,
     log: LogTarget, // where the output goes; a file by default
 
@@ -644,6 +650,7 @@ pub const ServiceDef = struct {
         self.depends_on.deinit(allocator);
         for (self.waits_for.items) |s| allocator.free(s);
         self.waits_for.deinit(allocator);
+        if (self.ready_notification) |readiness| readiness.deinit(allocator);
     }
 };
 
@@ -1927,4 +1934,42 @@ test "parse: a service can depend on some services and wait for others" {
     try std.testing.expectEqual(@as(usize, 2), service.waits_for.items.len);
     try std.testing.expectEqualStrings("network", service.waits_for.items[0]);
     try std.testing.expectEqualStrings("clock", service.waits_for.items[1]);
+}
+
+test "parse: a service's readiness is a descriptor or a variable" {
+    const th = @import("test_helpers.zig");
+    for ([_]struct { setting: []const u8, want: ?Readiness }{
+        .{ .setting = "3", .want = .{ .fd = 3 } },
+        .{ .setting = "\"READY_FD\"", .want = .{ .variable = "READY_FD" } },
+        .{ .setting = "\"\"", .want = null },
+        .{ .setting = "\"3\"", .want = null },
+        .{ .setting = "\"READY FD\"", .want = null },
+        .{ .setting = "\"READY_FD=3\"", .want = null },
+    }) |case| {
+        var env = try th.createTestEnv();
+        defer {
+            env.cleanup();
+            std.testing.allocator.destroy(env);
+        }
+        const text = try std.testing.allocator.print(
+            \\recipe {{ name "demo"; version "1.0"; release 1; }}
+            \\build {{ script "true"; }}
+            \\package "demo" {{
+            \\    files "usr/"
+            \\    service "worker" {{ type "daemon"; command "/bin/worker"; ready-notification {s}; }}
+            \\}}
+        , .{case.setting});
+        defer std.testing.allocator.free(text);
+        const want = case.want orelse {
+            try std.testing.expectError(RecipeError.InvalidInput, parse(&env.ctx, text));
+            try @import("errors.zig").expectExplained(&env.ctx, RecipeError.InvalidInput, .{
+                .subject = "service node",
+                .details = "the ready-notification setting of service 'worker' must be a file descriptor number or the name of an environment variable",
+            });
+            continue;
+        };
+        var parsed = try parse(&env.ctx, text);
+        defer parsed.deinit();
+        try std.testing.expectEqualDeep(want, parsed.packages.items[0].services.items[0].ready_notification.?);
+    }
 }
